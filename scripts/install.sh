@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+OS_NAME="$(uname -s)"
 PREFIX="${HOME}/.local/bin"
+APP_DIR=""
 AGENT="auto"
 SCOPE="user"
 MODE="skill-only"
@@ -19,14 +21,15 @@ Usage:
   ./scripts/install.sh [options]
 
 Options:
-  --prefix <dir>     Install directory for `pine` (default: $HOME/.local/bin)
+  --prefix <dir>     Install directory for `pine` CLI symlink/binary (default: $HOME/.local/bin)
+  --app-dir <dir>    macOS app bundle install directory (default: /Applications, fallback: $HOME/Applications)
   --agent <name>     auto | all | claude-code | codex | cursor | opencode | antigravity (default: auto)
   --scope <scope>    user | project (default: user)
   --mode <mode>      skill-only | full (default: skill-only)
   --no-hooks         Disable Claude Code Pulse hook installation
-  --debug            Build debug binary instead of release
-  --skip-build       Skip frontend and Rust builds (install existing target binary)
-  --skip-setup       Skip running `pine setup` after installing binary
+  --debug            Build debug bundle/binary instead of release
+  --skip-build       Skip frontend and Rust builds (install existing target bundle/binary)
+  --skip-setup       Skip running `pine setup` after installing
   --dry-run          Print the installation plan and exit 0 without modifying anything
   -h, --help         Show this help message
 EOF
@@ -46,6 +49,11 @@ while [[ $# -gt 0 ]]; do
     --prefix)
       require_arg "$1" "$#"
       PREFIX="$2"
+      shift 2
+      ;;
+    --app-dir)
+      require_arg "$1" "$#"
+      APP_DIR="$2"
       shift 2
       ;;
     --agent)
@@ -122,16 +130,29 @@ esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+if [[ "$OS_NAME" == "Darwin" && -z "$APP_DIR" ]]; then
+  if [[ -w "/Applications" ]]; then
+    APP_DIR="/Applications"
+  else
+    APP_DIR="${HOME}/Applications"
+  fi
+fi
+
 if [[ "$DEBUG_BUILD" -eq 1 ]]; then
   BUILD_PROFILE="debug"
+  TAURI_BUILD_CMD="pnpm tauri build --debug --bundles app"
   CARGO_BUILD_CMD="cargo build --manifest-path src-tauri/Cargo.toml --features custom-protocol"
+  SRC_APP="$REPO_ROOT/src-tauri/target/debug/bundle/macos/Pineburst.app"
   SRC_BIN="$REPO_ROOT/src-tauri/target/debug/pine"
 else
   BUILD_PROFILE="release"
+  TAURI_BUILD_CMD="pnpm tauri build --bundles app"
   CARGO_BUILD_CMD="cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol"
+  SRC_APP="$REPO_ROOT/src-tauri/target/release/bundle/macos/Pineburst.app"
   SRC_BIN="$REPO_ROOT/src-tauri/target/release/pine"
 fi
 
+TARGET_APP="${APP_DIR}/Pineburst.app"
 TARGET_BIN="$PREFIX/pine"
 
 SETUP_ARGS=(setup --agent "$AGENT" --scope "$SCOPE" --mode "$MODE")
@@ -158,8 +179,13 @@ check_tool() {
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] Pineburst install plan:"
   echo "  repo root:    $REPO_ROOT"
-  echo "  prefix:       $PREFIX"
-  echo "  binary:       $TARGET_BIN"
+  echo "  os:           $OS_NAME"
+  if [[ "$OS_NAME" == "Darwin" ]]; then
+    echo "  app bundle:   $TARGET_APP"
+    echo "  cli symlink:  $TARGET_BIN -> $TARGET_APP/Contents/MacOS/pine"
+  else
+    echo "  binary:       $TARGET_BIN"
+  fi
   echo "  profile:      $BUILD_PROFILE"
   echo "  agent:        $AGENT"
   echo "  scope:        $SCOPE"
@@ -170,13 +196,26 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  hooks:        enabled"
   fi
   if [[ "$SKIP_BUILD" -eq 1 ]]; then
-    echo "  step 1 (build): [skipped via --skip-build] expect $SRC_BIN"
+    if [[ "$OS_NAME" == "Darwin" ]]; then
+      echo "  step 1 (build): [skipped via --skip-build] expect $SRC_APP"
+    else
+      echo "  step 1 (build): [skipped via --skip-build] expect $SRC_BIN"
+    fi
   else
     echo "  step 1 (tools): check cargo, rustc, node, pnpm"
-    echo "  step 2 (web):   (cd \"$REPO_ROOT\" && (pnpm install --frozen-lockfile || pnpm install) && pnpm build)"
-    echo "  step 3 (rust):  (cd \"$REPO_ROOT\" && $CARGO_BUILD_CMD)"
+    if [[ "$OS_NAME" == "Darwin" ]]; then
+      echo "  step 2 (app):   (cd \"$REPO_ROOT\" && (pnpm install --frozen-lockfile || pnpm install) && $TAURI_BUILD_CMD)"
+    else
+      echo "  step 2 (web):   (cd \"$REPO_ROOT\" && (pnpm install --frozen-lockfile || pnpm install) && pnpm build)"
+      echo "  step 3 (rust):  (cd \"$REPO_ROOT\" && $CARGO_BUILD_CMD)"
+    fi
   fi
-  echo "  step 4 (bin):   mkdir -p \"$PREFIX\" && install -m 755 \"$SRC_BIN\" \"$TARGET_BIN\""
+  if [[ "$OS_NAME" == "Darwin" ]]; then
+    echo "  step 3 (app):   mkdir -p \"$APP_DIR\" && rm -rf \"$TARGET_APP\" && ditto \"$SRC_APP\" \"$TARGET_APP\""
+    echo "  step 4 (cli):   mkdir -p \"$PREFIX\" && ln -sf \"$TARGET_APP/Contents/MacOS/pine\" \"$TARGET_BIN\""
+  else
+    echo "  step 4 (bin):   mkdir -p \"$PREFIX\" && install -m 755 \"$SRC_BIN\" \"$TARGET_BIN\""
+  fi
   if [[ "$SKIP_SETUP" -eq 1 ]]; then
     echo "  step 5 (setup): [skipped via --skip-setup]"
   else
@@ -198,22 +237,45 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   check_tool node
   check_tool pnpm
 
-  echo "==> Building frontend..."
+  echo "==> Installing frontend dependencies..."
   pnpm install --frozen-lockfile || pnpm install
-  pnpm build
 
-  echo "==> Building Pineburst ($BUILD_PROFILE)..."
-  $CARGO_BUILD_CMD
+  if [[ "$OS_NAME" == "Darwin" ]]; then
+    echo "==> Building Pineburst.app bundle ($BUILD_PROFILE)..."
+    $TAURI_BUILD_CMD
+  else
+    echo "==> Building frontend..."
+    pnpm build
+
+    echo "==> Building Pineburst ($BUILD_PROFILE)..."
+    $CARGO_BUILD_CMD
+  fi
 fi
 
-if [[ ! -f "$SRC_BIN" ]]; then
-  echo "Error: built binary not found at $SRC_BIN" >&2
-  exit 1
-fi
+if [[ "$OS_NAME" == "Darwin" ]]; then
+  if [[ ! -d "$SRC_APP" ]]; then
+    echo "Error: built app bundle not found at $SRC_APP" >&2
+    exit 1
+  fi
 
-echo "==> Installing pine to $TARGET_BIN..."
-mkdir -p "$PREFIX"
-install -m 755 "$SRC_BIN" "$TARGET_BIN"
+  echo "==> Installing Pineburst.app to $TARGET_APP..."
+  mkdir -p "$APP_DIR"
+  rm -rf "$TARGET_APP"
+  ditto "$SRC_APP" "$TARGET_APP"
+
+  echo "==> Linking pine CLI at $TARGET_BIN..."
+  mkdir -p "$PREFIX"
+  ln -sf "$TARGET_APP/Contents/MacOS/pine" "$TARGET_BIN"
+else
+  if [[ ! -f "$SRC_BIN" ]]; then
+    echo "Error: built binary not found at $SRC_BIN" >&2
+    exit 1
+  fi
+
+  echo "==> Installing pine to $TARGET_BIN..."
+  mkdir -p "$PREFIX"
+  install -m 755 "$SRC_BIN" "$TARGET_BIN"
+fi
 
 if [[ "$SKIP_SETUP" -eq 0 ]]; then
   echo "==> Configuring AI coding agent clients..."

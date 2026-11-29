@@ -262,5 +262,22 @@
     "noProjects": "プロジェクトがありません",
     "switchProject": "プロジェクトを切り替え",
     "autoRegistered": "自動登録"
+  },
+  "updater": {
+    "title": "アプリとアップデート",
+    "currentVersion": "現在のバージョン",
+    "checkNow": "アップデートを確認",
+    "checking": "確認中...",
+    "available": "新しいバージョンがあります: v{{version}}",
+    "upToDate": "最新バージョンです。",
+    "downloading": "アップデートをダウンロード中...",
+    "ready": "インストール完了。再起動しています...",
+    "installAndRestart": "ダウンロードしてインストール",
+    "releaseNotes": "リリースノート",
+    "endpointLabel": "アップデートエンドポイント (任意)",
+    "endpointPlaceholder": "デフォルトの GitHub Releases",
+    "autoCheckLabel": "起動時に自動でアップデートを確認",
+    "desktopOnly": "自動アップデートは Pineburst デスクトップアプリで利用できます。",
+    "badgeAvailable": "更新 v{{version}}"
   }
 }

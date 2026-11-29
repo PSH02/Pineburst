@@ -14,6 +14,7 @@ pub mod setup;
 pub mod state;
 pub mod stdio_proxy;
 pub mod stream;
+pub mod updater;
 pub mod watcher;
 pub mod worker_pool;
 pub mod worktree;
@@ -551,6 +552,26 @@ fn delete_review(state: tauri::State<'_, Arc<HubState>>, id: String) -> Result<b
     reviews::delete(&state, &id)
 }
 
+#[tauri::command]
+async fn get_update_status(
+    updater_state: tauri::State<'_, Arc<updater::UpdaterState>>,
+) -> Result<updater::UpdateStatusPayload, String> {
+    Ok(updater_state.status.lock().await.clone())
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: tauri::AppHandle,
+    endpoint: Option<String>,
+) -> Result<updater::UpdateStatusPayload, String> {
+    updater::perform_check(&app, endpoint.as_deref(), false).await
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle, endpoint: Option<String>) -> Result<(), String> {
+    updater::perform_install(&app, endpoint.as_deref()).await
+}
+
 pub async fn pulse_idle_decay_loop(state: Arc<HubState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
@@ -596,8 +617,15 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
     let _ = hub_state.register_project_from_path(&workspace_root);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(hub_state.clone())
         .setup(move |app| {
+            let updater_state = Arc::new(updater::UpdaterState::new(
+                app.package_info().version.to_string(),
+            ));
+            app.manage(updater_state);
+            updater::spawn_background_updater(app.handle().clone());
+
             let state_for_server = hub_state.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = hub::start_hub_server(state_for_server, port).await {
@@ -681,6 +709,9 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             snooze_proactive,
             mute_proactive_trigger,
             get_orchestration_skill,
+            get_update_status,
+            check_for_updates,
+            install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pineburst Tauri application");

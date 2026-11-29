@@ -35,6 +35,7 @@ import type {
   TidyPlan,
   ToggleWorkerRequest,
   TrajectoryEvent,
+  UpdateStatusPayload,
   WorkerConfig,
   WorkerJob,
   WorkerPoolSnapshot,
@@ -780,5 +781,51 @@ export function subscribeEvents(onEvent: (event: HubEvent) => void): () => void 
   };
   return () => {
     es.close();
+  };
+}
+
+export async function getUpdateStatus(): Promise<UpdateStatusPayload | null> {
+  if (!isTauri()) return null;
+  return invoke<UpdateStatusPayload>("get_update_status");
+}
+
+export async function checkForUpdates(
+  endpoint?: string | null,
+): Promise<UpdateStatusPayload | null> {
+  if (!isTauri()) return null;
+  return invoke<UpdateStatusPayload>("check_for_updates", {
+    endpoint: endpoint?.trim() ? endpoint.trim() : null,
+  });
+}
+
+export async function installUpdate(endpoint?: string | null): Promise<void> {
+  if (!isTauri()) return;
+  await invoke<void>("install_update", {
+    endpoint: endpoint?.trim() ? endpoint.trim() : null,
+  });
+}
+
+export function subscribeUpdateEvents(
+  onUpdate: (status: UpdateStatusPayload) => void,
+): () => void {
+  if (!isTauri()) return () => {};
+  let active = true;
+  let unlisten: UnlistenFn | null = null;
+  void listen<UpdateStatusPayload>("pineburst:update", (msg) => {
+    if (active) {
+      onUpdate(msg.payload);
+    }
+  }).then((fn) => {
+    if (!active) {
+      fn();
+    } else {
+      unlisten = fn;
+    }
+  });
+  return () => {
+    active = false;
+    if (unlisten) {
+      unlisten();
+    }
   };
 }

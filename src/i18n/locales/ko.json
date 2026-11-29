@@ -262,5 +262,22 @@
     "noProjects": "등록된 프로젝트가 없습니다",
     "switchProject": "프로젝트 전환",
     "autoRegistered": "자동 등록됨"
+  },
+  "updater": {
+    "title": "앱 및 업데이트",
+    "currentVersion": "현재 버전",
+    "checkNow": "업데이트 확인",
+    "checking": "확인 중...",
+    "available": "새 업데이트 가능: v{{version}}",
+    "upToDate": "최신 버전을 사용 중입니다.",
+    "downloading": "업데이트 다운로드 중...",
+    "ready": "업데이트 설치 완료. 재시작 중...",
+    "installAndRestart": "다운로드 및 설치",
+    "releaseNotes": "릴리스 노트",
+    "endpointLabel": "업데이트 엔드포인트 (선택 사항)",
+    "endpointPlaceholder": "기본 GitHub Releases 엔드포인트",
+    "autoCheckLabel": "자동으로 업데이트 확인",
+    "desktopOnly": "자동 업데이트는 Pineburst 데스크톱 앱에서 사용할 수 있습니다.",
+    "badgeAvailable": "업데이트 v{{version}}"
   }
 }

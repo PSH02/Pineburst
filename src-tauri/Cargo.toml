@@ -22,6 +22,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-updater = "2"
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server", "transport-io"] }

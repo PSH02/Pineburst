@@ -24,26 +24,29 @@ Follow this deterministic runbook whenever a user asks in natural language to in
    ```
    - If any toolchain is missing, report which tool is missing and stop instead of guessing.
 
-## 2. Build & Install the `pine` Binary
+## 2. Build & Install the Pineburst App & `pine` CLI
 
-Use the repository installer script with `--skip-setup` first so building/installing the binary and configuring agent clients remain cleanly observable steps:
+Use the repository installer script with `--skip-setup` first so building/installing the app bundle and configuring agent clients remain cleanly observable steps:
 
 ```bash
 ./scripts/install.sh --skip-setup
 ```
 
-- By default, this builds the frontend (`pnpm install` + `pnpm build`) and Rust release binary with `custom-protocol` to embed the frontend, then installs `pine` to `~/.local/bin/pine`.
+- On macOS, this builds `Pineburst.app` (`pnpm tauri build --bundles app`), installs it to `/Applications/Pineburst.app` (or `~/Applications/Pineburst.app` if `/Applications` is not writable), and symlinks `~/.local/bin/pine` -> `Pineburst.app/Contents/MacOS/pine`.
+- On Linux, this builds the frontend and Rust release binary with `custom-protocol` and installs `pine` to `~/.local/bin/pine`.
 - Optional flags for `./scripts/install.sh`:
-  - `--prefix <dir>`: Install binary into a custom directory instead of `$HOME/.local/bin`.
-  - `--debug`: Build debug binary instead of release.
+  - `--prefix <dir>`: Install `pine` symlink/binary into a custom directory instead of `$HOME/.local/bin`.
+  - `--app-dir <dir>`: Install `Pineburst.app` into a custom directory on macOS.
+  - `--debug`: Build debug bundle/binary instead of release.
   - `--dry-run`: Preview the full install plan without modifying files.
-- Manual equivalent (if `./scripts/install.sh` cannot be used):
+- Manual equivalent on macOS (if `./scripts/install.sh` cannot be used):
   ```bash
   pnpm install
-  pnpm build
-  cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+  pnpm tauri build --bundles app
+  rm -rf /Applications/Pineburst.app
+  ditto src-tauri/target/release/bundle/macos/Pineburst.app /Applications/Pineburst.app
   mkdir -p "$HOME/.local/bin"
-  install -m 755 src-tauri/target/release/pine "$HOME/.local/bin/pine"
+  ln -sf /Applications/Pineburst.app/Contents/MacOS/pine "$HOME/.local/bin/pine"
   ```
 
 Ensure the binary is runnable (use `"$HOME/.local/bin/pine"` if `~/.local/bin` is not yet in `PATH`):

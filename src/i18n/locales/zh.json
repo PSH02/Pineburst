@@ -262,5 +262,22 @@
     "noProjects": "暂无项目",
     "switchProject": "切换项目",
     "autoRegistered": "自动注册"
+  },
+  "updater": {
+    "title": "应用与更新",
+    "currentVersion": "当前版本",
+    "checkNow": "检查更新",
+    "checking": "检查中...",
+    "available": "发现新版本: v{{version}}",
+    "upToDate": "当前已是最新版本。",
+    "downloading": "正在下载更新...",
+    "ready": "安装完成，正在重启...",
+    "installAndRestart": "下载并安装",
+    "releaseNotes": "更新说明",
+    "endpointLabel": "更新端点 (可选覆盖)",
+    "endpointPlaceholder": "默认 GitHub Releases 端点",
+    "autoCheckLabel": "自动检查更新",
+    "desktopOnly": "自动更新仅在 Pineburst 桌面应用中可用。",
+    "badgeAvailable": "更新 v{{version}}"
   }
 }

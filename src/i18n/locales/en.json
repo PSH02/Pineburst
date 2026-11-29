@@ -262,5 +262,22 @@
     "noProjects": "No projects",
     "switchProject": "Switch project",
     "autoRegistered": "Auto-registered"
+  },
+  "updater": {
+    "title": "App & Updates",
+    "currentVersion": "Current Version",
+    "checkNow": "Check for Updates",
+    "checking": "Checking...",
+    "available": "Update available: v{{version}}",
+    "upToDate": "You are on the latest version.",
+    "downloading": "Downloading update...",
+    "ready": "Update installed. Restarting...",
+    "installAndRestart": "Download & Install",
+    "releaseNotes": "Release Notes",
+    "endpointLabel": "Update Endpoint (optional override)",
+    "endpointPlaceholder": "Default GitHub Releases endpoint",
+    "autoCheckLabel": "Automatically check for updates",
+    "desktopOnly": "Auto-update is available in the Pineburst desktop app.",
+    "badgeAvailable": "Update v{{version}}"
   }
 }

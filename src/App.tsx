@@ -35,6 +35,7 @@ import {
 import { HubSidebar } from "./components/HubSidebar";
 import { PresetModal } from "./components/PresetModal";
 import { StreamDrawer } from "./components/StreamDrawer";
+import { UpdateModal } from "./components/UpdateModal";
 import { WorkerSettingsModal } from "./components/WorkerSettingsModal";
 import { LOCALE_LABELS, useTranslation, type LocaleCode } from "./i18n";
 import {
@@ -42,9 +43,12 @@ import {
   cancelStream,
   clearBurst,
   deleteBurstPreset,
+  getUpdateStatus,
   openLocation,
   queryBranch,
+  subscribeUpdateEvents,
 } from "./lib/api";
+import type { UpdateStatusPayload } from "./types/pineburst";
 import {
   hubActions,
   useHubStore,
@@ -64,6 +68,10 @@ export function App() {
   const [agentCopyDefault, setAgentCopyDefault] = useAgentCopyDefault();
 
   const [presetModalOpen, setPresetModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusPayload | null>(
+    null,
+  );
   const [workerModalOpen, setWorkerModalOpen] = useState(false);
   const [editingWorkerId, setEditingWorkerId] = useState<string | null>(null);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
@@ -94,6 +102,28 @@ export function App() {
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void getUpdateStatus()
+      .then((initial) => {
+        if (active && initial) {
+          setUpdateStatus(initial);
+        }
+      })
+      .catch(() => {
+        // ignore in browser mode
+      });
+    const unlisten = subscribeUpdateEvents((next) => {
+      if (active) {
+        setUpdateStatus(next);
+      }
+    });
+    return () => {
+      active = false;
+      unlisten();
+    };
   }, []);
 
   useEffect(() => {
@@ -649,6 +679,32 @@ export function App() {
             <SlidersHorizontal className="h-3.5 w-3.5" />
             <span className="hidden md:inline">Presets &amp; Hooks</span>
           </button>
+
+          {/* App Version & Auto-Update trigger */}
+          <button
+            type="button"
+            onClick={() => setUpdateModalOpen(true)}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11px] font-mono transition-colors active:scale-95 ${
+              updateStatus?.status === "available"
+                ? "bg-[var(--pb-accent)]/15 font-semibold text-[var(--pb-accent)] hover:bg-[var(--pb-accent)]/25"
+                : "text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+            }`}
+            title={t("updater.title")}
+          >
+            {updateStatus?.status === "available" &&
+            updateStatus.available_version ? (
+              <>
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--pb-accent)]" />
+                <span>
+                  {t("updater.badgeAvailable", {
+                    version: updateStatus.available_version,
+                  })}
+                </span>
+              </>
+            ) : (
+              <span>v{updateStatus?.current_version ?? "0.1.0"}</span>
+            )}
+          </button>
         </div>
       </header>
 
@@ -975,6 +1031,13 @@ export function App() {
         workers={state.workerPool.workers}
         initialWorkerId={editingWorkerId}
         onClose={() => setWorkerModalOpen(false)}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        status={updateStatus}
+        onStatusChange={setUpdateStatus}
+        onClose={() => setUpdateModalOpen(false)}
       />
 
       {/* Bottom Agent-Copy Confirmation Toast */}

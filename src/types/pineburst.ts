@@ -1053,3 +1053,24 @@ export type HubEvent =
   | { type: "proactive_status_updated"; payload: ProactiveStatus }
   | { type: "catalog_updated"; payload: CatalogSnapshot }
   | { type: "project_registry_updated"; payload: ProjectRegistrySnapshot };
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "up_to_date"
+  | "downloading"
+  | "ready"
+  | "error";
+
+export interface UpdateStatusPayload {
+  current_version: string;
+  default_endpoint: string;
+  status: UpdatePhase;
+  available_version?: string | null;
+  body?: string | null;
+  date?: string | null;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  error?: string | null;
+}
