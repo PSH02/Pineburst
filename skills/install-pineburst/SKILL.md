@@ -32,7 +32,7 @@ Use the repository installer script with `--skip-setup` first so building/instal
 ./scripts/install.sh --skip-setup
 ```
 
-- By default, this builds the frontend (`pnpm install` + `pnpm build`) and Rust release binary (`cargo build --release --manifest-path src-tauri/Cargo.toml`), and installs `pine` to `~/.local/bin/pine`.
+- By default, this builds the frontend (`pnpm install` + `pnpm build`) and Rust release binary with `custom-protocol` to embed the frontend, then installs `pine` to `~/.local/bin/pine`.
 - Optional flags for `./scripts/install.sh`:
   - `--prefix <dir>`: Install binary into a custom directory instead of `$HOME/.local/bin`.
   - `--debug`: Build debug binary instead of release.
@@ -41,7 +41,7 @@ Use the repository installer script with `--skip-setup` first so building/instal
   ```bash
   pnpm install
   pnpm build
-  cargo build --release --manifest-path src-tauri/Cargo.toml
+  cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
   mkdir -p "$HOME/.local/bin"
   install -m 755 src-tauri/target/release/pine "$HOME/.local/bin/pine"
   ```

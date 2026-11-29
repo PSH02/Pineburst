@@ -109,11 +109,11 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [[ "$DEBUG_BUILD" -eq 1 ]]; then
   BUILD_PROFILE="debug"
-  CARGO_BUILD_CMD="cargo build --manifest-path src-tauri/Cargo.toml"
+  CARGO_BUILD_CMD="cargo build --manifest-path src-tauri/Cargo.toml --features custom-protocol"
   SRC_BIN="$REPO_ROOT/src-tauri/target/debug/pine"
 else
   BUILD_PROFILE="release"
-  CARGO_BUILD_CMD="cargo build --release --manifest-path src-tauri/Cargo.toml"
+  CARGO_BUILD_CMD="cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol"
   SRC_BIN="$REPO_ROOT/src-tauri/target/release/pine"
 fi
 
