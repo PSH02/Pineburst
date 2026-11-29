@@ -126,6 +126,7 @@ export interface HubStoreState {
   activeFile: FilePayload | null;
   pulses: PulseCursor[];
   diffs: Record<string, LineDiff[]>;
+  worktreeRevision: boolean;
   worktreeDiffs: Record<string, Record<string, LineDiff[]>>;
   notes: Record<string, InlineNote[]>;
   activeBranch: BranchGraph | null;
@@ -179,6 +180,7 @@ const initialState: HubStoreState = {
   activeFile: null,
   pulses: [],
   diffs: {},
+  worktreeRevision: false,
   worktreeDiffs: {},
   notes: {},
   activeBranch: null,
@@ -600,6 +602,10 @@ function applyEvent(event: HubEvent): void {
             : prev.activeFile,
         };
       });
+      break;
+
+    case "worktree_updated":
+      setStore((prev) => ({ ...prev, worktreeRevision: !prev.worktreeRevision }));
       break;
 
     case "worktree_diff_updated": {
@@ -1361,14 +1367,19 @@ export const hubActions = {
   },
 };
 
-export function useHubStore(): HubStoreState {
-  const state = useSyncExternalStore(
+export function useHubStoreSnapshot(): HubStoreState {
+  return useSyncExternalStore(
     (cb) => {
       listeners.add(cb);
       return () => listeners.delete(cb);
     },
     () => storeState,
   );
+
+}
+
+export function useHubStore(): HubStoreState {
+  const state = useHubStoreSnapshot();
 
   useEffect(() => {
     let active = true;

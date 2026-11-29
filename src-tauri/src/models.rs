@@ -471,8 +471,94 @@ pub enum WorkerJobStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeLandMode {
+    SquashMerge,
+    ApplyPatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeLandStatus {
+    Ready,
+    Landed,
+    Discarded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreePreflightRequest {
+    pub worktree_path: String,
+    pub worker_id: Option<String>,
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreePreflightResponse {
+    pub worktree_path: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub target_dirty: bool,
+    pub target_dirty_files: Vec<String>,
+    pub has_changes: bool,
+    pub ahead_commits: u32,
+    pub uncommitted_files: Vec<String>,
+    pub changed_files: Vec<String>,
+    pub protected_files_touched: Vec<String>,
+    pub diff_stat: DiffStat,
+    pub conflicts: Vec<String>,
+    pub can_land_squash: bool,
+    pub can_land_patch: bool,
+    pub default_commit_message: String,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeLandRequest {
+    pub worktree_path: String,
+    pub worker_id: Option<String>,
+    pub job_id: Option<String>,
+    pub mode: WorktreeLandMode,
+    pub commit_message: Option<String>,
+    pub cleanup: Option<bool>,
+    pub run_post_verify: Option<bool>,
+    pub allow_dirty_target: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeLandResponse {
+    pub status: WorktreeLandStatus,
+    pub mode: WorktreeLandMode,
+    pub target_branch: String,
+    pub landed_commit: Option<String>,
+    pub cleaned_up: bool,
+    pub stream_run_id: String,
+    pub post_verify_passed: Option<bool>,
+    pub post_verify_stream_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeDiscardRequest {
+    pub worktree_path: String,
+    pub worker_id: Option<String>,
+    pub job_id: Option<String>,
+    pub delete_branch: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeAvailability {
+    pub available: bool,
+    pub status: WorktreeLandStatus,
+    pub worker_id: Option<String>,
+    pub job_id: Option<String>,
+    pub verified: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerJob {
+    #[serde(default)]
+    pub land_status: Option<WorktreeLandStatus>,
     pub job_id: String,
     pub worker_id: String,
     #[serde(default)]
@@ -1656,6 +1742,11 @@ pub enum HubEvent {
     FileDiffUpdated {
         path: String,
         diffs: Vec<LineDiff>,
+    },
+    WorktreeUpdated {
+        worktree_path: String,
+        status: WorktreeLandStatus,
+        job_id: Option<String>,
     },
     WorktreeDiffUpdated {
         worktree_path: String,

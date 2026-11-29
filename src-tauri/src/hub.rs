@@ -30,8 +30,11 @@ use crate::models::{
     RunLeverRequest, RunLeverResponse, StreamRun, SwitchProjectRequest, SwitchWorkspaceRequest,
     TidyPlan, ToggleWorkerRequest, TrajectoryEvent, WorkerConfig, WorkerJob, WorkerPoolSnapshot,
     WorkerTestResult, WorkerView,
+    WorktreeAvailability, WorktreeDiscardRequest, WorktreeLandRequest, WorktreeLandResponse,
+    WorktreeLandStatus, WorktreePreflightRequest, WorktreePreflightResponse,
 };
 use crate::state::HubState;
+use crate::worktree::{self, LandingError};
 
 pub const DEFAULT_HUB_PORT: u16 = 47831;
 
@@ -285,6 +288,13 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/workers/{id}/test", post(handle_test_worker))
         .route("/api/workers/{id}/verify", post(handle_rerun_worker_verify))
         .route("/api/workers/jobs/{job_id}", get(handle_get_worker_job))
+        .route(
+            "/api/worktrees/availability",
+            post(handle_worktree_availability),
+        )
+        .route("/api/worktrees/preflight", post(handle_preflight_worktree))
+        .route("/api/worktrees/land", post(handle_land_worktree))
+        .route("/api/worktrees/discard", post(handle_discard_worktree))
         .route("/api/ask/history", get(handle_ask_history))
         .route("/api/ask", post(handle_ask))
         .route("/api/ask/{id}/pin", post(handle_pin_qa))
@@ -758,6 +768,85 @@ async fn handle_rerun_worker_verify(
             };
             api_error(status, e, false)
         })
+}
+
+fn landing_api_error(err: LandingError) -> ApiError {
+    let status = match err {
+        LandingError::Conflict(_) => StatusCode::CONFLICT,
+        LandingError::Invalid(_) => StatusCode::BAD_REQUEST,
+    };
+    api_error(status, err.to_string(), false)
+}
+
+pub(crate) fn authorize_landing_origin(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        return Ok(());
+    };
+    let local = origin
+        .to_str()
+        .ok()
+        .and_then(|raw| raw.parse::<axum::http::Uri>().ok())
+        .is_some_and(|uri| {
+            matches!(uri.scheme_str(), Some("http" | "https"))
+                && matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"))
+                && uri
+                    .authority()
+                    .is_some_and(|authority| !authority.as_str().contains('@'))
+                && uri.path_and_query().is_none_or(|path| path.as_str() == "/")
+        });
+    if local {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Worktree mutations require a local origin",
+            false,
+        ))
+    }
+}
+
+async fn handle_worktree_availability(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<WorktreePreflightRequest>,
+) -> Result<Json<WorktreeAvailability>, ApiError> {
+    worktree::worktree_availability(state, req)
+        .await
+        .map(Json)
+        .map_err(landing_api_error)
+}
+
+async fn handle_preflight_worktree(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<WorktreePreflightRequest>,
+) -> Result<Json<WorktreePreflightResponse>, ApiError> {
+    worktree::preflight_worktree(state, req)
+        .await
+        .map(Json)
+        .map_err(landing_api_error)
+}
+
+async fn handle_land_worktree(
+    State(state): State<Arc<HubState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<WorktreeLandRequest>,
+) -> Result<Json<WorktreeLandResponse>, ApiError> {
+    authorize_landing_origin(&headers)?;
+    worktree::land_worktree(state, req)
+        .await
+        .map(Json)
+        .map_err(landing_api_error)
+}
+
+async fn handle_discard_worktree(
+    State(state): State<Arc<HubState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<WorktreeDiscardRequest>,
+) -> Result<Json<WorktreeLandStatus>, ApiError> {
+    authorize_landing_origin(&headers)?;
+    worktree::discard_worktree(state, req)
+        .await
+        .map(Json)
+        .map_err(landing_api_error)
 }
 
 async fn handle_get_worker_job(

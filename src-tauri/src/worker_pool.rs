@@ -644,7 +644,7 @@ pub fn find_fallback_worker(
     }
 }
 
-fn sanitize_worktree_segment(raw: &str) -> String {
+pub(crate) fn sanitize_worktree_segment(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -1401,10 +1401,10 @@ pub fn compute_diff_stat(cwd: &Path, max_diff_lines: Option<u32>) -> DiffStat {
     parse_git_shortstat("", max_diff_lines)
 }
 
-struct ShellRunResult {
+pub(crate) struct ShellRunResult {
     run_id: String,
     exit_code: Option<i32>,
-    passed: bool,
+    pub(crate) passed: bool,
     stdout: String,
     stderr: String,
     duration_ms: u64,
@@ -1432,6 +1432,15 @@ async fn run_streaming_shell_command(
     };
     state.start_stream(run);
 
+    run_shell_in_stream(state, run_id, command, cwd).await
+}
+
+pub(crate) async fn run_shell_in_stream(
+    state: &HubState,
+    run_id: String,
+    command: String,
+    cwd: &Path,
+) -> Result<ShellRunResult, String> {
     let started = Instant::now();
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
@@ -1702,7 +1711,11 @@ fn start_worker_job(
     req: &DispatchWorkerRequest,
     delegated_from: Option<String>,
 ) -> (WorkerJob, String, PathBuf) {
+    let _operations = state.worktree_operations.lock().unwrap();
     let (effective_cwd, worktree_path, branch_name) = prepare_worker_worktree(state, worker);
+    if let Some(path) = &worktree_path {
+        state.worktree_land_status.remove(Path::new(path));
+    }
     let job_id = Uuid::new_v4().to_string();
     let stream_run_id = create_worker_stream_run(state, worker, &effective_cwd, None);
     let effective_verify_cmd = resolve_effective_verify_cmd(
@@ -1713,6 +1726,7 @@ fn start_worker_job(
 
     let now = Utc::now();
     let job = WorkerJob {
+        land_status: None,
         job_id: job_id.clone(),
         worker_id: worker.id.clone(),
         requested_by: req.requested_by.clone(),
@@ -2687,87 +2701,105 @@ pub async fn rerun_worker_verify(
     worker_id: &str,
     req: RerunVerifyRequest,
 ) -> Result<WorkerJob, String> {
-    let worker = state
-        .workers
-        .get(worker_id)
-        .map(|e| e.value().clone())
-        .ok_or_else(|| format!("unknown worker: {worker_id}"))?;
-
-    let existing_job = if let Some(ref jid) = non_empty_trimmed(req.job_id.as_deref()) {
-        Some(
-            state
-                .worker_jobs
-                .get(jid)
-                .map(|e| e.value().clone())
-                .ok_or_else(|| format!("worker job not found: {jid}"))?,
-        )
-    } else {
-        let mut jobs: Vec<WorkerJob> = state
-            .worker_jobs
-            .iter()
-            .filter(|e| e.value().worker_id == worker_id)
+    let (worker, mut job, effective_verify_cmd, effective_cwd) = {
+        let _operations = state.worktree_operations.lock().unwrap();
+        let worker = state
+            .workers
+            .get(worker_id)
             .map(|e| e.value().clone())
-            .collect();
-        jobs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-        jobs.into_iter().next()
-    };
+            .ok_or_else(|| format!("unknown worker: {worker_id}"))?;
 
-    let effective_verify_cmd = resolve_effective_verify_cmd(
-        &state,
-        req.verify_cmd.as_deref(),
-        existing_job
+        let existing_job = if let Some(ref jid) = non_empty_trimmed(req.job_id.as_deref()) {
+            Some(
+                state
+                    .worker_jobs
+                    .get(jid)
+                    .map(|e| e.value().clone())
+                    .ok_or_else(|| format!("worker job not found: {jid}"))?,
+            )
+        } else {
+            let mut jobs: Vec<WorkerJob> = state
+                .worker_jobs
+                .iter()
+                .filter(|e| e.value().worker_id == worker_id)
+                .map(|e| e.value().clone())
+                .collect();
+            jobs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+            jobs.into_iter().next()
+        };
+
+        if existing_job.as_ref().is_some_and(|job| {
+            job.land_status
+                .is_some_and(|status| status != crate::models::WorktreeLandStatus::Ready)
+        }) {
+            return Err("Worktree job has already been landed or discarded".into());
+        }
+
+        let effective_verify_cmd = resolve_effective_verify_cmd(
+            &state,
+            req.verify_cmd.as_deref(),
+            existing_job
+                .as_ref()
+                .and_then(|j| j.verify_cmd.as_deref())
+                .or(worker.verify_cmd.as_deref()),
+        )
+        .ok_or_else(|| format!("no verify_cmd configured for worker '{worker_id}'"))?;
+
+        let effective_cwd = if let Some(wt) = non_empty_trimmed(req.worktree_path.as_deref()) {
+            PathBuf::from(wt)
+        } else if let Some(wt) = existing_job
             .as_ref()
-            .and_then(|j| j.verify_cmd.as_deref())
-            .or(worker.verify_cmd.as_deref()),
-    )
-    .ok_or_else(|| format!("no verify_cmd configured for worker '{worker_id}'"))?;
+            .and_then(|j| non_empty_trimmed(j.worktree_path.as_deref()))
+        {
+            PathBuf::from(wt)
+        } else {
+            prepare_worker_worktree(&state, &worker).0
+        };
 
-    let effective_cwd = if let Some(wt) = non_empty_trimmed(req.worktree_path.as_deref()) {
-        PathBuf::from(wt)
-    } else if let Some(wt) = existing_job
-        .as_ref()
-        .and_then(|j| non_empty_trimmed(j.worktree_path.as_deref()))
-    {
-        PathBuf::from(wt)
-    } else {
-        prepare_worker_worktree(&state, &worker).0
+        let mut job = existing_job.unwrap_or_else(|| WorkerJob {
+            land_status: None,
+            job_id: Uuid::new_v4().to_string(),
+            worker_id: worker.id.clone(),
+            requested_by: None,
+            delegated_from: None,
+            task: format!("Manual verification: {effective_verify_cmd}"),
+            related_path: None,
+            status: WorkerJobStatus::Verifying,
+            stream_run_id: None,
+            worktree_path: None,
+            branch_name: None,
+            summary: None,
+            error: None,
+            changed_files: Vec::new(),
+            verified: false,
+            verify_cmd: Some(effective_verify_cmd.clone()),
+            acceptance_criteria: None,
+            verify_attempts: 0,
+            verify_output: None,
+            verify_stream_id: None,
+            diff_stat: None,
+            started_at: Utc::now(),
+            finished_at: None,
+        });
+
+        if let Some(mut entry) = state.workers.get_mut(&worker.id) {
+            entry.status = WorkerStatus::Verifying;
+            entry.active_job_id = Some(job.job_id.clone());
+        }
+        if job.worktree_path.is_none() && req.worktree_path.is_some() {
+            job.worktree_path = effective_cwd
+                .canonicalize()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned());
+        }
+        job.status = WorkerJobStatus::Verifying;
+        job.verify_cmd = Some(effective_verify_cmd.clone());
+        state.worker_jobs.insert(job.job_id.clone(), job.clone());
+        state.emit(HubEvent::WorkerJobUpdated(job.clone()));
+        state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+
+        (worker, job, effective_verify_cmd, effective_cwd)
     };
-
-    let mut job = existing_job.unwrap_or_else(|| WorkerJob {
-        job_id: Uuid::new_v4().to_string(),
-        worker_id: worker.id.clone(),
-        requested_by: None,
-        delegated_from: None,
-        task: format!("Manual verification: {effective_verify_cmd}"),
-        related_path: None,
-        status: WorkerJobStatus::Verifying,
-        stream_run_id: None,
-        worktree_path: None,
-        branch_name: None,
-        summary: None,
-        error: None,
-        changed_files: Vec::new(),
-        verified: false,
-        verify_cmd: Some(effective_verify_cmd.clone()),
-        acceptance_criteria: None,
-        verify_attempts: 0,
-        verify_output: None,
-        verify_stream_id: None,
-        diff_stat: None,
-        started_at: Utc::now(),
-        finished_at: None,
-    });
-
-    if let Some(mut entry) = state.workers.get_mut(&worker.id) {
-        entry.status = WorkerStatus::Verifying;
-        entry.active_job_id = Some(job.job_id.clone());
-    }
-    job.status = WorkerJobStatus::Verifying;
-    job.verify_cmd = Some(effective_verify_cmd.clone());
-    state.worker_jobs.insert(job.job_id.clone(), job.clone());
-    state.emit(HubEvent::WorkerJobUpdated(job.clone()));
-    state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
-
     let attempt = job.verify_attempts + 1;
     let label = format!("Verify · {} (#{attempt})", worker.display_name);
     let verify_res = run_streaming_shell_command(
@@ -2847,9 +2879,7 @@ pub async fn rerun_worker_verify(
     );
 
     if !verify_passed {
-        let err_tail = verify_output
-            .as_deref()
-            .unwrap_or("Verification failed");
+        let err_tail = verify_output.as_deref().unwrap_or("Verification failed");
         let _ = crate::proactive::record_stream_failure_and_maybe_propose(
             state.clone(),
             &effective_verify_cmd,

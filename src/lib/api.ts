@@ -36,6 +36,13 @@ import type {
   WorkerPoolSnapshot,
   WorkerTestResult,
   WorkerView,
+  WorktreeAvailability,
+  WorktreeDiscardRequest,
+  WorktreeLandRequest,
+  WorktreeLandResponse,
+  WorktreeLandStatus,
+  WorktreePreflightRequest,
+  WorktreePreflightResponse,
 } from "../types/pineburst";
 
 const DEFAULT_HUB_PORT = "47831";
@@ -678,6 +685,35 @@ export async function getOrchestrationSkill(): Promise<{
     source: string;
     playbook?: string | null;
   }>("/api/orchestration/skill");
+}
+
+function worktreeRequest<T>(
+  command: string,
+  route: string,
+  req: WorktreePreflightRequest,
+): Promise<T> {
+  return isTauri()
+    ? invoke<T>(command, { req })
+    : httpRequest<T>(`/api/worktrees/${route}`, {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+}
+
+export function getWorktreeAvailability(req: WorktreePreflightRequest) {
+  return worktreeRequest<WorktreeAvailability>("worktree_availability", "availability", req);
+}
+
+export function preflightWorktree(req: WorktreePreflightRequest) {
+  return worktreeRequest<WorktreePreflightResponse>("preflight_worktree", "preflight", req);
+}
+
+export function landWorktree(req: WorktreeLandRequest) {
+  return worktreeRequest<WorktreeLandResponse>("land_worktree", "land", req);
+}
+
+export function discardWorktree(req: WorktreeDiscardRequest) {
+  return worktreeRequest<WorktreeLandStatus>("discard_worktree", "discard", req);
 }
 
 export function subscribeEvents(onEvent: (event: HubEvent) => void): () => void {

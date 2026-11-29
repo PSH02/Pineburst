@@ -5,7 +5,7 @@ use std::sync::RwLock;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::models::{
@@ -54,7 +54,9 @@ pub struct HubState {
     pub worktree_diffs: DashMap<String, DashMap<String, Vec<LineDiff>>>,
     pub worktree_baselines: DashMap<(String, String), String>,
     pub watched_worktrees: DashMap<PathBuf, ()>,
-    pub(crate) watch_tx: RwLock<Option<mpsc::UnboundedSender<PathBuf>>>,
+    pub(crate) file_watcher: std::sync::Mutex<Option<notify::RecommendedWatcher>>,
+    pub(crate) worktree_land_status: DashMap<PathBuf, crate::models::WorktreeLandStatus>,
+    pub(crate) worktree_operations: std::sync::Mutex<()>,
     pub widgets: DashMap<String, BurstWidget>,
     pub streams: DashMap<String, StreamRun>,
     pub history: RwLock<Vec<CodeLocation>>,
@@ -120,7 +122,7 @@ impl HubState {
         Self::new_with_registry_opts(workspace_root, hub_port, config, true)
     }
 
-    fn new_with_registry_opts(
+    pub(crate) fn new_with_registry_opts(
         workspace_root: PathBuf,
         hub_port: u16,
         config: PineburstConfig,
@@ -191,7 +193,9 @@ impl HubState {
             worktree_diffs: DashMap::new(),
             worktree_baselines: DashMap::new(),
             watched_worktrees: DashMap::new(),
-            watch_tx: RwLock::new(None),
+            file_watcher: std::sync::Mutex::new(None),
+            worktree_land_status: DashMap::new(),
+            worktree_operations: std::sync::Mutex::new(()),
             widgets,
             streams: DashMap::new(),
             history: RwLock::new(Vec::new()),
@@ -1073,6 +1077,7 @@ impl HubState {
     }
 
     pub fn switch_workspace(&self, new_root: PathBuf, new_config: PineburstConfig) {
+        let _operations = self.worktree_operations.lock().unwrap();
         let canon_new = new_root.canonicalize().unwrap_or_else(|_| new_root.clone());
         *self
             .workspace_root

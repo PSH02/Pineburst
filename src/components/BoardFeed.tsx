@@ -1,3 +1,4 @@
+import { WorktreeActions } from "./WorktreeLandModal";
 import {
   Fragment,
   useEffect,
@@ -805,6 +806,15 @@ function WorkerEvidenceCard({
 
       {/* Action Row */}
       <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--pb-border)] pt-1.5">
+        {evidence.worktreePath && (
+          <WorktreeActions
+            key={evidence.worktreePath}
+            path={evidence.worktreePath}
+            workerId={evidence.workerId}
+            jobId={evidence.jobId}
+            verified={evidence.verifyRan && evidence.verified}
+          />
+        )}
         {canViewDiff && targetPath && (
           <button
             type="button"
@@ -1259,6 +1269,19 @@ export function BoardFeed({
                       </span>
                     </div>
                   )}
+
+                {(msg.metadata?.kind === "worktree_landed" || msg.metadata?.kind === "worktree_discarded") && (
+                  <div className="mt-1.5 flex flex-wrap gap-1.5 pl-[24px] text-[10.5px] font-medium">
+                    <span className="rounded-md bg-[var(--pb-accent-soft)] px-1.5 py-0.5 text-[var(--pb-accent)]">
+                      {t(msg.metadata.kind === "worktree_landed" ? "worktree.landed" : "worktree.discarded")}
+                    </span>
+                    {msg.metadata.post_verify_passed === false && (
+                      <span className="rounded-md bg-[var(--pb-warning-soft)] px-1.5 py-0.5 text-[var(--pb-warning)]">
+                        {t("worktree.verifyFailed")}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {msg.content.trim().length > 0 && !proactiveCard && (
                   <p className="mt-1 whitespace-pre-wrap break-words pl-[24px] text-[12px] leading-relaxed text-[var(--pb-text)]">

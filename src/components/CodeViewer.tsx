@@ -1,3 +1,4 @@
+import { WorktreeActions } from "./WorktreeLandModal";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { javascript } from "@codemirror/lang-javascript";
@@ -1266,6 +1267,9 @@ export function CodeViewer({
             </button>
           )}
 
+          {file?.worktree_path && fileDiffs.length > 0 && (
+            <WorktreeActions key={file.worktree_path} path={file.worktree_path} />
+          )}
           {file && fileDiffs.length > 0 && (
             <button
               type="button"

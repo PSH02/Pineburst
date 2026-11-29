@@ -131,18 +131,43 @@ pub fn ensure_watching_worktree(state: &HubState, worktree_root: &Path) {
     if !canon.exists() || !canon.is_dir() {
         return;
     }
-    if state.watched_worktrees.contains_key(&canon) {
-        return;
+    let mut watcher = state.file_watcher.lock().unwrap();
+    if canon.is_dir() && !state.watched_worktrees.contains_key(&canon) {
+        state.watched_worktrees.insert(canon.clone(), ());
+        if let Some(watcher) = watcher.as_mut() {
+            if let Err(err) = watcher.watch(&canon, RecursiveMode::Recursive) {
+                tracing::warn!(worktree = %canon.display(), error = %err, "Failed to watch worktree");
+            }
+        }
     }
-    state.watched_worktrees.insert(canon.clone(), ());
-    if let Some(tx) = state
-        .watch_tx
-        .read()
-        .expect("watch_tx lock poisoned")
-        .as_ref()
-    {
-        let _ = tx.send(canon);
+}
+
+pub(crate) fn with_worktree_unwatched<T>(
+    state: &HubState,
+    path: &Path,
+    remove: impl FnOnce() -> Result<T, crate::worktree::LandingError>,
+) -> Result<T, crate::worktree::LandingError> {
+    let mut watcher = state.file_watcher.lock().unwrap();
+    let watched = state.watched_worktrees.remove(path).is_some();
+    if watched {
+        if let Some(watcher) = watcher.as_mut() {
+            let _ = watcher.unwatch(path);
+        }
     }
+    let result = remove();
+    if result.is_err() && watched && path.is_dir() {
+        state.watched_worktrees.insert(path.to_path_buf(), ());
+        if let Some(watcher) = watcher.as_mut() {
+            let _ = watcher.watch(path, RecursiveMode::Recursive);
+        }
+    } else if result.is_ok() {
+        let key = path.to_string_lossy();
+        state.worktree_diffs.remove(key.as_ref());
+        state
+            .worktree_baselines
+            .retain(|(root, _), _| root != key.as_ref());
+    }
+    result
 }
 
 pub fn compute_line_diffs(baseline: &str, current: &str) -> Vec<LineDiff> {
@@ -431,8 +456,8 @@ pub fn spawn_watcher(state: Arc<HubState>) {
 
     let root = state.workspace_root();
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
-    let (wt_tx, mut wt_rx) = mpsc::unbounded_channel::<PathBuf>();
-    *state.watch_tx.write().expect("watch_tx lock poisoned") = Some(wt_tx);
+    let mut registered_watcher = state.file_watcher.lock().unwrap();
+    *registered_watcher = None;
 
     let watcher_res = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
@@ -460,6 +485,7 @@ pub fn spawn_watcher(state: Arc<HubState>) {
                 }
             }
 
+            *registered_watcher = Some(watcher);
             let watcher_state = state.clone();
             let mut loop_stop = stop_rx.clone();
             spawn_bg(async move {
@@ -469,13 +495,6 @@ pub fn spawn_watcher(state: Arc<HubState>) {
                         _ = loop_stop.changed() => {
                             if *loop_stop.borrow() {
                                 break;
-                            }
-                        }
-                        Some(new_wt) = wt_rx.recv() => {
-                            if let Err(err) = watcher.watch(&new_wt, RecursiveMode::Recursive) {
-                                tracing::warn!(worktree = %new_wt.display(), error = %err, "Failed to watch worktree");
-                            } else {
-                                tracing::info!(worktree = %new_wt.display(), "Worktree watcher added");
                             }
                         }
                         Some(event) = rx.recv() => {
@@ -571,6 +590,7 @@ pub fn spawn_watcher(state: Arc<HubState>) {
         }
     }
 
+    drop(registered_watcher);
     let decay_state = state;
     let mut decay_stop = stop_rx;
     spawn_bg(async move {

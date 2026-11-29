@@ -31,10 +31,52 @@ use crate::models::{
     ProjectRegistrySnapshot, QaEntry, RerunVerifyRequest, ResearchDoc, ResourceLease,
     RunCommandRequest, RunLeverRequest, RunLeverResponse, StreamRun, TidyPlan, TrajectoryEvent,
     WorkerConfig, WorkerJob, WorkerPoolSnapshot, WorkerStatus, WorkerTestResult, WorkerView,
+    WorktreeAvailability, WorktreeDiscardRequest, WorktreeLandRequest, WorktreeLandResponse,
+    WorktreeLandStatus, WorktreePreflightRequest, WorktreePreflightResponse,
 };
 use crate::state::HubState;
 
 const PULSE_IDLE_TIMEOUT_SECS: i64 = 15;
+
+#[tauri::command]
+async fn worktree_availability(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: WorktreePreflightRequest,
+) -> Result<WorktreeAvailability, String> {
+    worktree::worktree_availability(state.inner().clone(), req)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn preflight_worktree(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: WorktreePreflightRequest,
+) -> Result<WorktreePreflightResponse, String> {
+    worktree::preflight_worktree(state.inner().clone(), req)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn land_worktree(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: WorktreeLandRequest,
+) -> Result<WorktreeLandResponse, String> {
+    worktree::land_worktree(state.inner().clone(), req)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn discard_worktree(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: WorktreeDiscardRequest,
+) -> Result<WorktreeLandStatus, String> {
+    worktree::discard_worktree(state.inner().clone(), req)
+        .await
+        .map_err(|err| err.to_string())
+}
 
 #[tauri::command]
 fn get_snapshot(state: tauri::State<'_, Arc<HubState>>) -> HubStateSnapshot {
@@ -570,6 +612,10 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             test_worker,
             dispatch_worker,
             rerun_worker_verify,
+            worktree_availability,
+            preflight_worktree,
+            land_worktree,
+            discard_worktree,
             get_worker_job,
             list_qa_history,
             ask_question,

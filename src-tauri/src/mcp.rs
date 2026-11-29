@@ -17,9 +17,46 @@ use crate::librarian::SaveResearchRequest;
 use crate::models::{
     AgentSession, AgentStatus, BurstComponent, BurstScope, BurstWidget, BurstWidgetKind,
     ClaimRequest, DispatchWorkerRequest, LeaseMode, ResearchStatus, RunLeverRequest,
-    WorkerConfig, WorkerRunnerConfig, WorkerTier,
+    WorkerConfig, WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest, WorktreeLandRequest,
+    WorktreePreflightRequest,
 };
 use crate::state::HubState;
+use crate::worktree;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ConfirmedWorktreeLand {
+    #[serde(flatten)]
+    request: WorktreeLandRequest,
+    /// Set to true only after the user explicitly approves the landing.
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ConfirmedWorktreeDiscard {
+    #[serde(flatten)]
+    request: WorktreeDiscardRequest,
+    /// Set to true only after the user explicitly approves discarding the worktree.
+    #[serde(default)]
+    confirmed: bool,
+}
+
+fn worktree_tool_result<T: serde::Serialize>(
+    result: Result<T, worktree::LandingError>,
+) -> Result<CallToolResult, McpError> {
+    match result {
+        Ok(value) => Ok(CallToolResult::success(vec![ContentBlock::json(value)?])),
+        Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
+            err.to_string(),
+        )])),
+    }
+}
+
+fn worktree_confirmation_required() -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(
+        "Worktree mutation requires explicit user approval and confirmed: true.",
+    )])
+}
 
 const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 
@@ -1025,6 +1062,61 @@ impl PineburstMcpServer {
             }
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         }
+    }
+
+    #[tool(
+        name = "pine_worktree_preflight",
+        description = "Inspect worktree changes and conflicts without changing branches or working files."
+    )]
+    async fn pine_worktree_preflight(
+        &self,
+        Parameters(params): Parameters<WorktreePreflightRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        worktree_tool_result(worktree::preflight_worktree(self.state.clone(), params).await)
+    }
+
+    #[tool(
+        name = "pine_worktree_land",
+        description = "Land worker changes after explicit user approval. Requires confirmed: true."
+    )]
+    async fn pine_worktree_land(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<ConfirmedWorktreeLand>,
+    ) -> Result<CallToolResult, McpError> {
+        if !params.confirmed {
+            return Ok(worktree_confirmation_required());
+        }
+        if let Some(parts) = ctx.extensions.get::<axum::http::request::Parts>() {
+            if crate::hub::authorize_landing_origin(&parts.headers).is_err() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "Worktree mutations require a local origin",
+                )]));
+            }
+        }
+        worktree_tool_result(worktree::land_worktree(self.state.clone(), params.request).await)
+    }
+
+    #[tool(
+        name = "pine_worktree_discard",
+        description = "Discard worker changes after explicit user approval. Requires confirmed: true."
+    )]
+    async fn pine_worktree_discard(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<ConfirmedWorktreeDiscard>,
+    ) -> Result<CallToolResult, McpError> {
+        if !params.confirmed {
+            return Ok(worktree_confirmation_required());
+        }
+        if let Some(parts) = ctx.extensions.get::<axum::http::request::Parts>() {
+            if crate::hub::authorize_landing_origin(&parts.headers).is_err() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "Worktree mutations require a local origin",
+                )]));
+            }
+        }
+        worktree_tool_result(worktree::discard_worktree(self.state.clone(), params.request).await)
     }
 
     #[tool(

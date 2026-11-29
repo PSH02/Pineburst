@@ -5063,3 +5063,246 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
         "other-agy-mcp"
     );
 }
+
+#[tokio::test]
+async fn worktree_landing_http_and_mcp_require_authorized_mutations() {
+    use std::sync::Arc;
+
+    use axum::{
+        body::{to_bytes, Body},
+        http::{HeaderMap, Request, StatusCode},
+        Router,
+    };
+    use pineburst_lib::{
+        hub::build_router, state::HubState, worker_pool::sync_workers_from_config,
+    };
+    use tower::ServiceExt;
+
+    async fn send(
+        router: &Router,
+        path: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut request = Request::builder()
+            .uri(path)
+            .header("Host", "localhost")
+            .header("Accept", "application/json, text/event-stream");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = if let Some(body) = body {
+            request
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string()))
+        } else {
+            request.body(Body::empty())
+        }
+        .unwrap();
+        let (parts, body) = router.clone().oneshot(request).await.unwrap().into_parts();
+        let body = to_bytes(body, 1024 * 1024).await.unwrap();
+        let parsed = if body.is_empty() {
+            Value::Null
+        } else {
+            parse_sse_first_json(std::str::from_utf8(&body).unwrap())
+        };
+        (parts.status, parts.headers, parsed)
+    }
+
+    let env = TestEnv::new("worktree-landing");
+    run_git(&env.root, &["init", "-b", "main"]);
+    run_git(&env.root, &["config", "user.email", "test@example.com"]);
+    run_git(&env.root, &["config", "user.name", "Test"]);
+    env.write_file("tracked.txt", "base\n");
+    run_git(&env.root, &["add", "."]);
+    run_git(&env.root, &["commit", "-m", "base"]);
+    let source = env.root.join(".pineburst-worktrees/worker");
+    run_git(
+        &env.root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "pineburst/worker",
+            source.to_str().unwrap(),
+        ],
+    );
+    env.write_file(".pineburst-worktrees/worker/tracked.txt", "worker\n");
+    let config = serde_json::from_value(json!({
+        "worker_pool": {
+            "workers": [{
+                "id": "worker", "display_name": "Worker", "role": "Tester", "auto_worktree": true,
+                "runner": { "type": "cli", "command": "true" }
+            }]
+        }
+    }))
+    .unwrap();
+    let state = Arc::new(HubState::new(env.root.clone(), 0, config));
+    sync_workers_from_config(&state);
+    let router = build_router(state.clone());
+
+    let request = json!({ "worktree_path": source });
+    let (status, _, preview) = send(
+        &router,
+        "/api/worktrees/preflight",
+        Some(request.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["target_branch"], "main");
+    assert_eq!(preview["changed_files"], json!(["tracked.txt"]));
+    assert_eq!(preview["can_land_squash"], true);
+    assert_eq!(
+        fs::read_to_string(env.root.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    for busy in [
+        pineburst_lib::models::WorkerStatus::Running,
+        pineburst_lib::models::WorkerStatus::Verifying,
+    ] {
+        state.workers.get_mut("worker").unwrap().status = busy;
+        let (status, _, _) = send(
+            &router,
+            "/api/worktrees/discard",
+            Some(request.clone()),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(source.is_dir());
+    }
+    state.workers.get_mut("worker").unwrap().status = pineburst_lib::models::WorkerStatus::Standby;
+
+    let (status, headers, _) = send(
+        &router,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": { "name": "landing-test", "version": "1.0.0" }
+            }
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session = [(
+        "mcp-session-id",
+        headers["mcp-session-id"].to_str().unwrap(),
+    )];
+    let (status, _, _) = send(
+        &router,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        })),
+        &session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    for (id, name, args, expected_error) in [
+        (11, "pine_worktree_preflight", request.clone(), false),
+        (
+            12,
+            "pine_worktree_land",
+            json!({ "worktree_path": source, "mode": "apply_patch" }),
+            true,
+        ),
+        (
+            13,
+            "pine_worktree_discard",
+            json!({ "worktree_path": source, "confirmed": false }),
+            true,
+        ),
+    ] {
+        let (status, _, reply) = send(
+            &router,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": args },
+            })),
+            &session,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &reply["result"];
+        let message = result["content"][0]["text"].as_str().unwrap();
+        if expected_error {
+            assert_eq!(result["isError"], true, "{reply}");
+            assert!(message.contains("confirmed"));
+        } else {
+            assert_ne!(result["isError"], true, "{reply}");
+            assert_eq!(serde_json::from_str::<Value>(message).unwrap(), preview);
+        }
+        assert!(source.is_dir());
+    }
+
+    let (status, _, _) = send(
+        &router,
+        "/api/worktrees/discard",
+        Some(request),
+        &[("Origin", "https://example.invalid")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, response) = send(
+        &router,
+        "/api/worktrees/land",
+        Some(json!({ "worktree_path": source, "mode": "apply_patch" })),
+        &[("Origin", "http://localhost:1420")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "landed");
+    assert_eq!(response["cleaned_up"], true);
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read_to_string(env.root.join("tracked.txt")).unwrap(),
+        "worker\n"
+    );
+    run_git(&env.root, &["diff", "--cached", "--exit-code"]);
+
+    let second = env.root.join(".pineburst-worktrees/second");
+    run_git(
+        &env.root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "pineburst/second",
+            second.to_str().unwrap(),
+        ],
+    );
+    let (status, _, discarded) = send(
+        &router,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+            "params": {
+                "name": "pine_worktree_discard",
+                "arguments": { "worktree_path": second, "confirmed": true }
+            },
+        })),
+        &session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(discarded["result"]["isError"], true, "{discarded}");
+    assert_eq!(discarded["result"]["content"][0]["text"], "\"discarded\"");
+    assert!(!second.exists());
+    let (status, _, board) = send(&router, "/api/board", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let kinds: Vec<_> = board
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|msg| msg["metadata"]["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"worktree_landed"));
+    assert!(kinds.contains(&"worktree_discarded"));
+}

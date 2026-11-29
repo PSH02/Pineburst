@@ -307,6 +307,66 @@ export interface DiffStat {
   max_diff_lines?: number | null;
 }
 
+export type WorktreeLandMode = "squash_merge" | "apply_patch";
+export type WorktreeLandStatus = "ready" | "landed" | "discarded";
+
+export interface WorktreePreflightRequest {
+  worktree_path: string;
+  worker_id?: string | null;
+  job_id?: string | null;
+}
+
+export interface WorktreeAvailability {
+  available: boolean;
+  status: WorktreeLandStatus;
+  worker_id: string | null;
+  job_id: string | null;
+  verified: boolean;
+}
+
+export interface WorktreePreflightResponse {
+  worktree_path: string;
+  source_branch: string;
+  target_branch: string;
+  target_dirty: boolean;
+  target_dirty_files: string[];
+  has_changes: boolean;
+  ahead_commits: number;
+  uncommitted_files: string[];
+  changed_files: string[];
+  protected_files_touched: string[];
+  diff_stat: DiffStat;
+  conflicts: string[];
+  can_land_squash: boolean;
+  can_land_patch: boolean;
+  default_commit_message: string;
+  warning: string | null;
+}
+
+export interface WorktreeLandRequest extends WorktreePreflightRequest {
+  mode: WorktreeLandMode;
+  commit_message?: string | null;
+  cleanup?: boolean;
+  run_post_verify?: boolean;
+  allow_dirty_target?: boolean;
+}
+
+export interface WorktreeLandResponse {
+  status: WorktreeLandStatus;
+  mode: WorktreeLandMode;
+  target_branch: string;
+  landed_commit: string | null;
+  cleaned_up: boolean;
+  stream_run_id: string;
+  post_verify_passed: boolean | null;
+  post_verify_stream_id: string | null;
+  message: string;
+}
+
+export interface WorktreeDiscardRequest extends WorktreePreflightRequest {
+  delete_branch?: boolean;
+}
+
 export type WorkerJobStatus =
   | "running"
   | "verifying"
@@ -315,6 +375,7 @@ export type WorkerJobStatus =
   | "failed";
 
 export interface WorkerJob {
+  land_status?: WorktreeLandStatus | null;
   job_id: string;
   worker_id: string;
   requested_by?: string | null;
@@ -943,6 +1004,10 @@ export type HubEvent =
   | { type: "trajectory_recorded"; payload: TrajectoryEvent }
   | { type: "config_updated"; payload: PineburstConfig }
   | { type: "worker_pool_updated"; payload: WorkerPoolSnapshot }
+  | {
+      type: "worktree_updated";
+      payload: { worktree_path: string; status: WorktreeLandStatus; job_id: string | null };
+    }
   | { type: "worker_job_updated"; payload: WorkerJob }
   | { type: "ask_started"; payload: QaEntry }
   | { type: "ask_chunk"; payload: { id: string; chunk: string } }
