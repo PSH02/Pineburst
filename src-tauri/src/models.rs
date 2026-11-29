@@ -740,7 +740,7 @@ pub struct ToggleWorkerRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitConfig {
-    #[serde(default)]
+    #[serde(default = "default_auto_branch")]
     pub auto_branch: bool,
     #[serde(default = "default_branch_prefix")]
     pub branch_prefix: String,
@@ -753,12 +753,16 @@ pub struct GitConfig {
 impl Default for GitConfig {
     fn default() -> Self {
         Self {
-            auto_branch: false,
+            auto_branch: default_auto_branch(),
             branch_prefix: default_branch_prefix(),
             pr_automerge_label: false,
             base_branches: default_base_branches(),
         }
     }
+}
+
+fn default_auto_branch() -> bool {
+    true
 }
 
 fn default_branch_prefix() -> String {
