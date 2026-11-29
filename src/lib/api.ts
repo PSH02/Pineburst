@@ -1,15 +1,41 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ApprovalDecision,
+  AskRequest,
+  BoardMessage,
+  BoardPostRequest,
   BranchGraph,
+  BriefingPackage,
   BurstWidget,
+  CatalogSnapshot,
   CodeLocation,
+  DispatchWorkerRequest,
+  DispatchWorkerResponse,
   FilePayload,
   HubEvent,
   HubStateSnapshot,
+  PendingApproval,
   PineburstConfig,
+  ProactiveStatus,
+  ProactiveTriggerId,
+  ProjectRegistrySnapshot,
+  QaEntry,
+  RerunVerifyRequest,
+  ResearchDoc,
+  ResourceLease,
   RunCommandRequest,
+  RunLeverRequest,
+  RunLeverResponse,
   StreamRun,
+  TidyPlan,
+  ToggleWorkerRequest,
+  TrajectoryEvent,
+  WorkerConfig,
+  WorkerJob,
+  WorkerPoolSnapshot,
+  WorkerTestResult,
+  WorkerView,
 } from "../types/pineburst";
 
 const DEFAULT_HUB_PORT = "47831";
@@ -66,13 +92,76 @@ export async function getSnapshot(): Promise<HubStateSnapshot> {
   return httpRequest<HubStateSnapshot>("/api/snapshot");
 }
 
-export async function getFile(path: string): Promise<FilePayload> {
+export async function getFile(
+  path: string,
+  agentId?: string,
+  worktreePath?: string,
+): Promise<FilePayload> {
   if (isTauri()) {
-    return invoke<FilePayload>("read_file_payload", { path });
+    return invoke<FilePayload>("read_file_payload", {
+      path,
+      agentId: agentId ?? null,
+      worktreePath: worktreePath ?? null,
+    });
   }
-  return httpRequest<FilePayload>(
-    `/api/file?path=${encodeURIComponent(path)}`,
-  );
+  const params = new URLSearchParams({ path });
+  if (agentId) {
+    params.set("agent_id", agentId);
+  }
+  if (worktreePath) {
+    params.set("worktree_path", worktreePath);
+  }
+  return httpRequest<FilePayload>(`/api/file?${params.toString()}`);
+}
+
+export async function getBoardMessages(params?: {
+  since_id?: number;
+  mention_only?: boolean;
+  agent_id?: string;
+}): Promise<BoardMessage[]> {
+  if (isTauri()) {
+    return invoke<BoardMessage[]>("get_board_messages", {
+      sinceId: params?.since_id ?? null,
+      mentionOnly: params?.mention_only ?? null,
+      agentId: params?.agent_id ?? null,
+    });
+  }
+  const search = new URLSearchParams();
+  if (params?.since_id !== undefined) {
+    search.set("since_id", String(params.since_id));
+  }
+  if (params?.mention_only !== undefined) {
+    search.set("mention_only", String(params.mention_only));
+  }
+  if (params?.agent_id) {
+    search.set("agent_id", params.agent_id);
+  }
+  const qs = search.toString();
+  return httpRequest<BoardMessage[]>(qs ? `/api/board?${qs}` : "/api/board");
+}
+
+export async function postBoardMessage(
+  req: BoardPostRequest,
+): Promise<BoardMessage> {
+  if (isTauri()) {
+    return invoke<BoardMessage>("post_board_message", { req });
+  }
+  return httpRequest<BoardMessage>("/api/board", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function getTrajectory(
+  agentId?: string,
+): Promise<TrajectoryEvent[]> {
+  if (isTauri()) {
+    return invoke<TrajectoryEvent[]>("get_trajectory", {
+      agentId: agentId ?? null,
+    });
+  }
+  const qs = agentId ? `?agent_id=${encodeURIComponent(agentId)}` : "";
+  return httpRequest<TrajectoryEvent[]>(`/api/trajectory${qs}`);
 }
 
 export async function openLocation(params: {
@@ -97,13 +186,26 @@ export async function queryBranch(params: {
   path: string;
   symbol_name: string;
   depth?: number;
+  includeDocs?: boolean;
 }): Promise<BranchGraph> {
   if (isTauri()) {
-    return invoke<BranchGraph>("query_branch", params);
+    return invoke<BranchGraph>("query_branch", {
+      path: params.path,
+      symbol_name: params.symbol_name,
+      depth: params.depth,
+      includeDocs: params.includeDocs ?? null,
+    });
   }
   return httpRequest<BranchGraph>("/api/branch", {
     method: "POST",
-    body: JSON.stringify(params),
+    body: JSON.stringify({
+      path: params.path,
+      symbol_name: params.symbol_name,
+      depth: params.depth,
+      ...(params.includeDocs !== undefined
+        ? { include_docs: params.includeDocs }
+        : {}),
+    }),
   });
 }
 
@@ -114,6 +216,18 @@ export async function runBurstCommand(
     return invoke<StreamRun>("run_burst_command", { req });
   }
   return httpRequest<StreamRun>("/api/run", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function runLever(
+  req: RunLeverRequest,
+): Promise<RunLeverResponse> {
+  if (isTauri()) {
+    return invoke<RunLeverResponse>("run_lever", { req });
+  }
+  return httpRequest<RunLeverResponse>("/api/levers/run", {
     method: "POST",
     body: JSON.stringify(req),
   });
@@ -184,6 +298,386 @@ export async function updateConfig(
     method: "PUT",
     body: JSON.stringify(config),
   });
+}
+
+export async function listWorkers(
+  includeDisabled?: boolean,
+): Promise<WorkerPoolSnapshot> {
+  if (isTauri()) {
+    return invoke<WorkerPoolSnapshot>("list_workers", {
+      includeDisabled: includeDisabled ?? null,
+    });
+  }
+  const qs =
+    includeDisabled !== undefined
+      ? `?include_disabled=${String(includeDisabled)}`
+      : "";
+  return httpRequest<WorkerPoolSnapshot>(`/api/workers${qs}`);
+}
+
+export async function registerWorker(
+  config: WorkerConfig,
+): Promise<WorkerView> {
+  if (isTauri()) {
+    return invoke<WorkerView>("register_worker", { config });
+  }
+  return httpRequest<WorkerView>("/api/workers", {
+    method: "POST",
+    body: JSON.stringify(config),
+  });
+}
+
+export async function removeWorker(id: string): Promise<boolean> {
+  if (isTauri()) {
+    return invoke<boolean>("remove_worker", { id });
+  }
+  return httpRequest<boolean>(`/api/workers/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function toggleWorker(
+  req: ToggleWorkerRequest,
+): Promise<WorkerPoolSnapshot> {
+  if (isTauri()) {
+    return invoke<WorkerPoolSnapshot>("toggle_worker", {
+      id: req.id ?? null,
+      enabled: req.enabled,
+    });
+  }
+  return httpRequest<WorkerPoolSnapshot>("/api/workers/toggle", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function resetWorker(id: string): Promise<WorkerView> {
+  if (isTauri()) {
+    return invoke<WorkerView>("reset_worker", { id });
+  }
+  return httpRequest<WorkerView>(
+    `/api/workers/${encodeURIComponent(id)}/reset`,
+    { method: "POST" },
+  );
+}
+
+export async function testWorker(id: string): Promise<WorkerTestResult> {
+  if (isTauri()) {
+    return invoke<WorkerTestResult>("test_worker", { id });
+  }
+  return httpRequest<WorkerTestResult>(
+    `/api/workers/${encodeURIComponent(id)}/test`,
+    { method: "POST" },
+  );
+}
+
+export async function dispatchWorker(
+  req: DispatchWorkerRequest,
+): Promise<DispatchWorkerResponse> {
+  if (isTauri()) {
+    return invoke<DispatchWorkerResponse>("dispatch_worker", { req });
+  }
+  return httpRequest<DispatchWorkerResponse>("/api/workers/dispatch", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function rerunWorkerVerify(
+  id: string,
+  req?: RerunVerifyRequest,
+): Promise<WorkerJob> {
+  if (isTauri()) {
+    return invoke<WorkerJob>("rerun_worker_verify", {
+      id,
+      req: req ?? null,
+    });
+  }
+  return httpRequest<WorkerJob>(
+    `/api/workers/${encodeURIComponent(id)}/verify`,
+    {
+      method: "POST",
+      body: JSON.stringify(req ?? {}),
+    },
+  );
+}
+
+export async function getWorkerJob(jobId: string): Promise<WorkerJob> {
+  if (isTauri()) {
+    return invoke<WorkerJob>("get_worker_job", { jobId });
+  }
+  return httpRequest<WorkerJob>(
+    `/api/workers/jobs/${encodeURIComponent(jobId)}`,
+  );
+}
+
+export async function listQaHistory(query?: string): Promise<QaEntry[]> {
+  if (isTauri()) {
+    return invoke<QaEntry[]>("list_qa_history", { query: query ?? null });
+  }
+  const qs = query?.trim()
+    ? `?q=${encodeURIComponent(query.trim())}`
+    : "";
+  return httpRequest<QaEntry[]>(`/api/ask/history${qs}`);
+}
+
+export async function askQuestion(req: AskRequest): Promise<QaEntry> {
+  if (isTauri()) {
+    return invoke<QaEntry>("ask_question", { req });
+  }
+  return httpRequest<QaEntry>("/api/ask", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function pinQaEntry(
+  id: string,
+  pinned: boolean,
+): Promise<QaEntry> {
+  if (isTauri()) {
+    return invoke<QaEntry>("pin_qa_entry", { id, pinned });
+  }
+  return httpRequest<QaEntry>(`/api/ask/${encodeURIComponent(id)}/pin`, {
+    method: "POST",
+    body: JSON.stringify({ pinned }),
+  });
+}
+
+export async function deleteQaEntry(id: string): Promise<boolean> {
+  if (isTauri()) {
+    return invoke<boolean>("delete_qa_entry", { id });
+  }
+  return httpRequest<boolean>(`/api/ask/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function switchWorkspace(
+  workspaceRoot: string,
+): Promise<HubStateSnapshot> {
+  if (isTauri()) {
+    return invoke<HubStateSnapshot>("switch_workspace", { workspaceRoot });
+  }
+  return httpRequest<HubStateSnapshot>("/api/workspace/switch", {
+    method: "POST",
+    body: JSON.stringify({ workspace_root: workspaceRoot }),
+  });
+}
+
+export async function listProjects(): Promise<ProjectRegistrySnapshot> {
+  if (isTauri()) {
+    return invoke<ProjectRegistrySnapshot>("list_projects");
+  }
+  return httpRequest<ProjectRegistrySnapshot>("/api/projects");
+}
+
+export async function switchProject(
+  projectId: string,
+): Promise<HubStateSnapshot> {
+  if (isTauri()) {
+    return invoke<HubStateSnapshot>("switch_project", { projectId });
+  }
+  return httpRequest<HubStateSnapshot>("/api/projects/switch", {
+    method: "POST",
+    body: JSON.stringify({ project_id: projectId }),
+  });
+}
+
+export async function pinProject(
+  id: string,
+  pinned: boolean,
+): Promise<ProjectRegistrySnapshot> {
+  if (isTauri()) {
+    return invoke<ProjectRegistrySnapshot>("pin_project", { id, pinned });
+  }
+  return httpRequest<ProjectRegistrySnapshot>(
+    `/api/projects/${encodeURIComponent(id)}/pin`,
+    {
+      method: "POST",
+      body: JSON.stringify({ pinned }),
+    },
+  );
+}
+
+export async function hideProject(
+  id: string,
+  hidden: boolean,
+): Promise<ProjectRegistrySnapshot> {
+  if (isTauri()) {
+    return invoke<ProjectRegistrySnapshot>("hide_project", { id, hidden });
+  }
+  return httpRequest<ProjectRegistrySnapshot>(
+    `/api/projects/${encodeURIComponent(id)}/hide`,
+    {
+      method: "POST",
+      body: JSON.stringify({ hidden }),
+    },
+  );
+}
+
+export async function getCatalog(refresh?: boolean): Promise<CatalogSnapshot> {
+  if (isTauri()) {
+    return invoke<CatalogSnapshot>("get_catalog", {
+      refresh: refresh ?? null,
+    });
+  }
+  const qs = refresh !== undefined ? `?refresh=${String(refresh)}` : "";
+  return httpRequest<CatalogSnapshot>(`/api/catalog${qs}`);
+}
+
+export async function getBriefing(params: {
+  task: string;
+  maxTokens?: number;
+  relatedPaths?: string[];
+}): Promise<BriefingPackage> {
+  if (isTauri()) {
+    return invoke<BriefingPackage>("get_briefing", {
+      task: params.task,
+      maxTokens: params.maxTokens ?? null,
+      relatedPaths: params.relatedPaths ?? null,
+    });
+  }
+  return httpRequest<BriefingPackage>("/api/briefing", {
+    method: "POST",
+    body: JSON.stringify({
+      task: params.task,
+      max_tokens: params.maxTokens,
+      related_paths: params.relatedPaths,
+    }),
+  });
+}
+
+export async function listResearch(
+  includeStaleOnly?: boolean,
+): Promise<ResearchDoc[]> {
+  if (isTauri()) {
+    return invoke<ResearchDoc[]>("list_research", {
+      includeStaleOnly: includeStaleOnly ?? null,
+    });
+  }
+  const qs =
+    includeStaleOnly !== undefined
+      ? `?stale_only=${String(includeStaleOnly)}`
+      : "";
+  return httpRequest<ResearchDoc[]>(`/api/research${qs}`);
+}
+
+export async function listLeases(): Promise<ResourceLease[]> {
+  if (isTauri()) {
+    return invoke<ResourceLease[]>("list_leases");
+  }
+  return httpRequest<ResourceLease[]>("/api/leases");
+}
+
+export async function releaseLease(leaseId: string): Promise<boolean> {
+  if (isTauri()) {
+    return invoke<boolean>("release_lease", { leaseId });
+  }
+  return httpRequest<boolean>(`/api/leases/${encodeURIComponent(leaseId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function resolveApproval(
+  approvalId: string,
+  decision: ApprovalDecision,
+): Promise<PendingApproval> {
+  if (isTauri()) {
+    return invoke<PendingApproval>("resolve_approval", {
+      approvalId,
+      decision,
+    });
+  }
+  return httpRequest<PendingApproval>(
+    `/api/approvals/${encodeURIComponent(approvalId)}/resolve`,
+    {
+      method: "POST",
+      body: JSON.stringify({ decision }),
+    },
+  );
+}
+
+export async function approveTidyPlan(
+  planId: string,
+  approved: boolean,
+): Promise<TidyPlan> {
+  if (isTauri()) {
+    return invoke<TidyPlan>("approve_tidy_plan", { planId, approved });
+  }
+  return httpRequest<TidyPlan>(
+    `/api/tidy/${encodeURIComponent(planId)}/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify({ approved }),
+    },
+  );
+}
+
+export async function getProactiveStatus(): Promise<ProactiveStatus> {
+  if (isTauri()) {
+    return invoke<ProactiveStatus>("get_proactive_status");
+  }
+  return httpRequest<ProactiveStatus>("/api/proactive/status");
+}
+
+export async function toggleProactive(
+  enabled: boolean,
+): Promise<ProactiveStatus> {
+  if (isTauri()) {
+    return invoke<ProactiveStatus>("toggle_proactive", { enabled });
+  }
+  return httpRequest<ProactiveStatus>("/api/proactive/toggle", {
+    method: "POST",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function snoozeProactive(
+  minutes: number,
+): Promise<ProactiveStatus> {
+  if (isTauri()) {
+    return invoke<ProactiveStatus>("snooze_proactive", { minutes });
+  }
+  return httpRequest<ProactiveStatus>("/api/proactive/snooze", {
+    method: "POST",
+    body: JSON.stringify({ minutes }),
+  });
+}
+
+export async function muteProactiveTrigger(
+  triggerId: ProactiveTriggerId,
+  muted: boolean,
+): Promise<ProactiveStatus> {
+  if (isTauri()) {
+    return invoke<ProactiveStatus>("mute_proactive_trigger", {
+      triggerId,
+      muted,
+    });
+  }
+  return httpRequest<ProactiveStatus>("/api/proactive/mute", {
+    method: "POST",
+    body: JSON.stringify({ trigger_id: triggerId, muted }),
+  });
+}
+
+export async function getOrchestrationSkill(): Promise<{
+  content: string;
+  source: string;
+  playbook?: string | null;
+}> {
+  if (isTauri()) {
+    return invoke<{
+      content: string;
+      source: string;
+      playbook?: string | null;
+    }>("get_orchestration_skill");
+  }
+  return httpRequest<{
+    content: string;
+    source: string;
+    playbook?: string | null;
+  }>("/api/orchestration/skill");
 }
 
 export function subscribeEvents(onEvent: (event: HubEvent) => void): () => void {

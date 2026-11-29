@@ -2,27 +2,48 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(name = "pine", about = "Pineburst multi-agent coding workbench")]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
     /// Run in MCP stdio proxy mode for agents that only support stdio
     #[arg(long)]
     mcp_stdio: bool,
+
+    /// Run headless Hub (Axum + MCP + Pulse + Watcher + Branch + Stream) without Tauri GUI
+    #[arg(long)]
+    headless: bool,
 
     /// Agent identifier tag when running as MCP stdio proxy
     #[arg(long, default_value = "agent")]
     agent: String,
 
-    /// Workspace root directory (defaults to current working directory)
+    /// Working directory / project path for MCP stdio proxy or headless mode
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+
+    /// Workspace root directory (defaults to --cwd or current working directory)
     #[arg(long)]
     workspace: Option<PathBuf>,
 
-    /// Hub HTTP/MCP port
-    #[arg(long, default_value_t = pineburst_lib::hub::DEFAULT_HUB_PORT)]
-    port: u16,
+    /// Hub HTTP/MCP port (defaults to ~/.pineburst/hub.json in stdio proxy mode, or 47831)
+    #[arg(long)]
+    port: Option<u16>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Configure Pineburst MCP server and Pulse hooks for AI coding agents
+    Setup(pineburst_lib::setup::SetupArgs),
+    /// Check pine binary, Hub health, and agent MCP/hook configurations
+    Doctor(pineburst_lib::setup::DoctorArgs),
+    /// Remove Pineburst MCP server and Pulse hooks from AI coding agent configs
+    Uninstall(pineburst_lib::setup::UninstallArgs),
 }
 
 fn main() {
@@ -34,10 +55,38 @@ fn main() {
 
     let cli = Cli::parse();
 
+    match cli.command {
+        Some(Commands::Setup(args)) => {
+            if let Err(err) = pineburst_lib::setup::execute_setup(&args) {
+                eprintln!("pine setup error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some(Commands::Doctor(args)) => {
+            let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+            if let Err(err) = rt.block_on(pineburst_lib::setup::execute_doctor(&args)) {
+                eprintln!("pine doctor error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some(Commands::Uninstall(args)) => {
+            if let Err(err) = pineburst_lib::setup::execute_uninstall(&args) {
+                eprintln!("pine uninstall error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        None => {}
+    }
+
     if cli.mcp_stdio {
         let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+        let proxy_cwd = cli.cwd.or(cli.workspace);
         if let Err(err) = rt.block_on(pineburst_lib::stdio_proxy::run_stdio_proxy(
             cli.agent,
+            proxy_cwd,
             cli.port,
         )) {
             eprintln!("pine stdio proxy error: {err}");
@@ -48,6 +97,107 @@ fn main() {
 
     let workspace = cli
         .workspace
+        .or(cli.cwd)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    pineburst_lib::run_gui(workspace, cli.port);
+    let port = cli.port.unwrap_or(pineburst_lib::hub::DEFAULT_HUB_PORT);
+
+    if cli.headless {
+        let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+        if let Err(err) = rt.block_on(pineburst_lib::run_headless(workspace, port)) {
+            eprintln!("pine headless hub error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    pineburst_lib::run_gui(workspace, port);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_preserves_top_level_flags_and_parses_subcommands() {
+        let stdio = Cli::try_parse_from([
+            "pine",
+            "--mcp-stdio",
+            "--agent",
+            "claude-code",
+            "--cwd",
+            "/tmp/repo",
+            "--port",
+            "47831",
+        ])
+        .unwrap();
+        assert!(stdio.command.is_none());
+        assert!(stdio.mcp_stdio);
+        assert_eq!(stdio.agent, "claude-code");
+        assert_eq!(stdio.cwd, Some(PathBuf::from("/tmp/repo")));
+        assert_eq!(stdio.port, Some(47831));
+
+        let headless = Cli::try_parse_from([
+            "pine",
+            "--headless",
+            "--workspace",
+            "/tmp/ws",
+            "--port",
+            "48000",
+        ])
+        .unwrap();
+        assert!(headless.command.is_none());
+        assert!(headless.headless);
+        assert_eq!(headless.workspace, Some(PathBuf::from("/tmp/ws")));
+        assert_eq!(headless.port, Some(48000));
+
+        let setup = Cli::try_parse_from([
+            "pine",
+            "setup",
+            "--agent",
+            "cursor",
+            "--scope",
+            "project",
+            "--no-hooks",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match setup.command {
+            Some(Commands::Setup(args)) => {
+                assert_eq!(args.agent, "cursor");
+                assert_eq!(args.scope, "project");
+                assert!(!args.hooks_enabled());
+                assert!(args.dry_run);
+                assert!(args.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let doctor = Cli::try_parse_from(["pine", "doctor", "--port", "49000", "--json"]).unwrap();
+        match doctor.command {
+            Some(Commands::Doctor(args)) => {
+                assert_eq!(args.port, 49000);
+                assert!(args.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let uninstall = Cli::try_parse_from([
+            "pine",
+            "uninstall",
+            "--agent",
+            "codex",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match uninstall.command {
+            Some(Commands::Uninstall(args)) => {
+                assert_eq!(args.agent, "codex");
+                assert!(args.dry_run);
+                assert!(args.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

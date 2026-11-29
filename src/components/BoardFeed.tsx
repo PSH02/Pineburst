@@ -1,0 +1,1965 @@
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  AtSign,
+  BellOff,
+  BookOpen,
+  Check,
+  Copy,
+  ExternalLink,
+  FileCode2,
+  FileDiff,
+  FlaskConical,
+  FolderKanban,
+  GitBranch,
+  Loader2,
+  Paperclip,
+  Play,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  X,
+} from "lucide-react";
+import { useTranslation } from "../i18n";
+import type {
+  AgentSession,
+  ApprovalDecision,
+  AvailableWorkerInfo,
+  BoardMessage,
+  BoardPostRequest,
+  DiffStat,
+  DispatchWorkerRequest,
+  PendingApproval,
+  ProactiveStatus,
+  ProactiveTriggerId,
+  RerunVerifyRequest,
+  WorkerStatus,
+  WorkerTier,
+  WorkerView,
+} from "../types/pineburst";
+import {
+  copyToClipboardForAgent,
+  formatBoardMessageForAgent,
+} from "../utils/agentCopy";
+import {
+  FruitAvatar,
+  PineappleMascot,
+  getFruitPastelColor,
+  resolveAgentFruit,
+  statusToFruitExpression,
+  type FruitExpression,
+} from "./FruitIcons";
+
+interface BoardFeedProps {
+  messages: BoardMessage[];
+  agents: AgentSession[];
+  workers?: WorkerView[];
+  pendingApprovals?: PendingApproval[];
+  proactiveStatus?: ProactiveStatus | null;
+  activeFilePath: string | null;
+  onPostBoard: (req: BoardPostRequest) => Promise<unknown> | void;
+  onOpenRelatedPath: (path: string, agentId?: string) => void;
+  onResetWorker?: (id: string) => Promise<unknown> | void;
+  onRetryWithWorker?: (
+    workerId: string,
+    task: string,
+    relatedPath?: string | null,
+  ) => Promise<unknown> | void;
+  onRerunVerify?: (
+    workerId: string,
+    req?: RerunVerifyRequest,
+  ) => Promise<unknown> | void;
+  onViewDiff?: (
+    path: string,
+    workerId?: string,
+    worktreePath?: string | null,
+  ) => void;
+  onResolveApproval?: (
+    approvalId: string,
+    decision: ApprovalDecision,
+  ) => Promise<unknown> | void;
+  onApproveTidyPlan?: (
+    planId: string,
+    approved: boolean,
+  ) => Promise<unknown> | void;
+  onMuteProactiveTrigger?: (
+    triggerId: ProactiveTriggerId,
+    muted: boolean,
+  ) => Promise<unknown> | void;
+  onDispatchWorker?: (req: DispatchWorkerRequest) => Promise<unknown> | void;
+}
+
+interface MentionEntity {
+  id: string;
+  name: string;
+  color: string;
+  avatar?: string | null;
+  status?: string | null;
+}
+
+type WorkerAlertKind =
+  | "worker_disabled"
+  | "worker_exhausted"
+  | "worker_delegated";
+
+interface WorkerAlertMetadata {
+  kind: WorkerAlertKind;
+  workerId: string | null;
+  delegatedTo: string | null;
+  task: string | null;
+  relatedPath: string | null;
+  availableWorkers: AvailableWorkerInfo[];
+}
+
+interface WorkerEvidenceMetadata {
+  workerId: string | null;
+  jobId: string | null;
+  tier: WorkerTier | null;
+  verified: boolean;
+  verifyRan: boolean;
+  verifyCmd: string | null;
+  verifyExitCode: number | null;
+  verifyAttempts: number;
+  verifyOutput: string | null;
+  worktreePath: string | null;
+  branchName: string | null;
+  diffStat: DiffStat | null;
+  changedFiles: string[];
+}
+
+interface BriefingIssuedMetadata {
+  task: string | null;
+  pointersCount: number;
+  researchCount: number;
+  canonicalCount: number;
+  excludedCount: number;
+  docSectionsCount: number;
+  legacyWarningsCount: number;
+}
+
+interface ReconsiderAuditMetadata {
+  resource: string | null;
+  reason: string | null;
+  justification: string | null;
+  preferInstead: string | null;
+  maxDiffLines: number | null;
+  constraints: string[];
+}
+
+interface ResearchUpdatedMetadata {
+  topic: string | null;
+  path: string | null;
+  status: string | null;
+  supersededBy: string | null;
+  isStale: boolean;
+  staleReason: string | null;
+}
+
+interface TidyMoveItem {
+  from: string;
+  to: string;
+  reason: string | null;
+}
+
+interface TidyPlanMetadata {
+  planId: string;
+  status: string | null;
+  estimatedBlastRadius: number | null;
+  moveCount: number;
+  moves: TidyMoveItem[];
+}
+
+interface ApprovalRequestMetadata {
+  approvalId: string;
+  resource: string;
+  actionKind: string;
+  reason: string | null;
+  status: string | null;
+}
+
+interface LeaseConflictMetadata {
+  resource: string;
+  heldBy: string;
+  mode: string | null;
+  expiresInSec: number | null;
+}
+
+interface ProactivePromptMetadata {
+  triggerId: ProactiveTriggerId;
+  headline: string | null;
+  promptText: string;
+  relatedPaths: string[];
+}
+
+function isWorkerStatus(value: unknown): value is WorkerStatus {
+  return (
+    value === "standby" ||
+    value === "running" ||
+    value === "verifying" ||
+    value === "disabled" ||
+    value === "exhausted"
+  );
+}
+
+function isWorkerTier(value: unknown): value is WorkerTier {
+  return value === "heavy" || value === "standard" || value === "fast";
+}
+
+function isProactiveTriggerId(value: unknown): value is ProactiveTriggerId {
+  return (
+    value === "thrashing" ||
+    value === "post_milestone" ||
+    value === "hygiene_alert" ||
+    value === "welcome_back"
+  );
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : null;
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (item): item is string =>
+      typeof item === "string" && item.trim().length > 0,
+  );
+}
+
+function countFromField(
+  meta: Record<string, unknown>,
+  countKey: string,
+  arrayKey: string,
+): number {
+  const num = finiteNumber(meta[countKey]);
+  if (num !== null) return num;
+  const arr = meta[arrayKey];
+  return Array.isArray(arr) ? arr.length : 0;
+}
+
+function parseDiffStat(raw: unknown): DiffStat | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const filesChanged = finiteNumber(rec.files_changed);
+  const insertions = finiteNumber(rec.insertions);
+  const deletions = finiteNumber(rec.deletions);
+  const totalLines = finiteNumber(rec.total_lines);
+  if (
+    filesChanged === null ||
+    insertions === null ||
+    deletions === null ||
+    totalLines === null
+  ) {
+    return null;
+  }
+  return {
+    files_changed: filesChanged,
+    insertions,
+    deletions,
+    total_lines: totalLines,
+    blast_radius_warning: Boolean(rec.blast_radius_warning),
+    max_diff_lines: finiteNumber(rec.max_diff_lines),
+  };
+}
+
+function parseWorkerEvidenceMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): WorkerEvidenceMetadata | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  if (metadata.kind !== "worker_evidence") return null;
+
+  return {
+    workerId: nonEmptyString(metadata.worker_id),
+    jobId: nonEmptyString(metadata.job_id),
+    tier: isWorkerTier(metadata.tier) ? metadata.tier : null,
+    verified: Boolean(metadata.verified),
+    verifyRan: Boolean(metadata.verify_ran),
+    verifyCmd: nonEmptyString(metadata.verify_cmd),
+    verifyExitCode: finiteNumber(metadata.verify_exit_code),
+    verifyAttempts: finiteNumber(metadata.verify_attempts) ?? 0,
+    verifyOutput: nonEmptyString(metadata.verify_output),
+    worktreePath: nonEmptyString(metadata.worktree_path),
+    branchName: nonEmptyString(metadata.branch_name),
+    diffStat: parseDiffStat(metadata.diff_stat),
+    changedFiles: stringList(metadata.changed_files),
+  };
+}
+
+function parseWorkerAlertMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): WorkerAlertMetadata | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const rawKind = metadata.kind;
+  if (
+    rawKind !== "worker_disabled" &&
+    rawKind !== "worker_exhausted" &&
+    rawKind !== "worker_delegated"
+  ) {
+    return null;
+  }
+
+  const availableWorkers: AvailableWorkerInfo[] = [];
+  if (Array.isArray(metadata.available_workers)) {
+    for (const item of metadata.available_workers) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (
+        typeof rec.id === "string" &&
+        rec.id.trim() &&
+        typeof rec.display_name === "string" &&
+        rec.display_name.trim()
+      ) {
+        availableWorkers.push({
+          id: rec.id,
+          display_name: rec.display_name,
+          role: typeof rec.role === "string" ? rec.role : "",
+          fruit_icon:
+            typeof rec.fruit_icon === "string" ? rec.fruit_icon : null,
+          status: isWorkerStatus(rec.status) ? rec.status : "standby",
+        });
+      }
+    }
+  }
+
+  return {
+    kind: rawKind,
+    workerId: nonEmptyString(metadata.worker_id),
+    delegatedTo: nonEmptyString(metadata.delegated_to),
+    task: nonEmptyString(metadata.task),
+    relatedPath: nonEmptyString(metadata.related_path),
+    availableWorkers,
+  };
+}
+
+function parseBriefingIssued(
+  metadata: Record<string, unknown> | null | undefined,
+): BriefingIssuedMetadata | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  if (metadata.kind !== "briefing_issued") return null;
+  return {
+    task: nonEmptyString(metadata.task),
+    pointersCount:
+      finiteNumber(metadata.pointer_count) ??
+      countFromField(metadata, "pointers_count", "pointers"),
+    researchCount: countFromField(metadata, "research_count", "research"),
+    canonicalCount: countFromField(
+      metadata,
+      "canonical_count",
+      "canonical_refs",
+    ),
+    excludedCount: countFromField(
+      metadata,
+      "excluded_count",
+      "excluded_candidates",
+    ),
+    docSectionsCount: countFromField(
+      metadata,
+      "doc_sections_count",
+      "doc_sections",
+    ),
+    legacyWarningsCount: countFromField(
+      metadata,
+      "legacy_warnings_count",
+      "legacy_warnings",
+    ),
+  };
+}
+
+function parseReconsiderAudit(
+  metadata: Record<string, unknown> | null | undefined,
+): ReconsiderAuditMetadata | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  if (metadata.kind !== "reconsider_audit") return null;
+  const constraintsRaw = metadata.constraints;
+  const constraints = Array.isArray(constraintsRaw)
+    ? stringList(constraintsRaw)
+    : nonEmptyString(constraintsRaw)
+      ? [nonEmptyString(constraintsRaw)!]
+      : [];
+  return {
+    resource: nonEmptyString(metadata.resource),
+    reason: nonEmptyString(metadata.reason),
+    justification: nonEmptyString(metadata.justification),
+    preferInstead: nonEmptyString(metadata.prefer_instead),
+    maxDiffLines: finiteNumber(metadata.max_diff_lines),
+    constraints,
+  };
+}
+
+function parseResearchUpdated(
+  metadata: Record<string, unknown> | null | undefined,
+  fallbackPath: string | null,
+): ResearchUpdatedMetadata | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  if (metadata.kind !== "research_updated") return null;
+  const supersededList = stringList(metadata.superseded);
+  return {
+    topic: nonEmptyString(metadata.topic),
+    path: nonEmptyString(metadata.path) ?? fallbackPath,
+    status: nonEmptyString(metadata.status),
+    supersededBy:
+      nonEmptyString(metadata.superseded_by) ??
+      (supersededList.length > 0 ? supersededList.join(", ") : null),
+    isStale: Boolean(metadata.is_stale),
+    staleReason: nonEmptyString(metadata.stale_reason),
+  };
+}
+
+function parseTidyPlan(
+  metadata: Record<string, unknown> | null | undefined,
+): TidyPlanMetadata | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  if (metadata.kind !== "tidy_plan") return null;
+  const planId = nonEmptyString(metadata.plan_id);
+  if (!planId) return null;
+
+  const moves: TidyMoveItem[] = [];
+  if (Array.isArray(metadata.moves)) {
+    for (const item of metadata.moves) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const from = nonEmptyString(rec.from);
+      const to = nonEmptyString(rec.to);
+      if (from && to) {
+        moves.push({ from, to, reason: nonEmptyString(rec.reason) });
+      }
+    }
+  }
+
+  return {
+    planId,
+    status: nonEmptyString(metadata.status),
+    estimatedBlastRadius: finiteNumber(metadata.estimated_blast_radius),
+    moveCount: finiteNumber(metadata.move_count) ?? moves.length,
+    moves,
+  };
+}
+
+function parseApprovalRequest(
+  metadata: Record<string, unknown> | null | undefined,
+): ApprovalRequestMetadata | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  if (metadata.kind !== "approval_request") return null;
+  const approvalId = nonEmptyString(metadata.approval_id);
+  const resource = nonEmptyString(metadata.resource);
+  const actionKind = nonEmptyString(metadata.action_kind);
+  if (!approvalId || !resource) return null;
+  return {
+    approvalId,
+    resource,
+    actionKind: actionKind ?? "protected",
+    reason: nonEmptyString(metadata.reason),
+    status: nonEmptyString(metadata.status),
+  };
+}
+
+function parseLeaseConflict(
+  metadata: Record<string, unknown> | null | undefined,
+): LeaseConflictMetadata | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  if (metadata.kind !== "lease_conflict") return null;
+  const resource = nonEmptyString(metadata.resource);
+  if (!resource) return null;
+  return {
+    resource,
+    heldBy:
+      nonEmptyString(metadata.held_by_name) ??
+      nonEmptyString(metadata.held_by) ??
+      nonEmptyString(metadata.holder) ??
+      "unknown",
+    mode: nonEmptyString(metadata.mode),
+    expiresInSec: finiteNumber(metadata.expires_in_sec),
+  };
+}
+
+function parseProactivePrompt(
+  metadata: Record<string, unknown> | null | undefined,
+  fallbackContent: string,
+  fallbackPath: string | null,
+): ProactivePromptMetadata | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  if (metadata.kind !== "proactive_prompt") return null;
+  const triggerId = isProactiveTriggerId(metadata.trigger_id)
+    ? metadata.trigger_id
+    : "post_milestone";
+  const promptText =
+    nonEmptyString(metadata.prompt_text) ?? fallbackContent.trim();
+  const relatedPaths = stringList(metadata.related_paths);
+  if (relatedPaths.length === 0 && fallbackPath) {
+    relatedPaths.push(fallbackPath);
+  }
+  return {
+    triggerId,
+    headline: nonEmptyString(metadata.headline),
+    promptText,
+    relatedPaths,
+  };
+}
+
+function tierBadgeMeta(
+  tier: WorkerTier,
+  t: ReturnType<typeof useTranslation>["t"],
+): { label: string; className: string } {
+  switch (tier) {
+    case "heavy":
+      return {
+        label: t("hub.tierHeavy"),
+        className:
+          "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+      };
+    case "fast":
+      return {
+        label: t("hub.tierFast"),
+        className:
+          "border-[var(--pb-accent)]/25 bg-[var(--pb-accent-soft)] text-[var(--pb-accent)]",
+      };
+    case "standard":
+    default:
+      return {
+        label: t("hub.tierStandard"),
+        className:
+          "border-[var(--pb-border)] bg-[var(--pb-subtle)] text-[var(--pb-text-muted)]",
+      };
+  }
+}
+
+function formatRelativeTime(isoTimestamp: string, nowMs: number): string {
+  const parsed = Date.parse(isoTimestamp);
+  if (Number.isNaN(parsed)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  if (diffSec < 10) return "just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return `${Math.floor(diffHr / 24)}d ago`;
+}
+
+function messageHasMention(msg: BoardMessage, targetAgentId?: string): boolean {
+  const lowerContent = msg.content.toLowerCase();
+  if (!targetAgentId) {
+    if (msg.to_agent && msg.to_agent.trim().length > 0) return true;
+    return /(^|\s)@[a-zA-Z0-9_-]+/.test(msg.content);
+  }
+  const needle = targetAgentId.toLowerCase();
+  if (
+    msg.to_agent?.toLowerCase() === needle ||
+    msg.to_agent?.toLowerCase() === "all"
+  ) {
+    return true;
+  }
+  return (
+    lowerContent.includes(`@${needle}`) || /(^|\s)@all\b/i.test(msg.content)
+  );
+}
+
+function renderHighlightedContent(
+  content: string,
+  agentByIdOrName: Map<string, MentionEntity>,
+) {
+  const parts = content.split(/(@[a-zA-Z0-9_-]+)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("@") && part.length > 1) {
+      const token = part.slice(1).toLowerCase();
+      if (token === "all") {
+        return (
+          <span
+            key={idx}
+            className="mx-0.5 inline-flex items-center rounded bg-[var(--pb-accent-soft)] px-1 py-0.2 font-mono text-[11px] font-medium text-[var(--pb-accent)]"
+          >
+            {part}
+          </span>
+        );
+      }
+      const matched = agentByIdOrName.get(token);
+      const fruit = resolveAgentFruit(matched?.id ?? token, matched?.avatar);
+      const color = matched?.color ?? getFruitPastelColor(fruit);
+      return (
+        <span
+          key={idx}
+          className="mx-0.5 inline-flex items-center rounded px-1 py-0.2 font-mono text-[11px] font-medium text-[var(--pb-text)]"
+          style={{
+            backgroundColor: `${color}2b`,
+          }}
+        >
+          {part}
+        </span>
+      );
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
+function proactiveTriggerLabel(
+  triggerId: ProactiveTriggerId,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (triggerId) {
+    case "thrashing":
+      return t("proactive.triggerThrashing");
+    case "post_milestone":
+      return t("proactive.triggerPostMilestone");
+    case "hygiene_alert":
+      return t("proactive.triggerHygieneAlert");
+    case "welcome_back":
+      return t("proactive.triggerWelcomeBack");
+  }
+}
+
+function WorkerEvidenceCard({
+  msg,
+  evidence,
+  busyActionKey,
+  onRunAction,
+  onOpenRelatedPath,
+  onViewDiff,
+  onRerunVerify,
+}: {
+  msg: BoardMessage;
+  evidence: WorkerEvidenceMetadata;
+  busyActionKey: string | null;
+  onRunAction: (
+    msgId: number,
+    actionKey: string,
+    fn: () => Promise<unknown> | void,
+  ) => Promise<void>;
+  onOpenRelatedPath: (path: string, agentId?: string) => void;
+  onViewDiff?: (
+    path: string,
+    workerId?: string,
+    worktreePath?: string | null,
+  ) => void;
+  onRerunVerify?: (
+    workerId: string,
+    req?: RerunVerifyRequest,
+  ) => Promise<unknown> | void;
+}) {
+  const { t } = useTranslation();
+  const tierMeta = evidence.tier ? tierBadgeMeta(evidence.tier, t) : null;
+  const targetPath = evidence.changedFiles[0] ?? msg.related_path ?? null;
+  const canViewDiff = Boolean(targetPath);
+  const canRerunVerify = Boolean(onRerunVerify) && Boolean(evidence.workerId);
+  const rerunKey = `verify:${msg.id}:${evidence.workerId ?? ""}`;
+  const isRerunning = busyActionKey === rerunKey;
+
+  const openFile = (filePath: string) => {
+    if (onViewDiff) {
+      onViewDiff(
+        filePath,
+        evidence.workerId ?? undefined,
+        evidence.worktreePath,
+      );
+    } else {
+      onOpenRelatedPath(filePath, evidence.workerId ?? msg.from_agent);
+    }
+  };
+
+  return (
+    <div className="mt-2 ml-[24px] space-y-2 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-elevated)]/75 p-2.5 shadow-[var(--pb-shadow-sm)]">
+      {/* Header Badges */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {evidence.verifyRan &&
+          (evidence.verified ? (
+            <span
+              title={
+                evidence.verifyExitCode !== null
+                  ? `Verify passed (exit ${evidence.verifyExitCode})`
+                  : "Verify passed"
+              }
+              className="inline-flex items-center rounded border border-[var(--pb-accent)]/25 bg-[var(--pb-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--pb-accent)]"
+            >
+              {t("board.evidenceVerified")}
+            </span>
+          ) : (
+            <span
+              title={
+                evidence.verifyExitCode !== null
+                  ? `Verify failed (exit ${evidence.verifyExitCode})`
+                  : "Verify failed"
+              }
+              className="inline-flex items-center rounded border border-[var(--pb-danger)]/25 bg-[var(--pb-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--pb-danger)]"
+            >
+              {t("board.evidenceFailed")}
+            </span>
+          ))}
+
+        {evidence.verifyRan && evidence.verifyAttempts > 1 && (
+          <span className="inline-flex items-center rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[var(--pb-text-muted)]">
+            {evidence.verifyAttempts} tries
+          </span>
+        )}
+
+        {tierMeta && (
+          <span
+            className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none ${tierMeta.className}`}
+          >
+            {tierMeta.label}
+          </span>
+        )}
+
+        {evidence.branchName && (
+          <span
+            className="inline-flex max-w-[160px] items-center gap-1 truncate rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--pb-text-muted)]"
+            title={
+              evidence.worktreePath
+                ? `${evidence.branchName} (${evidence.worktreePath})`
+                : evidence.branchName
+            }
+          >
+            <GitBranch className="h-2.5 w-2.5 shrink-0 text-[var(--pb-text-faint)]" />
+            <span className="truncate">{evidence.branchName}</span>
+          </span>
+        )}
+      </div>
+
+      {/* Diff Summary + Blast Radius Warning */}
+      {evidence.diffStat && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--pb-text-muted)]">
+          <span className="font-mono text-[10.5px] tabular-nums">
+            <span className="text-[var(--pb-accent)]">
+              +{evidence.diffStat.insertions}
+            </span>{" "}
+            /{" "}
+            <span className="text-[var(--pb-danger)]">
+              -{evidence.diffStat.deletions}
+            </span>{" "}
+            lines · {evidence.diffStat.files_changed} files
+          </span>
+
+          {evidence.diffStat.blast_radius_warning && (
+            <span
+              className="inline-flex items-center gap-1 rounded border border-[var(--pb-warning)]/30 bg-[var(--pb-warning-soft)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--pb-warning)]"
+              title={
+                evidence.diffStat.max_diff_lines != null
+                  ? `Diff (${evidence.diffStat.total_lines} lines) exceeds limit of ${evidence.diffStat.max_diff_lines} lines`
+                  : `Diff (${evidence.diffStat.total_lines} lines) exceeds blast radius threshold`
+              }
+            >
+              <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+              <span>
+                {t("board.blastRadiusWarning")}
+                {evidence.diffStat.max_diff_lines != null
+                  ? ` (> ${evidence.diffStat.max_diff_lines} lines)`
+                  : ""}
+              </span>
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Verify Command & Output */}
+      {(evidence.verifyCmd || evidence.verifyOutput) && (
+        <div className="overflow-hidden rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)]">
+          {evidence.verifyCmd && (
+            <div className="flex items-center gap-1.5 border-b border-[var(--pb-border)] px-2 py-1 font-mono text-[10.5px] text-[var(--pb-text-muted)]">
+              <Terminal className="h-2.5 w-2.5 shrink-0 text-[var(--pb-text-faint)]" />
+              <span className="truncate" title={evidence.verifyCmd}>
+                {evidence.verifyCmd}
+              </span>
+            </div>
+          )}
+          {evidence.verifyOutput && (
+            <pre className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words bg-[var(--pb-subtle)] px-2 py-1.5 font-mono text-[10.5px] leading-relaxed text-[var(--pb-text)]">
+              {evidence.verifyOutput}
+            </pre>
+          )}
+        </div>
+      )}
+
+      {/* Clickable Changed Files */}
+      {evidence.changedFiles.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1">
+          {evidence.changedFiles.map((filePath) => (
+            <button
+              key={filePath}
+              type="button"
+              onClick={() => openFile(filePath)}
+              title={`Open ${filePath}`}
+              className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)] transition-colors hover:border-[var(--pb-border-strong)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+            >
+              <FileCode2 className="h-2.5 w-2.5 shrink-0 text-[var(--pb-text-faint)]" />
+              <span className="truncate">{filePath}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Action Row */}
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--pb-border)] pt-1.5">
+        {canViewDiff && targetPath && (
+          <button
+            type="button"
+            onClick={() => openFile(targetPath)}
+            title={targetPath}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--pb-text)] transition-transform hover:bg-[var(--pb-hover)] active:scale-95"
+          >
+            <FileDiff className="h-3 w-3 text-[var(--pb-text-muted)]" />
+            <span>{t("board.viewDiff")}</span>
+          </button>
+        )}
+
+        {canRerunVerify && evidence.workerId && (
+          <button
+            type="button"
+            disabled={busyActionKey !== null}
+            onClick={() => {
+              const wid = evidence.workerId!;
+              void onRunAction(msg.id, rerunKey, () =>
+                onRerunVerify?.(wid, {
+                  verify_cmd: evidence.verifyCmd,
+                  worktree_path: evidence.worktreePath,
+                  job_id: evidence.jobId,
+                }),
+              );
+            }}
+            title={evidence.verifyCmd ?? evidence.workerId}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--pb-text)] transition-transform hover:bg-[var(--pb-hover)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {isRerunning ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <ShieldCheck className="h-3 w-3 text-[var(--pb-accent)]" />
+            )}
+            <span>{t("board.rerunVerify")}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() =>
+            void copyToClipboardForAgent(
+              formatBoardMessageForAgent(msg),
+              evidence.workerId ?? msg.from_agent,
+            )
+          }
+          title={t("board.copyMessage")}
+          className="ml-auto inline-flex items-center gap-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--pb-text-muted)] transition-transform hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95"
+        >
+          <Copy className="h-2.5 w-2.5" />
+          <span>{t("copy.forAgent")}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function BoardFeed({
+  messages,
+  agents,
+  workers = [],
+  pendingApprovals = [],
+  proactiveStatus = null,
+  activeFilePath,
+  onPostBoard,
+  onOpenRelatedPath,
+  onResetWorker,
+  onRetryWithWorker,
+  onRerunVerify,
+  onViewDiff,
+  onResolveApproval,
+  onApproveTidyPlan,
+  onMuteProactiveTrigger,
+  onDispatchWorker,
+}: BoardFeedProps) {
+  const { t } = useTranslation();
+  const [mentionsOnly, setMentionsOnly] = useState(false);
+  const [targetFilter, setTargetFilter] = useState<string>("all");
+  const [toAgent, setToAgent] = useState<string>("");
+  const [relatedPath, setRelatedPath] = useState<string>("");
+  const [draft, setDraft] = useState<string>("");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [actionErrors, setActionErrors] = useState<Record<number, string>>({});
+  const [resolvedApprovals, setResolvedApprovals] = useState<
+    Record<string, ApprovalDecision>
+  >({});
+  const [resolvedTidyPlans, setResolvedTidyPlans] = useState<
+    Record<string, "approved" | "dismissed">
+  >({});
+  const [dismissedPromptIds, setDismissedPromptIds] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const listEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const agentByIdOrName = useMemo(() => {
+    const map = new Map<string, MentionEntity>();
+    for (const agent of agents) {
+      const entity: MentionEntity = {
+        id: agent.id,
+        name: agent.name,
+        color: agent.color,
+        avatar: agent.avatar ?? null,
+        status: agent.status,
+      };
+      map.set(agent.id.toLowerCase(), entity);
+      map.set(agent.name.toLowerCase(), entity);
+    }
+    for (const worker of workers) {
+      const entity: MentionEntity = {
+        id: worker.id,
+        name: worker.display_name,
+        color: worker.color,
+        avatar: worker.fruit_icon ?? worker.avatar,
+        status: worker.status,
+      };
+      if (!map.has(worker.id.toLowerCase())) {
+        map.set(worker.id.toLowerCase(), entity);
+      }
+      if (!map.has(worker.display_name.toLowerCase())) {
+        map.set(worker.display_name.toLowerCase(), entity);
+      }
+    }
+    return map;
+  }, [agents, workers]);
+
+  const pendingApprovalIds = useMemo(
+    () => new Set(pendingApprovals.map((a) => a.approval_id)),
+    [pendingApprovals],
+  );
+
+  const enabledWorkers = useMemo(
+    () =>
+      workers.filter(
+        (w) =>
+          w.enabled &&
+          w.status !== "disabled" &&
+          w.status !== "exhausted",
+      ),
+    [workers],
+  );
+
+  const runRecoveryAction = async (
+    msgId: number,
+    actionKey: string,
+    fn: () => Promise<unknown> | void,
+  ) => {
+    if (busyActionKey) return;
+    setBusyActionKey(actionKey);
+    setActionErrors((prev) => {
+      if (!(msgId in prev)) return prev;
+      const next = { ...prev };
+      delete next[msgId];
+      return next;
+    });
+    try {
+      await fn();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionErrors((prev) => ({ ...prev, [msgId]: msg }));
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const filteredMessages = useMemo(() => {
+    return messages.filter((msg) => {
+      if (dismissedPromptIds.has(msg.id)) return false;
+      if (targetFilter !== "all") {
+        if (mentionsOnly) {
+          if (!messageHasMention(msg, targetFilter)) return false;
+        } else {
+          const targetLower = targetFilter.toLowerCase();
+          const matchesParty =
+            msg.from_agent.toLowerCase() === targetLower ||
+            msg.to_agent?.toLowerCase() === targetLower ||
+            msg.to_agent?.toLowerCase() === "all" ||
+            msg.content.toLowerCase().includes(`@${targetLower}`) ||
+            /(^|\s)@all\b/i.test(msg.content);
+          if (!matchesParty) return false;
+        }
+      } else if (mentionsOnly) {
+        if (!messageHasMention(msg)) return false;
+      }
+      return true;
+    });
+  }, [messages, mentionsOnly, targetFilter, dismissedPromptIds]);
+
+  useEffect(() => {
+    listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [filteredMessages.length]);
+
+  const submitPost = async () => {
+    const trimmed = draft.trim();
+    if (!trimmed || sending) return;
+    setSending(true);
+    setSendError(null);
+    try {
+      await onPostBoard({
+        from_agent: "user",
+        to_agent: toAgent ? toAgent : null,
+        content: trimmed,
+        related_path: relatedPath.trim() ? relatedPath.trim() : null,
+      });
+      setDraft("");
+      setRelatedPath("");
+    } catch (err: unknown) {
+      setSendError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitPost();
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void submitPost();
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-[var(--pb-surface)]">
+      {/* Filter Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--pb-border)] px-2.5 py-2">
+        <div
+          className="inline-flex shrink-0 items-center rounded-lg bg-[var(--pb-subtle)] p-0.5 text-[11px]"
+          role="group"
+          aria-label="Board Filter"
+        >
+          <button
+            type="button"
+            onClick={() => setMentionsOnly(false)}
+            className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+              !mentionsOnly
+                ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
+                : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
+            }`}
+          >
+            {t("board.allAgents").replace("@", "")}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMentionsOnly(true)}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors ${
+              mentionsOnly
+                ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
+                : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
+            }`}
+          >
+            <AtSign className="h-2.5 w-2.5" />
+            Mentions
+          </button>
+        </div>
+
+        <select
+          value={targetFilter}
+          onChange={(e) => setTargetFilter(e.target.value)}
+          aria-label="Filter board by agent"
+          className="h-6 min-w-0 max-w-[128px] truncate rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 text-[11px] text-[var(--pb-text-muted)] focus:border-[var(--pb-border-strong)] focus:outline-none"
+        >
+          <option value="all">{t("board.allAgents")}</option>
+          {agents.length > 0 && (
+            <optgroup label={t("hub.activeAgents")}>
+              {agents.map((agent) => (
+                <option key={agent.id} value={agent.id}>
+                  {agent.name}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {workers.length > 0 && (
+            <optgroup label={t("hub.standbyWorkers")}>
+              {workers.map((worker) => (
+                <option key={worker.id} value={worker.id}>
+                  {worker.display_name}
+                </option>
+              ))}
+            </optgroup>
+          )}
+        </select>
+      </div>
+
+      {/* Message Stream */}
+      <div className="flex-1 overflow-y-auto divide-y divide-[var(--pb-border)] select-text">
+        {filteredMessages.length === 0 ? (
+          <div className="flex flex-col items-center px-4 py-10 text-center">
+            <PineappleMascot expression="standby" size={44} className="mb-2.5" />
+            <p className="text-[12px] font-medium text-[var(--pb-text)]">
+              {t("board.emptyTitle")}
+            </p>
+            <p className="mt-1 max-w-[220px] text-[11px] leading-relaxed text-[var(--pb-text-faint)]">
+              {t("board.emptyHint")}
+            </p>
+          </div>
+        ) : (
+          filteredMessages.map((msg) => {
+            const matchedSender = agentByIdOrName.get(
+              msg.from_agent.toLowerCase(),
+            );
+            const fruit = resolveAgentFruit(
+              msg.from_agent,
+              msg.from_agent_avatar ?? matchedSender?.avatar,
+            );
+            const senderName =
+              msg.from_agent_name ?? matchedSender?.name ?? msg.from_agent;
+            const targetSession = msg.to_agent
+              ? agentByIdOrName.get(msg.to_agent.toLowerCase())
+              : undefined;
+
+            const workerAlert = parseWorkerAlertMetadata(msg.metadata);
+            const workerEvidence = parseWorkerEvidenceMetadata(msg.metadata);
+            const briefingCard = parseBriefingIssued(msg.metadata);
+            const reconsiderCard = parseReconsiderAudit(msg.metadata);
+            const researchCard = parseResearchUpdated(
+              msg.metadata,
+              msg.related_path,
+            );
+            const tidyCard = parseTidyPlan(msg.metadata);
+            const approvalCard = parseApprovalRequest(msg.metadata);
+            const leaseConflictCard = parseLeaseConflict(msg.metadata);
+            const proactiveCard = parseProactivePrompt(
+              msg.metadata,
+              msg.content,
+              msg.related_path,
+            );
+
+            let avatarExpression: FruitExpression = statusToFruitExpression(
+              matchedSender?.status,
+            );
+            if (workerEvidence?.verifyRan) {
+              avatarExpression = workerEvidence.verified
+                ? "verified"
+                : "exhausted";
+            } else if (workerAlert?.kind === "worker_exhausted") {
+              avatarExpression = "exhausted";
+            } else if (proactiveCard) {
+              avatarExpression = "verifying";
+            }
+
+            const showRelatedPathChip =
+              Boolean(msg.related_path) &&
+              (!workerEvidence ||
+                !workerEvidence.changedFiles.includes(msg.related_path!)) &&
+              !researchCard;
+
+            const showResetButton =
+              workerAlert?.kind === "worker_exhausted" &&
+              Boolean(workerAlert.workerId) &&
+              Boolean(onResetWorker);
+            const showRetryButtons =
+              (workerAlert?.kind === "worker_exhausted" ||
+                workerAlert?.kind === "worker_disabled") &&
+              workerAlert.availableWorkers.length > 0 &&
+              Boolean(workerAlert.task) &&
+              Boolean(onRetryWithWorker);
+            const actionError = actionErrors[msg.id];
+
+            const approvalDecision = approvalCard
+              ? resolvedApprovals[approvalCard.approvalId]
+              : undefined;
+            const approvalStillPending =
+              Boolean(approvalCard) &&
+              !approvalDecision &&
+              (pendingApprovals.length === 0
+                ? (approvalCard?.status ?? "pending") === "pending"
+                : pendingApprovalIds.has(approvalCard!.approvalId));
+
+            const tidyState = tidyCard
+              ? resolvedTidyPlans[tidyCard.planId] ??
+                (tidyCard.status &&
+                tidyCard.status !== "pending" &&
+                tidyCard.status !== "proposed"
+                  ? tidyCard.status
+                  : undefined)
+              : undefined;
+
+            const isMutedTrigger = proactiveCard
+              ? proactiveStatus?.muted_triggers.includes(
+                  proactiveCard.triggerId,
+                ) ?? false
+              : false;
+
+            return (
+              <article
+                key={msg.id}
+                className="group px-3 py-2.5 transition-colors hover:bg-[var(--pb-hover)]/45"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <FruitAvatar
+                      fruit={fruit}
+                      agentId={msg.from_agent}
+                      expression={avatarExpression}
+                      size={18}
+                      className="shrink-0"
+                    />
+                    <span className="truncate text-[12px] font-semibold text-[var(--pb-text)]">
+                      {senderName}
+                    </span>
+                    {msg.to_agent && (
+                      <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)]">
+                        <ArrowRight className="h-2.5 w-2.5 text-[var(--pb-text-faint)]" />
+                        <span>@{targetSession?.name ?? msg.to_agent}</span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyToClipboardForAgent(
+                          formatBoardMessageForAgent(msg),
+                          senderName,
+                        )
+                      }
+                      title={t("board.copyMessage")}
+                      aria-label={t("board.copyMessage")}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--pb-text-faint)] opacity-75 transition-all hover:bg-[var(--pb-subtle)] hover:text-[var(--pb-text)] group-hover:opacity-100 active:scale-95"
+                    >
+                      <Copy className="h-3 w-3" />
+                    </button>
+                    <span
+                      className="text-[10.5px] tabular-nums text-[var(--pb-text-faint)]"
+                      title={msg.timestamp}
+                    >
+                      {formatRelativeTime(msg.timestamp, nowMs)}
+                    </span>
+                  </div>
+                </div>
+
+                {workerAlert?.kind === "worker_delegated" &&
+                  workerAlert.delegatedTo && (
+                    <div className="mt-1 pl-[24px]">
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--pb-accent)]">
+                        <GitBranch className="h-2.5 w-2.5 shrink-0" />
+                        <span>delegated_to</span>
+                        <span className="font-mono">
+                          @{workerAlert.delegatedTo}
+                        </span>
+                      </span>
+                    </div>
+                  )}
+
+                {msg.content.trim().length > 0 && !proactiveCard && (
+                  <p className="mt-1 whitespace-pre-wrap break-words pl-[24px] text-[12px] leading-relaxed text-[var(--pb-text)]">
+                    {renderHighlightedContent(msg.content, agentByIdOrName)}
+                  </p>
+                )}
+
+                {showRelatedPathChip && msg.related_path && (
+                  <div className="mt-1.5 pl-[24px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenRelatedPath(msg.related_path!, msg.from_agent)
+                      }
+                      title={`Open ${msg.related_path}`}
+                      className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)] transition-colors hover:border-[var(--pb-border-strong)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                    >
+                      <FileCode2 className="h-3 w-3 shrink-0 text-[var(--pb-text-faint)]" />
+                      <span className="truncate">{msg.related_path}</span>
+                    </button>
+                  </div>
+                )}
+
+                {workerEvidence && (
+                  <WorkerEvidenceCard
+                    msg={msg}
+                    evidence={workerEvidence}
+                    busyActionKey={busyActionKey}
+                    onRunAction={runRecoveryAction}
+                    onOpenRelatedPath={onOpenRelatedPath}
+                    onViewDiff={onViewDiff}
+                    onRerunVerify={onRerunVerify}
+                  />
+                )}
+
+                {/* 1) briefing_issued Card */}
+                {briefingCard && (
+                  <div className="mt-2 ml-[24px] space-y-1.5 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-elevated)]/75 p-2.5 shadow-[var(--pb-shadow-sm)]">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1 rounded bg-[var(--pb-accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--pb-accent)]">
+                        <BookOpen className="h-2.5 w-2.5" />
+                        Briefing Issued
+                      </span>
+                      {briefingCard.docSectionsCount > 0 && (
+                        <span className="font-mono text-[10px] tabular-nums text-[var(--pb-text-faint)]">
+                          {briefingCard.docSectionsCount} docs
+                        </span>
+                      )}
+                    </div>
+                    {briefingCard.task && (
+                      <p className="text-[11px] text-[var(--pb-text)]">
+                        {briefingCard.task}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap gap-1.5 font-mono text-[10px] tabular-nums text-[var(--pb-text-muted)]">
+                      <span className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5">
+                        pointers: {briefingCard.pointersCount}
+                      </span>
+                      <span className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5">
+                        research: {briefingCard.researchCount}
+                      </span>
+                      <span className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5">
+                        canonical: {briefingCard.canonicalCount}
+                      </span>
+                      <span className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5">
+                        excluded: {briefingCard.excludedCount}
+                      </span>
+                      {briefingCard.legacyWarningsCount > 0 && (
+                        <span className="rounded bg-[var(--pb-warning-soft)] px-1.5 py-0.5 text-[var(--pb-warning)]">
+                          legacy: {briefingCard.legacyWarningsCount}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* 2) reconsider_audit Card */}
+                {reconsiderCard && (
+                  <div className="mt-2 ml-[24px] space-y-1.5 rounded-xl border border-[var(--pb-warning)]/30 bg-[var(--pb-warning-soft)]/50 p-2.5 shadow-[var(--pb-shadow-sm)]">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--pb-warning)]">
+                        <AlertTriangle className="h-3 w-3" />
+                        Reconsider Audit
+                      </span>
+                      {reconsiderCard.maxDiffLines !== null && (
+                        <span className="rounded border border-[var(--pb-warning)]/30 bg-[var(--pb-elevated)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--pb-warning)]">
+                          max {reconsiderCard.maxDiffLines}L
+                        </span>
+                      )}
+                    </div>
+                    {reconsiderCard.resource && (
+                      <div className="font-mono text-[10.5px] text-[var(--pb-text)]">
+                        {reconsiderCard.resource}
+                      </div>
+                    )}
+                    {reconsiderCard.reason && (
+                      <p className="text-[11px] text-[var(--pb-text-muted)]">
+                        {t("gatekeeper.reconsiderNotice", {
+                          reason: reconsiderCard.reason,
+                        })}
+                      </p>
+                    )}
+                    {reconsiderCard.preferInstead && (
+                      <div className="font-mono text-[10px] text-[var(--pb-text-muted)]">
+                        prefer_instead: {reconsiderCard.preferInstead}
+                      </div>
+                    )}
+                    {reconsiderCard.justification && (
+                      <div className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-elevated)] px-2 py-1 text-[11px] text-[var(--pb-text)]">
+                        {reconsiderCard.justification}
+                      </div>
+                    )}
+                    {reconsiderCard.constraints.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {reconsiderCard.constraints.map((c, idx) => (
+                          <span
+                            key={idx}
+                            className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--pb-text-muted)]"
+                          >
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 3) research_updated Card */}
+                {researchCard && (
+                  <div className="mt-2 ml-[24px] space-y-1.5 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-elevated)]/75 p-2.5 shadow-[var(--pb-shadow-sm)]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">
+                        <FlaskConical className="h-2.5 w-2.5" />
+                        Research
+                      </span>
+                      {researchCard.status && (
+                        <span className="rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-text-muted)]">
+                          {researchCard.status}
+                        </span>
+                      )}
+                      {researchCard.isStale && (
+                        <span className="rounded border border-[var(--pb-warning)]/30 bg-[var(--pb-warning-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--pb-warning)]">
+                          [STALE]
+                        </span>
+                      )}
+                    </div>
+                    {researchCard.topic && (
+                      <div className="text-[11.5px] font-medium text-[var(--pb-text)]">
+                        {researchCard.topic}
+                      </div>
+                    )}
+                    {researchCard.supersededBy && (
+                      <div className="font-mono text-[10px] text-[var(--pb-text-muted)]">
+                        superseded_by: {researchCard.supersededBy}
+                      </div>
+                    )}
+                    {researchCard.staleReason && (
+                      <div className="text-[10.5px] text-[var(--pb-warning)]">
+                        {researchCard.staleReason}
+                      </div>
+                    )}
+                    {researchCard.path && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenRelatedPath(researchCard.path!, msg.from_agent)
+                        }
+                        className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)] transition-colors hover:border-[var(--pb-border-strong)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                      >
+                        <FileCode2 className="h-2.5 w-2.5 shrink-0" />
+                        <span className="truncate">{researchCard.path}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* 4) tidy_plan Card */}
+                {tidyCard && (
+                  <div className="mt-2 ml-[24px] space-y-2 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-elevated)]/75 p-2.5 shadow-[var(--pb-shadow-sm)]">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--pb-text)]">
+                        <FolderKanban className="h-3 w-3 text-[var(--pb-accent)]" />
+                        Tidy Plan
+                      </span>
+                      {tidyCard.estimatedBlastRadius !== null && (
+                        <span className="font-mono text-[10px] tabular-nums text-[var(--pb-text-faint)]">
+                          {tidyCard.moveCount} moves · blast:{" "}
+                          {tidyCard.estimatedBlastRadius}
+                        </span>
+                      )}
+                    </div>
+
+                    {tidyCard.moves.length > 0 && (
+                      <ul className="space-y-1 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] p-2">
+                        {tidyCard.moves.map((mv, idx) => (
+                          <li key={idx} className="space-y-0.5 text-[10.5px]">
+                            <div className="flex flex-wrap items-center gap-1 font-mono text-[var(--pb-text)]">
+                              <span className="truncate">{mv.from}</span>
+                              <ArrowRight className="h-2.5 w-2.5 shrink-0 text-[var(--pb-text-faint)]" />
+                              <span className="truncate text-[var(--pb-accent)]">
+                                {mv.to}
+                              </span>
+                            </div>
+                            {mv.reason && (
+                              <div className="text-[10px] text-[var(--pb-text-muted)]">
+                                {mv.reason}
+                              </div>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {tidyState ? (
+                      <span className="inline-flex items-center gap-1 rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--pb-text-muted)]">
+                        {tidyState}
+                      </span>
+                    ) : (
+                      onApproveTidyPlan && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyActionKey !== null}
+                            onClick={() =>
+                              void runRecoveryAction(
+                                msg.id,
+                                `tidy-ok:${tidyCard.planId}`,
+                                async () => {
+                                  await onApproveTidyPlan(
+                                    tidyCard.planId,
+                                    true,
+                                  );
+                                  setResolvedTidyPlans((prev) => ({
+                                    ...prev,
+                                    [tidyCard.planId]: "approved",
+                                  }));
+                                },
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--pb-primary-bg)] px-2 py-1 text-[11px] font-medium text-[var(--pb-primary-text)] transition-transform hover:bg-[var(--pb-primary-hover)] active:scale-95 disabled:opacity-50"
+                          >
+                            <Check className="h-3 w-3" />
+                            <span>Approve in Worktree</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyActionKey !== null}
+                            onClick={() =>
+                              void runRecoveryAction(
+                                msg.id,
+                                `tidy-no:${tidyCard.planId}`,
+                                async () => {
+                                  await onApproveTidyPlan(
+                                    tidyCard.planId,
+                                    false,
+                                  );
+                                  setResolvedTidyPlans((prev) => ({
+                                    ...prev,
+                                    [tidyCard.planId]: "dismissed",
+                                  }));
+                                },
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] px-2 py-1 text-[11px] font-medium text-[var(--pb-text-muted)] transition-transform hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95 disabled:opacity-50"
+                          >
+                            <X className="h-3 w-3" />
+                            <span>Dismiss</span>
+                          </button>
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
+
+                {/* 5) approval_request Card */}
+                {approvalCard && (
+                  <div className="mt-2 ml-[24px] space-y-2 rounded-xl border border-[var(--pb-warning)]/35 bg-[var(--pb-elevated)]/85 p-2.5 shadow-[var(--pb-shadow-sm)]">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--pb-warning)]">
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                        {t("gatekeeper.protectedPath")}
+                      </span>
+                      <span className="rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-text-muted)]">
+                        {approvalCard.actionKind}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--pb-text)]">
+                      {approvalCard.resource}
+                    </div>
+                    {approvalCard.reason && (
+                      <p className="text-[11px] text-[var(--pb-text-muted)]">
+                        {approvalCard.reason}
+                      </p>
+                    )}
+
+                    {approvalDecision ? (
+                      <span className="inline-flex items-center rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)]">
+                        {approvalDecision}
+                      </span>
+                    ) : approvalStillPending && onResolveApproval ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            {
+                              decision: "approve" as ApprovalDecision,
+                              label: t("gatekeeper.approve"),
+                              primary: true,
+                            },
+                            {
+                              decision: "approve_once" as ApprovalDecision,
+                              label: t("gatekeeper.approveOnce"),
+                              primary: false,
+                            },
+                            {
+                              decision: "deny" as ApprovalDecision,
+                              label: t("gatekeeper.deny"),
+                              danger: true,
+                            },
+                          ] as const
+                        ).map((btn) => (
+                          <button
+                            key={btn.decision}
+                            type="button"
+                            disabled={busyActionKey !== null}
+                            onClick={() =>
+                              void runRecoveryAction(
+                                msg.id,
+                                `approval:${approvalCard.approvalId}:${btn.decision}`,
+                                async () => {
+                                  await onResolveApproval(
+                                    approvalCard.approvalId,
+                                    btn.decision,
+                                  );
+                                  setResolvedApprovals((prev) => ({
+                                    ...prev,
+                                    [approvalCard.approvalId]: btn.decision,
+                                  }));
+                                },
+                              )
+                            }
+                            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-transform active:scale-95 disabled:opacity-50 ${
+                              "primary" in btn && btn.primary
+                                ? "bg-[var(--pb-primary-bg)] text-[var(--pb-primary-text)] hover:bg-[var(--pb-primary-hover)]"
+                                : "danger" in btn && btn.danger
+                                  ? "border border-[var(--pb-danger)]/35 bg-[var(--pb-danger-soft)] text-[var(--pb-danger)] hover:brightness-110"
+                                  : "border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[var(--pb-text)] hover:bg-[var(--pb-hover)]"
+                            }`}
+                          >
+                            {btn.label}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
+                {/* 6) lease_conflict Card */}
+                {leaseConflictCard && (
+                  <div className="mt-2 ml-[24px] space-y-1 rounded-xl border border-[var(--pb-danger)]/30 bg-[var(--pb-danger-soft)]/55 p-2.5 shadow-[var(--pb-shadow-sm)]">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--pb-danger)]">
+                        <AlertTriangle className="h-3 w-3" />
+                        Lease Conflict
+                      </span>
+                      {leaseConflictCard.mode && (
+                        <span className="rounded bg-[var(--pb-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-text-muted)]">
+                          {leaseConflictCard.mode}
+                        </span>
+                      )}
+                    </div>
+                    <div className="font-mono text-[10.5px] text-[var(--pb-text)]">
+                      {leaseConflictCard.resource}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--pb-text-muted)]">
+                      Held by{" "}
+                      <span className="font-mono font-medium text-[var(--pb-text)]">
+                        {leaseConflictCard.heldBy}
+                      </span>
+                      {leaseConflictCard.expiresInSec !== null && (
+                        <span className="ml-1.5 tabular-nums text-[var(--pb-text-faint)]">
+                          ({leaseConflictCard.expiresInSec}s)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* 7) proactive_prompt Card */}
+                {proactiveCard && (
+                  <div className="mt-2 ml-[24px] space-y-2 rounded-xl border border-[var(--pb-accent)]/30 bg-[var(--pb-elevated)]/90 p-2.5 shadow-[var(--pb-shadow-sm)]">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[var(--pb-accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--pb-accent)]">
+                        <Sparkles className="h-2.5 w-2.5" />
+                        {proactiveTriggerLabel(proactiveCard.triggerId, t)}
+                      </span>
+                      {isMutedTrigger && (
+                        <span className="text-[10px] text-[var(--pb-text-faint)]">
+                          Muted
+                        </span>
+                      )}
+                    </div>
+
+                    {proactiveCard.headline && (
+                      <div className="text-[11.5px] font-semibold text-[var(--pb-text)]">
+                        {proactiveCard.headline}
+                      </div>
+                    )}
+
+                    <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] p-2 font-mono text-[10.5px] leading-relaxed text-[var(--pb-text)]">
+                      {proactiveCard.promptText}
+                    </pre>
+
+                    {proactiveCard.relatedPaths.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {proactiveCard.relatedPaths.map((rp) => (
+                          <button
+                            key={rp}
+                            type="button"
+                            onClick={() => onOpenRelatedPath(rp, msg.from_agent)}
+                            className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                          >
+                            <FileCode2 className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">{rp}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--pb-border)] pt-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyToClipboardForAgent(
+                            proactiveCard.promptText,
+                            proactiveCard.headline ??
+                              proactiveTriggerLabel(proactiveCard.triggerId, t),
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--pb-primary-bg)] px-2 py-1 text-[10.5px] font-medium text-[var(--pb-primary-text)] transition-transform hover:bg-[var(--pb-primary-hover)] active:scale-95"
+                      >
+                        <Copy className="h-2.5 w-2.5" />
+                        <span>{t("proactive.copyPrompt")}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void copyToClipboardForAgent(
+                            proactiveCard.promptText,
+                            proactiveCard.headline ??
+                              proactiveTriggerLabel(proactiveCard.triggerId, t),
+                          );
+                          const firstPath = proactiveCard.relatedPaths[0];
+                          if (firstPath) {
+                            onOpenRelatedPath(firstPath, msg.from_agent);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--pb-text)] transition-transform hover:bg-[var(--pb-hover)] active:scale-95"
+                      >
+                        <ExternalLink className="h-2.5 w-2.5" />
+                        <span>Copy &amp; Open</span>
+                      </button>
+
+                      {enabledWorkers.length > 0 &&
+                        (onDispatchWorker || onRetryWithWorker) && (
+                          <select
+                            defaultValue=""
+                            aria-label="Dispatch proactive prompt to worker"
+                            disabled={busyActionKey !== null}
+                            onChange={(e) => {
+                              const workerId = e.target.value;
+                              if (!workerId) return;
+                              e.target.value = "";
+                              const related =
+                                proactiveCard.relatedPaths[0] ?? null;
+                              void runRecoveryAction(
+                                msg.id,
+                                `proactive-dispatch:${msg.id}:${workerId}`,
+                                () =>
+                                  onDispatchWorker
+                                    ? onDispatchWorker({
+                                        worker_id: workerId,
+                                        task: proactiveCard.promptText,
+                                        related_path: related,
+                                        wait_for_result: false,
+                                        requested_by: "user",
+                                      })
+                                    : onRetryWithWorker?.(
+                                        workerId,
+                                        proactiveCard.promptText,
+                                        related,
+                                      ),
+                              );
+                            }}
+                            className="h-6 max-w-[125px] truncate rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-subtle)] px-1.5 text-[10.5px] font-medium text-[var(--pb-text)] focus:outline-none"
+                          >
+                            <option value="">Dispatch to...</option>
+                            {enabledWorkers.map((w) => (
+                              <option key={w.id} value={w.id}>
+                                {w.display_name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDismissedPromptIds((prev) => {
+                            const next = new Set(prev);
+                            next.add(msg.id);
+                            return next;
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-1 text-[10.5px] text-[var(--pb-text-muted)] transition-transform hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                        <span>Dismiss</span>
+                      </button>
+
+                      {onMuteProactiveTrigger && !isMutedTrigger && (
+                        <button
+                          type="button"
+                          disabled={busyActionKey !== null}
+                          onClick={() =>
+                            void runRecoveryAction(
+                              msg.id,
+                              `mute:${proactiveCard.triggerId}`,
+                              () =>
+                                onMuteProactiveTrigger(
+                                  proactiveCard.triggerId,
+                                  true,
+                                ),
+                            )
+                          }
+                          title={t("proactive.muteTrigger")}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-1 text-[10.5px] text-[var(--pb-text-muted)] transition-transform hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95"
+                        >
+                          <BellOff className="h-2.5 w-2.5" />
+                          <span>{t("proactive.muteTrigger")}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {(showResetButton || showRetryButtons) && workerAlert && (
+                  <div className="mt-2 ml-[24px] flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-subtle)]/75 px-2 py-1.5">
+                    {showResetButton && workerAlert.workerId && (
+                      <button
+                        type="button"
+                        disabled={busyActionKey !== null}
+                        onClick={() => {
+                          const wid = workerAlert.workerId!;
+                          void runRecoveryAction(
+                            msg.id,
+                            `reset:${msg.id}:${wid}`,
+                            () => onResetWorker?.(wid),
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)] transition-transform hover:bg-[var(--pb-hover)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {busyActionKey ===
+                        `reset:${msg.id}:${workerAlert.workerId}` ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <RotateCcw className="h-3 w-3 text-[var(--pb-warning)]" />
+                        )}
+                        <span>
+                          {t("hub.resetWorker")} {workerAlert.workerId}
+                        </span>
+                      </button>
+                    )}
+
+                    {showRetryButtons &&
+                      workerAlert.task &&
+                      workerAlert.availableWorkers.map((w) => {
+                        const key = `retry:${msg.id}:${w.id}`;
+                        return (
+                          <button
+                            key={w.id}
+                            type="button"
+                            disabled={busyActionKey !== null}
+                            onClick={() => {
+                              const task = workerAlert.task!;
+                              const related = workerAlert.relatedPath ?? null;
+                              void runRecoveryAction(msg.id, key, () =>
+                                onRetryWithWorker?.(w.id, task, related),
+                              );
+                            }}
+                            title={
+                              w.role
+                                ? `${t("board.retryWith")} ${w.display_name} (${w.role})`
+                                : `${t("board.retryWith")} ${w.display_name}`
+                            }
+                            className="inline-flex items-center gap-1 rounded-md bg-[var(--pb-primary-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pb-primary-text)] shadow-[var(--pb-shadow-sm)] transition-transform hover:bg-[var(--pb-primary-hover)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {busyActionKey === key ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Play className="h-3 w-3" />
+                            )}
+                            <span>
+                              {t("board.retryWith")} {w.display_name}
+                            </span>
+                          </button>
+                        );
+                      })}
+                  </div>
+                )}
+
+                {actionError && (
+                  <p className="mt-1 pl-[24px] text-[10.5px] text-[var(--pb-danger)]">
+                    {actionError}
+                  </p>
+                )}
+              </article>
+            );
+          })
+        )}
+        <div ref={listEndRef} />
+      </div>
+
+      {/* Inline Composer */}
+      <form
+        onSubmit={handleSubmit}
+        className="space-y-1.5 border-t border-[var(--pb-border)] bg-[var(--pb-surface)] p-2.5"
+      >
+        <div className="flex items-center gap-1.5">
+          <select
+            value={toAgent}
+            onChange={(e) => setToAgent(e.target.value)}
+            aria-label="Target agent"
+            className="h-6 max-w-[128px] truncate rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 text-[11px] text-[var(--pb-text-muted)] focus:border-[var(--pb-border-strong)] focus:outline-none"
+          >
+            <option value="">To: broadcast</option>
+            <option value="all">{t("board.allAgents")}</option>
+            {agents.length > 0 && (
+              <optgroup label={t("hub.activeAgents")}>
+                {agents.map((agent) => (
+                  <option key={agent.id} value={agent.id}>
+                    @{agent.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {workers.length > 0 && (
+              <optgroup label={t("hub.standbyWorkers")}>
+                {workers.map((worker) => (
+                  <option key={worker.id} value={worker.id}>
+                    @{worker.id} ({worker.display_name})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+
+          <div className="flex min-w-0 flex-1 items-center gap-1">
+            <input
+              type="text"
+              value={relatedPath}
+              onChange={(e) => setRelatedPath(e.target.value)}
+              placeholder="related path (optional)"
+              className="h-6 min-w-0 flex-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-2 font-mono text-[11px] text-[var(--pb-text)] placeholder:text-[var(--pb-text-faint)] focus:border-[var(--pb-border-strong)] focus:bg-[var(--pb-elevated)] focus:outline-none"
+            />
+            {activeFilePath && (
+              <button
+                type="button"
+                onClick={() => setRelatedPath(activeFilePath)}
+                title={`${t("board.attachFile")}: ${activeFilePath}`}
+                className="inline-flex h-6 shrink-0 items-center justify-center rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 text-[var(--pb-text-muted)] transition-transform hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95"
+              >
+                <Paperclip className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-end gap-1.5">
+          <textarea
+            rows={2}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={t("board.placeholder")}
+            className="min-h-[44px] flex-1 resize-none rounded-xl border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--pb-text)] placeholder:text-[var(--pb-text-faint)] focus:border-[var(--pb-border-strong)] focus:bg-[var(--pb-elevated)] focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!draft.trim() || sending}
+            title={t("board.send")}
+            className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl bg-[var(--pb-primary-bg)] px-2.5 text-[11.5px] font-medium text-[var(--pb-primary-text)] transition-transform hover:bg-[var(--pb-primary-hover)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Send className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {sendError && (
+          <p className="text-[10.5px] text-[var(--pb-danger)]">{sendError}</p>
+        )}
+      </form>
+    </div>
+  );
+}

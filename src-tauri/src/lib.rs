@@ -1,24 +1,40 @@
+pub mod ask;
 pub mod branch;
 pub mod config;
+pub mod gatekeeper;
 pub mod hub;
+pub mod librarian;
 pub mod mcp;
 pub mod models;
+pub mod orchestration;
+pub mod proactive;
+pub mod setup;
 pub mod state;
 pub mod stdio_proxy;
 pub mod stream;
 pub mod watcher;
+pub mod worker_pool;
+pub mod worktree;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::Utc;
 use tauri::{Emitter, Manager};
-use uuid::Uuid;
 
 use crate::models::{
-    BranchGraph, BurstPreset, BurstWidget, CodeLocation, FilePayload, HubStateSnapshot,
-    PineburstConfig, RunCommandRequest, StreamRun,
+    AgentSession, AgentStatus, ApprovalDecision, AskRequest, BoardMessage, BoardPostRequest,
+    BranchGraph, BriefingPackage, BurstWidget, CatalogSnapshot, CodeLocation,
+    DispatchWorkerRequest, DispatchWorkerResponse, FilePayload, HubEvent, HubStateSnapshot,
+    PendingApproval, PineburstConfig, ProactiveStatus, ProactiveTriggerId,
+    ProjectRegistrySnapshot, QaEntry, RerunVerifyRequest, ResearchDoc, ResourceLease,
+    RunCommandRequest, RunLeverRequest, RunLeverResponse, StreamRun, TidyPlan, TrajectoryEvent,
+    WorkerConfig, WorkerJob, WorkerPoolSnapshot, WorkerStatus, WorkerTestResult, WorkerView,
 };
 use crate::state::HubState;
+
+const PULSE_IDLE_TIMEOUT_SECS: i64 = 15;
 
 #[tauri::command]
 fn get_snapshot(state: tauri::State<'_, Arc<HubState>>) -> HubStateSnapshot {
@@ -29,8 +45,10 @@ fn get_snapshot(state: tauri::State<'_, Arc<HubState>>) -> HubStateSnapshot {
 fn read_file_payload(
     state: tauri::State<'_, Arc<HubState>>,
     path: String,
+    agent_id: Option<String>,
+    worktree_path: Option<String>,
 ) -> Result<FilePayload, String> {
-    hub::read_file_payload_for_state(&state, &path)
+    hub::read_file_payload_scoped(&state, &path, agent_id.as_deref(), worktree_path.as_deref())
 }
 
 #[tauri::command]
@@ -44,12 +62,16 @@ fn open_location(
     focus: Option<bool>,
     agent_id: Option<String>,
 ) -> CodeLocation {
-    let aid = agent_id.unwrap_or_else(|| "local".to_string());
+    let aid = agent_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "local".to_string());
+    let start = start_line.max(1);
+    let end = end_line.max(start);
     state.record_open(
         &aid,
         path,
-        start_line,
-        end_line,
+        start,
+        end,
         title,
         note,
         focus.unwrap_or(true),
@@ -62,8 +84,18 @@ async fn query_branch(
     path: String,
     symbol_name: String,
     depth: Option<u32>,
+    include_docs: Option<bool>,
 ) -> Result<BranchGraph, String> {
-    branch::build_branch_graph(state.inner().clone(), path, symbol_name, depth.unwrap_or(1)).await
+    let graph = branch::build_branch_graph_with_docs(
+        state.inner().clone(),
+        path,
+        symbol_name,
+        depth.unwrap_or(1),
+        include_docs.unwrap_or(false),
+    )
+    .await?;
+    state.set_branch(graph.clone());
+    Ok(graph)
 }
 
 #[tauri::command]
@@ -72,6 +104,14 @@ async fn run_burst_command(
     req: RunCommandRequest,
 ) -> Result<StreamRun, String> {
     stream::run_command(state.inner().clone(), req).await
+}
+
+#[tauri::command]
+async fn run_lever(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: RunLeverRequest,
+) -> Result<RunLeverResponse, String> {
+    worker_pool::run_lever(state.inner().clone(), req).await
 }
 
 #[tauri::command]
@@ -93,21 +133,7 @@ fn save_burst_preset(
     widget: BurstWidget,
     name: Option<String>,
 ) -> Result<PineburstConfig, String> {
-    let mut cfg = state.config.read().expect("config lock poisoned").clone();
-    let preset = BurstPreset {
-        id: Uuid::new_v4().to_string(),
-        name: name.unwrap_or_else(|| widget.title.clone()),
-        description: None,
-        scope: widget.scope,
-        title: widget.title,
-        components: widget.components,
-        ui_uri: widget.ui_uri,
-        ui_html: widget.ui_html,
-    };
-    cfg.presets.push(preset);
-    config::save_config(&state.workspace_root(), &cfg)?;
-    state.set_config(cfg.clone());
-    Ok(cfg)
+    config::save_preset(&state, widget, name)
 }
 
 #[tauri::command]
@@ -115,25 +141,7 @@ fn apply_burst_preset(
     state: tauri::State<'_, Arc<HubState>>,
     preset_id: String,
 ) -> Result<BurstWidget, String> {
-    let cfg = state.config.read().expect("config lock poisoned").clone();
-    let preset = cfg
-        .presets
-        .into_iter()
-        .find(|p| p.id == preset_id)
-        .ok_or_else(|| format!("preset not found: {preset_id}"))?;
-    let widget = BurstWidget {
-        widget_id: format!("preset:{}", preset.id),
-        scope: preset.scope,
-        agent_id: None,
-        agent_name: None,
-        title: preset.title,
-        components: preset.components,
-        ui_uri: preset.ui_uri,
-        ui_html: preset.ui_html,
-        updated_at: chrono::Utc::now(),
-    };
-    state.upsert_burst(widget.clone());
-    Ok(widget)
+    config::apply_preset(&state, &preset_id)
 }
 
 #[tauri::command]
@@ -141,11 +149,7 @@ fn delete_burst_preset(
     state: tauri::State<'_, Arc<HubState>>,
     preset_id: String,
 ) -> Result<PineburstConfig, String> {
-    let mut cfg = state.config.read().expect("config lock poisoned").clone();
-    cfg.presets.retain(|p| p.id != preset_id);
-    config::save_config(&state.workspace_root(), &cfg)?;
-    state.set_config(cfg.clone());
-    Ok(cfg)
+    config::delete_preset(&state, &preset_id)
 }
 
 #[tauri::command]
@@ -153,14 +157,362 @@ fn update_config(
     state: tauri::State<'_, Arc<HubState>>,
     config: PineburstConfig,
 ) -> Result<PineburstConfig, String> {
-    config::save_config(&state.workspace_root(), &config)?;
-    state.set_config(config.clone());
-    Ok(config)
+    config::update_workspace_config(&state, config)
+}
+
+#[tauri::command]
+fn get_hooks_config(state: tauri::State<'_, Arc<HubState>>) -> serde_json::Value {
+    config::generate_hooks_config(state.hub_port())
+}
+
+#[tauri::command]
+fn get_board_messages(
+    state: tauri::State<'_, Arc<HubState>>,
+    since_id: Option<u64>,
+    mention_only: Option<bool>,
+    agent_id: Option<String>,
+) -> Vec<BoardMessage> {
+    state.read_board_messages(
+        agent_id.as_deref(),
+        since_id,
+        mention_only.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+fn post_board_message(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: BoardPostRequest,
+) -> BoardMessage {
+    let from = req
+        .from_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user");
+    let msg = state.post_board_message(from, req.to_agent, req.content, req.related_path);
+    worker_pool::dispatch_board_mentions(state.inner().clone(), &msg);
+    msg
+}
+
+#[tauri::command]
+fn get_trajectory(
+    state: tauri::State<'_, Arc<HubState>>,
+    agent_id: Option<String>,
+) -> Vec<TrajectoryEvent> {
+    state.get_trajectory(agent_id.as_deref())
+}
+
+#[tauri::command]
+fn list_workers(
+    state: tauri::State<'_, Arc<HubState>>,
+    include_disabled: Option<bool>,
+) -> WorkerPoolSnapshot {
+    let mut snap = state.worker_pool_snapshot();
+    if include_disabled == Some(false) {
+        snap.workers
+            .retain(|w| w.enabled && w.status != WorkerStatus::Disabled);
+    }
+    snap
+}
+
+#[tauri::command]
+fn register_worker(
+    state: tauri::State<'_, Arc<HubState>>,
+    config: WorkerConfig,
+) -> Result<WorkerView, String> {
+    worker_pool::register_worker(&state, config)
+}
+
+#[tauri::command]
+fn remove_worker(state: tauri::State<'_, Arc<HubState>>, id: String) -> Result<bool, String> {
+    worker_pool::remove_worker(&state, &id)
+}
+
+#[tauri::command]
+fn toggle_worker(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: Option<String>,
+    enabled: bool,
+) -> Result<WorkerPoolSnapshot, String> {
+    worker_pool::toggle_worker(&state, id.as_deref(), enabled)
+}
+
+#[tauri::command]
+fn reset_worker(state: tauri::State<'_, Arc<HubState>>, id: String) -> Result<WorkerView, String> {
+    worker_pool::reset_worker(&state, &id)
+}
+
+#[tauri::command]
+async fn test_worker(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: String,
+) -> Result<WorkerTestResult, String> {
+    worker_pool::test_worker(&state, &id).await
+}
+
+#[tauri::command]
+async fn dispatch_worker(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: DispatchWorkerRequest,
+) -> Result<DispatchWorkerResponse, String> {
+    worker_pool::dispatch_worker(state.inner().clone(), req).await
+}
+
+#[tauri::command]
+async fn rerun_worker_verify(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: String,
+    req: Option<RerunVerifyRequest>,
+) -> Result<WorkerJob, String> {
+    worker_pool::rerun_worker_verify(state.inner().clone(), &id, req.unwrap_or_default()).await
+}
+
+#[tauri::command]
+fn get_worker_job(
+    state: tauri::State<'_, Arc<HubState>>,
+    job_id: String,
+) -> Result<WorkerJob, String> {
+    state
+        .worker_jobs
+        .get(&job_id)
+        .map(|e| e.value().clone())
+        .ok_or_else(|| format!("worker job not found: {job_id}"))
+}
+
+#[tauri::command]
+fn list_qa_history(state: tauri::State<'_, Arc<HubState>>, query: Option<String>) -> Vec<QaEntry> {
+    ask::list_qa_history(&state, query.as_deref())
+}
+
+#[tauri::command]
+async fn ask_question(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: AskRequest,
+) -> Result<QaEntry, String> {
+    ask::run_ask(state.inner().clone(), req).await
+}
+
+#[tauri::command]
+fn pin_qa_entry(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: String,
+    pinned: bool,
+) -> Result<QaEntry, String> {
+    ask::pin_qa_entry(&state, &id, pinned)
+}
+
+#[tauri::command]
+fn delete_qa_entry(state: tauri::State<'_, Arc<HubState>>, id: String) -> Result<bool, String> {
+    ask::delete_qa_entry(&state, &id)
+}
+
+#[tauri::command]
+async fn switch_workspace(
+    state: tauri::State<'_, Arc<HubState>>,
+    workspace_root: String,
+) -> Result<HubStateSnapshot, String> {
+    hub::hot_swap_workspace(state.inner().clone(), PathBuf::from(&workspace_root)).await
+}
+
+#[tauri::command]
+fn list_projects(state: tauri::State<'_, Arc<HubState>>) -> ProjectRegistrySnapshot {
+    state.project_registry_snapshot()
+}
+
+#[tauri::command]
+async fn switch_project(
+    state: tauri::State<'_, Arc<HubState>>,
+    project_id: String,
+) -> Result<HubStateSnapshot, String> {
+    let root_path = {
+        let reg = state
+            .project_registry
+            .read()
+            .expect("project_registry lock poisoned");
+        reg.projects
+            .iter()
+            .find(|p| p.id == project_id && !p.hidden)
+            .map(|p| p.root_path.clone())
+    }
+    .ok_or_else(|| format!("project not found: {project_id}"))?;
+    hub::hot_swap_workspace(state.inner().clone(), PathBuf::from(root_path)).await
+}
+
+#[tauri::command]
+fn pin_project(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: String,
+    pinned: bool,
+) -> Result<ProjectRegistrySnapshot, String> {
+    state.pin_project(&id, pinned)
+}
+
+#[tauri::command]
+fn hide_project(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: String,
+    hidden: bool,
+) -> Result<ProjectRegistrySnapshot, String> {
+    state.hide_project(&id, hidden)
+}
+
+#[tauri::command]
+async fn get_catalog(
+    state: tauri::State<'_, Arc<HubState>>,
+    refresh: Option<bool>,
+) -> Result<CatalogSnapshot, String> {
+    if refresh != Some(true) {
+        if let Some(existing) = state.catalog.read().expect("catalog lock poisoned").clone() {
+            return Ok(existing);
+        }
+    }
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || librarian::build_catalog(&st))
+        .await
+        .map_err(|e| format!("catalog task failed: {e}"))
+}
+
+#[tauri::command]
+async fn get_briefing(
+    state: tauri::State<'_, Arc<HubState>>,
+    task: String,
+    max_tokens: Option<u32>,
+    related_paths: Option<Vec<String>>,
+) -> Result<BriefingPackage, String> {
+    Ok(librarian::build_briefing(
+        state.inner().clone(),
+        &task,
+        &related_paths.unwrap_or_default(),
+        max_tokens,
+        false,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn list_research(
+    state: tauri::State<'_, Arc<HubState>>,
+    include_stale_only: Option<bool>,
+) -> Result<Vec<ResearchDoc>, String> {
+    let st = state.inner().clone();
+    let stale_only = include_stale_only.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        let mut docs = librarian::list_research_docs(&st, false);
+        if stale_only {
+            docs.retain(|d| d.is_stale);
+        }
+        docs
+    })
+    .await
+    .map_err(|e| format!("list research task failed: {e}"))
+}
+
+#[tauri::command]
+fn list_leases(state: tauri::State<'_, Arc<HubState>>) -> Vec<ResourceLease> {
+    gatekeeper::list_resources(&state)
+}
+
+#[tauri::command]
+fn release_lease(state: tauri::State<'_, Arc<HubState>>, lease_id: String) -> bool {
+    gatekeeper::release_resource(&state, Some(&lease_id), None, None) > 0
+}
+
+#[tauri::command]
+fn resolve_approval(
+    state: tauri::State<'_, Arc<HubState>>,
+    approval_id: String,
+    decision: ApprovalDecision,
+) -> Result<PendingApproval, String> {
+    gatekeeper::resolve_approval(&state, &approval_id, decision)
+}
+
+#[tauri::command]
+fn approve_tidy_plan(
+    state: tauri::State<'_, Arc<HubState>>,
+    plan_id: String,
+    approved: bool,
+) -> Result<TidyPlan, String> {
+    librarian::approve_tidy_plan(&state, &plan_id, approved)
+}
+
+#[tauri::command]
+fn get_proactive_status(state: tauri::State<'_, Arc<HubState>>) -> ProactiveStatus {
+    proactive::status(&state)
+}
+
+#[tauri::command]
+fn toggle_proactive(state: tauri::State<'_, Arc<HubState>>, enabled: bool) -> ProactiveStatus {
+    proactive::toggle_proactive(&state, enabled)
+}
+
+#[tauri::command]
+fn snooze_proactive(state: tauri::State<'_, Arc<HubState>>, minutes: u64) -> ProactiveStatus {
+    proactive::snooze_proactive(&state, minutes)
+}
+
+#[tauri::command]
+fn mute_proactive_trigger(
+    state: tauri::State<'_, Arc<HubState>>,
+    trigger_id: ProactiveTriggerId,
+    muted: bool,
+) -> ProactiveStatus {
+    proactive::mute_trigger(&state, trigger_id, muted)
+}
+
+#[tauri::command]
+fn get_orchestration_skill(state: tauri::State<'_, Arc<HubState>>) -> serde_json::Value {
+    let (content, source, playbook) = orchestration::render_orchestration_skill(&state);
+    serde_json::json!({
+        "content": content,
+        "source": source,
+        "playbook": playbook,
+    })
+}
+
+pub async fn pulse_idle_decay_loop(state: Arc<HubState>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        interval.tick().await;
+        let now = Utc::now();
+        let mut updated: Vec<AgentSession> = Vec::new();
+        for mut entry in state.agents.iter_mut() {
+            if entry.status != AgentStatus::Idle
+                && (now - entry.last_seen).num_seconds() >= PULSE_IDLE_TIMEOUT_SECS
+            {
+                entry.status = AgentStatus::Idle;
+                updated.push(entry.clone());
+            }
+        }
+        for session in updated {
+            state.emit(HubEvent::AgentUpdated(session));
+        }
+
+        let _ = gatekeeper::reap_expired_leases(&state);
+        let _ = proactive::check_post_milestone_on_idle(state.clone()).await;
+    }
+}
+
+pub async fn run_headless(workspace_root: PathBuf, port: u16) -> Result<(), String> {
+    let cfg = config::load_config(&workspace_root);
+    let hub_state = Arc::new(HubState::new(workspace_root.clone(), port, cfg));
+    let _ = hub_state.register_project_from_path(&workspace_root);
+
+    watcher::spawn_watcher(hub_state.clone());
+    tokio::spawn(pulse_idle_decay_loop(hub_state.clone()));
+
+    let wb_state = hub_state.clone();
+    tokio::spawn(async move {
+        let _ = proactive::check_welcome_back(wb_state).await;
+    });
+
+    hub::start_hub_server(hub_state, port).await
 }
 
 pub fn run_gui(workspace_root: PathBuf, port: u16) {
     let cfg = config::load_config(&workspace_root);
-    let hub_state = Arc::new(HubState::new(workspace_root, port, cfg));
+    let hub_state = Arc::new(HubState::new(workspace_root.clone(), port, cfg));
+    let _ = hub_state.register_project_from_path(&workspace_root);
 
     tauri::Builder::default()
         .manage(hub_state.clone())
@@ -173,6 +525,12 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             });
 
             watcher::spawn_watcher(hub_state.clone());
+            tauri::async_runtime::spawn(pulse_idle_decay_loop(hub_state.clone()));
+
+            let wb_state = hub_state.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = proactive::check_welcome_back(wb_state).await;
+            });
 
             let app_handle = app.handle().clone();
             let mut rx = hub_state.subscribe();
@@ -193,12 +551,47 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             open_location,
             query_branch,
             run_burst_command,
+            run_lever,
             cancel_stream,
             clear_burst_widget,
             save_burst_preset,
             apply_burst_preset,
             delete_burst_preset,
             update_config,
+            get_hooks_config,
+            get_board_messages,
+            post_board_message,
+            get_trajectory,
+            list_workers,
+            register_worker,
+            remove_worker,
+            toggle_worker,
+            reset_worker,
+            test_worker,
+            dispatch_worker,
+            rerun_worker_verify,
+            get_worker_job,
+            list_qa_history,
+            ask_question,
+            pin_qa_entry,
+            delete_qa_entry,
+            switch_workspace,
+            list_projects,
+            switch_project,
+            pin_project,
+            hide_project,
+            get_catalog,
+            get_briefing,
+            list_research,
+            list_leases,
+            release_lease,
+            resolve_approval,
+            approve_tidy_plan,
+            get_proactive_status,
+            toggle_proactive,
+            snooze_proactive,
+            mute_proactive_trigger,
+            get_orchestration_skill,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pineburst Tauri application");

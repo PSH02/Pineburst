@@ -1,18 +1,1756 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use rmcp::{
+    ErrorData as McpError, RoleServer, ServerHandler,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::*,
+    service::{NotificationContext, Peer, RequestContext},
+    tool, tool_handler, tool_router,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::librarian::SaveResearchRequest;
+use crate::models::{
+    AgentSession, AgentStatus, BurstComponent, BurstScope, BurstWidget, BurstWidgetKind,
+    ClaimRequest, DispatchWorkerRequest, LeaseMode, ResearchStatus, RunLeverRequest,
+    WorkerConfig, WorkerRunnerConfig, WorkerTier,
+};
 use crate::state::HubState;
 
-#[derive(Clone)]
-pub struct PineburstMcp {
-    pub state: Arc<HubState>,
-    pub default_agent_id: Option<String>,
+const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineOpenParams {
+    /// File path (relative to workspace root or absolute)
+    pub path: String,
+    /// 1-based start line to highlight
+    pub start_line: u32,
+    /// 1-based end line to highlight (defaults to start_line)
+    #[serde(default)]
+    pub end_line: Option<u32>,
+    /// Optional short title for the opened code location
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional inline explanation note displayed at the highlighted range
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Whether to focus the code viewer on this location (defaults to true)
+    #[serde(default)]
+    pub focus: Option<bool>,
 }
 
-impl PineburstMcp {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineBranchParams {
+    /// File path containing the target symbol
+    pub path: String,
+    /// Symbol name (function, struct, class, method) to inspect
+    pub symbol_name: String,
+    /// Traversal depth (1 or 2; defaults to 1)
+    #[serde(default)]
+    pub depth: Option<u32>,
+    /// Include matching documentation & research nodes connected to code symbols
+    #[serde(default)]
+    pub include_docs: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineBurstParams {
+    /// Unique identifier for this Burst widget
+    pub widget_id: String,
+    /// Scope: "agent" (isolated per agent session) or "global" (shared)
+    pub scope: BurstScope,
+    /// Display title for the Burst widget
+    pub title: String,
+    /// Declarative Burst components (buttons, checkboxes, inputs, selects, text, badges, dividers, ui_resource)
+    #[serde(default)]
+    pub components: Vec<BurstComponent>,
+    /// Optional MCP Apps resource URI (e.g. "ui://pineburst/my-widget")
+    #[serde(default)]
+    pub ui_uri: Option<String>,
+    /// Optional inline HTML content served for ui_uri
+    #[serde(default)]
+    pub ui_html: Option<String>,
+    /// Widget kind: "action" (ephemeral action card) or "lever" (persisted verification lever)
+    #[serde(default)]
+    pub kind: Option<BurstWidgetKind>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineClearBurstParams {
+    /// Widget ID to remove
+    pub widget_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineBoardPostParams {
+    /// Optional recipient agent ID (e.g. "codex" or "all")
+    #[serde(default)]
+    pub to_agent: Option<String>,
+    /// Message content to post on the shared collaboration board
+    pub content: String,
+    /// Optional workspace or worktree file path related to this message
+    #[serde(default)]
+    pub related_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineBoardReadParams {
+    /// Only return messages with id greater than since_id
+    #[serde(default)]
+    pub since_id: Option<u64>,
+    /// If true, return only messages directed to this agent or @all
+    #[serde(default)]
+    pub mention_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineListWorkersParams {
+    /// Whether to include disabled workers in the response (defaults to true)
+    #[serde(default)]
+    pub include_disabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineRegisterWorkerParams {
+    /// Unique worker identifier (e.g. "local-qwen" or "codex-reviewer")
+    pub id: String,
+    /// Human-readable display name
+    pub display_name: String,
+    /// Worker role description (e.g. "Code Reviewer", "Test Runner")
+    pub role: String,
+    /// Runner configuration ("cli" or "openai_compatible")
+    pub runner: WorkerRunnerConfig,
+    /// Optional fruit icon name (e.g. "orange", "peach", "lemon", "cherry", "apple", "grape", "strawberry", "blueberry")
+    #[serde(default)]
+    pub fruit_icon: Option<String>,
+    /// Provision an isolated git worktree under .pineburst-worktrees/<id> on dispatch
+    #[serde(default)]
+    pub auto_worktree: Option<bool>,
+    /// Fallback worker ID to delegate to if this worker is disabled or exhausted
+    #[serde(default)]
+    pub fallback_worker_id: Option<String>,
+    /// Whether this worker is enabled (defaults to true)
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Worker capability tier: "heavy", "standard" (default), or "fast"
+    #[serde(default)]
+    pub tier: Option<WorkerTier>,
+    /// Default verification shell command run after worker completion
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    /// Maximum automatic self-correction retries when verification fails (defaults to 0)
+    #[serde(default)]
+    pub max_verify_retries: Option<u32>,
+    /// Optional diff line threshold for Blast Radius Warning
+    #[serde(default)]
+    pub max_diff_lines: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineRemoveWorkerParams {
+    /// Worker ID to remove
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineToggleWorkerParams {
+    /// Worker ID to toggle; omit to toggle the master Worker Pool switch
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Target enabled state
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineDispatchWorkerParams {
+    /// Registered worker ID to run
+    pub worker_id: String,
+    /// Task prompt / instructions for the worker
+    pub task: String,
+    /// Optional workspace file path related to the task
+    #[serde(default)]
+    pub related_path: Option<String>,
+    /// Wait for the worker (and any automatic fallback) to finish before returning (defaults to false)
+    #[serde(default)]
+    pub wait_for_result: Option<bool>,
+    /// Optional verification shell command overriding worker and pool defaults
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    /// Optional explicit acceptance criteria included in the worker prompt
+    #[serde(default)]
+    pub acceptance_criteria: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineWorkerStatusParams {
+    /// Worker job ID returned by pine_dispatch_worker
+    pub job_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineRunLeverParams {
+    /// Lever widget ID
+    pub widget_id: String,
+    /// Button component ID within the lever widget
+    pub button_id: String,
+    /// Optional template input values for {{key}} command interpolation
+    #[serde(default)]
+    pub inputs: Option<HashMap<String, serde_json::Value>>,
+    /// Explicit confirmation if the lever command is destructive
+    #[serde(default)]
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineCatalogParams {
+    /// Optional search query across paths, headers, symbols, or kinds
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Optional filter scope ("all", "docs", "code", or path prefix)
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Whether to include documentation entries (defaults to true)
+    #[serde(default)]
+    pub include_docs: Option<bool>,
+    /// Whether to include active research documents (defaults to true)
+    #[serde(default)]
+    pub include_research: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineBriefParams {
+    /// Task or objective description for context compression
+    pub task: String,
+    /// Optional paths to prioritize in the briefing
+    #[serde(default)]
+    pub focus_paths: Option<Vec<String>>,
+    /// Maximum token budget for the briefing package
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// Optional worker summarization toggle
+    #[serde(default)]
+    pub summarize: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineLibrarianAuditParams {
+    /// Audit target path or category ("docs", "folders", "research", "debt", "all")
+    pub target: String,
+    /// Optional audit scope ("docs" | "folders" | "research" | "debt" | "all")
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineLibrarianTidyParams {
+    /// Tidy plan ID produced by pine_librarian_audit
+    pub plan_id: String,
+    /// If true, preview the plan without executing moves
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineResearchSaveParams {
+    /// Research topic title
+    pub topic: String,
+    /// Key findings and evidence
+    pub findings: String,
+    /// Optional architectural or implementation decision
+    #[serde(default)]
+    pub decision: Option<String>,
+    /// Optional rejected alternatives and reasons
+    #[serde(default)]
+    pub rejected_options: Option<String>,
+    /// Related repository file paths
+    #[serde(default)]
+    pub related_paths: Option<Vec<String>>,
+    /// Related package/crate dependencies for staleness checks
+    #[serde(default)]
+    pub related_deps: Option<Vec<String>>,
+    /// Search tags
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Reference URLs or source citations
+    #[serde(default)]
+    pub sources: Option<Vec<String>>,
+    /// Expiration window in days (defaults to config.research.default_expires_after_days)
+    #[serde(default)]
+    pub expires_after_days: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineResearchListParams {
+    /// Optional search query across topic, tags, decision, or content
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Optional status filter ("draft", "active", "superseded", "archived", "all")
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Whether to include stale docs in results (defaults to true)
+    #[serde(default)]
+    pub include_stale: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineClaimParams {
+    /// Resource identifier (e.g. "file:src/main.rs", "dir:src", "port:3000", "build:cargo", "action:git_push")
+    pub resource: String,
+    /// Lease mode: "read", "write", or "exclusive"
+    pub mode: LeaseMode,
+    /// Optional lease TTL in seconds
+    #[serde(default)]
+    pub ttl_sec: Option<u64>,
+    /// Optional reason for claiming the resource
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Justification when re-claiming a frozen or do_not_mimic path after Reconsider
+    #[serde(default)]
+    pub justification: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineReleaseParams {
+    /// Specific lease ID to release
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    /// Resource identifier to release for the calling agent
+    #[serde(default)]
+    pub resource: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineResourcesParams {
+    /// Optional resource prefix filter (e.g. "file:", "build:", "gpu:")
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Whether to include pending approval requests in the response
+    #[serde(default)]
+    pub include_pending: Option<bool>,
+}
+
+#[derive(Clone)]
+pub struct PineburstMcpServer {
+    pub state: Arc<HubState>,
+    pub default_agent_id: Option<String>,
+    roots_cwd: Arc<tokio::sync::RwLock<Option<String>>>,
+    tool_router: ToolRouter<Self>,
+}
+
+pub type PineburstMcp = PineburstMcpServer;
+
+fn decode_file_uri(uri: &str) -> Option<String> {
+    let raw = uri.trim().strip_prefix("file://")?;
+    let path_part = raw.strip_prefix("localhost").unwrap_or(raw);
+    let mut bytes = Vec::with_capacity(path_part.len());
+    let raw_bytes = path_part.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (raw_bytes[i + 1] as char).to_digit(16),
+                (raw_bytes[i + 2] as char).to_digit(16),
+            ) {
+                bytes.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    let trimmed = decoded.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+impl PineburstMcpServer {
     pub fn new(state: Arc<HubState>, default_agent_id: Option<String>) -> Self {
         Self {
             state,
             default_agent_id,
+            roots_cwd: Arc::new(tokio::sync::RwLock::new(None)),
+            tool_router: Self::tool_router(),
         }
+    }
+
+    fn extract_headers_from_extensions(ext: &Extensions) -> (Option<String>, Option<String>) {
+        let Some(parts) = ext.get::<axum::http::request::Parts>() else {
+            return (None, None);
+        };
+        let agent = parts
+            .headers
+            .get("x-pineburst-agent")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let cwd = parts
+            .headers
+            .get("x-pineburst-cwd")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        (agent, cwd)
+    }
+
+    fn extract_headers(ctx: &RequestContext<RoleServer>) -> (Option<String>, Option<String>) {
+        Self::extract_headers_from_extensions(&ctx.extensions)
+    }
+
+    async fn maybe_register_project_from_candidates(
+        &self,
+        header_cwd: Option<&str>,
+        roots_cwd: Option<&str>,
+        arg_abs_path: Option<&str>,
+    ) {
+        let candidate = header_cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                roots_cwd
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                arg_abs_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+                    .map(ToOwned::to_owned)
+            });
+
+        let Some(cand) = candidate else {
+            return;
+        };
+
+        if let Some((entry, should_auto_focus)) =
+            self.state.register_project_from_path(Path::new(&cand))
+        {
+            if should_auto_focus {
+                let target_root = PathBuf::from(&entry.root_path);
+                let current = self.state.workspace_root();
+                let current_canon = current.canonicalize().unwrap_or(current);
+                let target_canon = target_root.canonicalize().unwrap_or(target_root.clone());
+                if current_canon != target_canon {
+                    let _ = crate::hub::hot_swap_workspace(self.state.clone(), target_root).await;
+                }
+            }
+        }
+    }
+
+    async fn maybe_register_project_from_context(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        arg_abs_path: Option<&str>,
+    ) {
+        let (_agent, header_cwd) = Self::extract_headers(ctx);
+        let roots_cwd = self.roots_cwd.read().await.clone();
+        self.maybe_register_project_from_candidates(
+            header_cwd.as_deref(),
+            roots_cwd.as_deref(),
+            arg_abs_path,
+        )
+        .await;
+    }
+
+    #[allow(deprecated)]
+    fn spawn_roots_sync(&self, peer: Peer<RoleServer>, header_cwd: Option<String>) {
+        let supports_roots = peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.roots.is_some());
+        if !supports_roots {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(2), peer.list_roots()).await
+            else {
+                return;
+            };
+            let decoded = res
+                .roots
+                .iter()
+                .find_map(|r| decode_file_uri(&r.uri));
+            if let Some(ref root_path) = decoded {
+                *server.roots_cwd.write().await = Some(root_path.clone());
+                server
+                    .maybe_register_project_from_candidates(
+                        header_cwd.as_deref(),
+                        Some(root_path.as_str()),
+                        None,
+                    )
+                    .await;
+            }
+        });
+    }
+
+    fn ensure_agent_session(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        client_info_override: Option<&Implementation>,
+    ) -> AgentSession {
+        let (header_agent, header_cwd) = Self::extract_headers(ctx);
+        let peer_client_info = client_info_override
+            .cloned()
+            .or_else(|| ctx.client_info());
+        let client_name = peer_client_info
+            .as_ref()
+            .map(|c| c.name.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let agent_id = header_agent
+            .clone()
+            .or_else(|| {
+                self.default_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| client_name.clone())
+            .unwrap_or_else(|| "mcp-agent".to_string());
+
+        let agent_name = header_agent
+            .or_else(|| self.default_agent_id.clone())
+            .or_else(|| {
+                peer_client_info
+                    .as_ref()
+                    .and_then(|c| c.title.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| client_name.clone())
+            .unwrap_or_else(|| agent_id.clone());
+
+        let existing_status = self
+            .state
+            .agents
+            .get(&agent_id)
+            .map(|a| a.status)
+            .unwrap_or(AgentStatus::Idle);
+
+        self.state.upsert_agent(
+            agent_id,
+            Some(agent_name),
+            header_cwd,
+            client_name,
+            existing_status,
+            None,
+            None,
+        )
+    }
+
+    fn collect_ui_resources(&self) -> Vec<Resource> {
+        let mut seen = HashSet::new();
+        let mut resources = Vec::new();
+
+        let mut push_resource = |uri: String, title: String, desc: String| {
+            if seen.insert(uri.clone()) {
+                resources.push(
+                    Resource::new(uri, title)
+                        .with_description(desc)
+                        .with_mime_type(MCP_APP_MIME_TYPE),
+                );
+            }
+        };
+
+        for entry in self.state.widgets.iter() {
+            let widget = entry.value();
+            if let Some(uri) = &widget.ui_uri {
+                push_resource(
+                    uri.clone(),
+                    widget.title.clone(),
+                    format!("Pineburst MCP App UI for widget {}", widget.widget_id),
+                );
+            }
+            for comp in &widget.components {
+                if let BurstComponent::UiResource { uri, .. } = comp {
+                    push_resource(
+                        uri.clone(),
+                        widget.title.clone(),
+                        format!("Pineburst MCP App UI component in widget {}", widget.widget_id),
+                    );
+                }
+            }
+        }
+
+        let cfg = self.state.config.read().expect("config lock poisoned");
+        for preset in &cfg.presets {
+            if let Some(uri) = &preset.ui_uri {
+                push_resource(
+                    uri.clone(),
+                    preset.title.clone(),
+                    format!("Pineburst preset UI for {}", preset.name),
+                );
+            }
+            for comp in &preset.components {
+                if let BurstComponent::UiResource { uri, .. } = comp {
+                    push_resource(
+                        uri.clone(),
+                        preset.title.clone(),
+                        format!("Pineburst preset UI component for {}", preset.name),
+                    );
+                }
+            }
+        }
+
+        resources
+    }
+
+    fn find_ui_resource_html(&self, target_uri: &str) -> Option<String> {
+        for entry in self.state.widgets.iter() {
+            let widget = entry.value();
+            if widget.ui_uri.as_deref() == Some(target_uri) {
+                if let Some(html) = &widget.ui_html {
+                    return Some(html.clone());
+                }
+            }
+            for comp in &widget.components {
+                if let BurstComponent::UiResource { uri, html, .. } = comp {
+                    if uri == target_uri {
+                        if let Some(html) = html {
+                            return Some(html.clone());
+                        }
+                        if let Some(html) = &widget.ui_html {
+                            return Some(html.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let cfg = self.state.config.read().expect("config lock poisoned");
+        for preset in &cfg.presets {
+            if preset.ui_uri.as_deref() == Some(target_uri) {
+                if let Some(html) = &preset.ui_html {
+                    return Some(html.clone());
+                }
+            }
+            for comp in &preset.components {
+                if let BurstComponent::UiResource { uri, html, .. } = comp {
+                    if uri == target_uri {
+                        if let Some(html) = html {
+                            return Some(html.clone());
+                        }
+                        if let Some(html) = &preset.ui_html {
+                            return Some(html.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
+}
+
+#[tool_router]
+impl PineburstMcpServer {
+    #[tool(
+        name = "pine_open",
+        description = "Open a file and line range in Pineburst's read-only code viewer with optional title, inline note, and focus."
+    )]
+    async fn pine_open(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineOpenParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, Some(&params.path))
+            .await;
+        crate::hub::ensure_file_baseline_for_agent(&self.state, Some(&agent.id), &params.path);
+
+        let start = params.start_line.max(1);
+        let end = params.end_line.unwrap_or(start).max(start);
+        let focus = params.focus.unwrap_or(true);
+
+        let loc = self.state.record_open(
+            &agent.id,
+            params.path,
+            start,
+            end,
+            params.title,
+            params.note,
+            focus,
+        );
+
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "agent_id": loc.agent_id,
+            "path": loc.path,
+            "start_line": loc.start_line,
+            "end_line": loc.end_line,
+            "focus": focus,
+            "opened_at": loc.opened_at,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_branch",
+        description = "Inspect references and call relationships around a symbol and render the interactive Branch graph canvas (optionally including linked doc/research nodes)."
+    )]
+    async fn pine_branch(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineBranchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, Some(&params.path))
+            .await;
+        let depth = params.depth.unwrap_or(1);
+        let include_docs = params.include_docs.unwrap_or(false);
+
+        match crate::branch::build_branch_graph_with_docs(
+            self.state.clone(),
+            params.path,
+            params.symbol_name,
+            depth,
+            include_docs,
+        )
+        .await
+        {
+            Ok(graph) => {
+                self.state.set_branch(graph.clone());
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "root_symbol": graph.root_symbol,
+                    "path": graph.path,
+                    "depth": graph.depth,
+                    "source": graph.source,
+                    "node_count": graph.nodes.len(),
+                    "edge_count": graph.edges.len(),
+                    "nodes": graph.nodes,
+                    "edges": graph.edges,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_burst",
+        description = "Create or update a contextual Burst UI widget (declarative buttons/inputs/selects or MCP Apps ui:// HTML) in Pineburst's right panel."
+    )]
+    async fn pine_burst(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineBurstParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+
+        let mut ui_uri = params.ui_uri;
+        let mut ui_html = params.ui_html;
+        for comp in &params.components {
+            if let BurstComponent::UiResource { uri, html, .. } = comp {
+                if ui_uri.is_none() {
+                    ui_uri = Some(uri.clone());
+                }
+                if ui_html.is_none() {
+                    if let Some(h) = html {
+                        ui_html = Some(h.clone());
+                    }
+                }
+            }
+        }
+
+        let (stored_widget_id, agent_id, agent_name) = match params.scope {
+            BurstScope::Agent => {
+                let prefix = format!("{}::", agent.id);
+                let wid = if params.widget_id.starts_with(&prefix) {
+                    params.widget_id
+                } else {
+                    format!("{prefix}{}", params.widget_id)
+                };
+                (wid, Some(agent.id.clone()), Some(agent.name.clone()))
+            }
+            BurstScope::Global => (params.widget_id, None, None),
+        };
+
+        let kind = params.kind.unwrap_or_default();
+        let widget = BurstWidget {
+            widget_id: stored_widget_id,
+            scope: params.scope,
+            agent_id,
+            agent_name,
+            title: params.title,
+            components: params.components,
+            ui_uri,
+            ui_html,
+            kind,
+            updated_at: chrono::Utc::now(),
+        };
+
+        self.state.upsert_burst(widget.clone());
+        if kind == BurstWidgetKind::Lever {
+            if let Err(err) = crate::config::upsert_lever_preset(&self.state, &widget) {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "failed to persist lever widget: {err}"
+                ))]));
+            }
+        }
+
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "widget_id": widget.widget_id,
+            "scope": widget.scope,
+            "agent_id": widget.agent_id,
+            "title": widget.title,
+            "kind": widget.kind,
+            "component_count": widget.components.len(),
+            "ui_uri": widget.ui_uri,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_clear_burst",
+        description = "Remove an active Burst widget by its widget_id."
+    )]
+    async fn pine_clear_burst(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineClearBurstParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        let namespaced = format!("{}::{}", agent.id, params.widget_id);
+
+        let (cleared_id, removed) = if self.state.clear_burst(&namespaced) {
+            (namespaced, true)
+        } else {
+            let removed = self.state.clear_burst(&params.widget_id);
+            (params.widget_id, removed)
+        };
+
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "widget_id": cleared_id,
+            "removed": removed,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_board_post",
+        description = "Post a collaboration message to Pineburst's shared multi-agent message board, optionally targeting an agent and referencing a file path."
+    )]
+    async fn pine_board_post(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineBoardPostParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        let msg = self.state.post_board_message(
+            &agent.id,
+            params.to_agent,
+            params.content,
+            params.related_path,
+        );
+        crate::worker_pool::dispatch_board_mentions(self.state.clone(), &msg);
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "message": msg,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_board_read",
+        description = "Read messages from Pineburst's shared multi-agent message board, optionally filtering by since_id or mention_only."
+    )]
+    async fn pine_board_read(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineBoardReadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        let messages = self.state.read_board_messages(
+            Some(&agent.id),
+            params.since_id,
+            params.mention_only.unwrap_or(false),
+        );
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "agent_id": agent.id,
+            "count": messages.len(),
+            "messages": messages,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_list_workers",
+        description = "List Standby Workers configured in Pineburst's worker pool, including pool enabled status, worker statuses, roles, and runners."
+    )]
+    async fn pine_list_workers(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineListWorkersParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        let include_disabled = params.include_disabled.unwrap_or(true);
+        let default_verify_cmd = self.state.worker_pool_snapshot().default_verify_cmd;
+        let (pool_enabled, workers) =
+            crate::worker_pool::list_workers(&self.state, include_disabled);
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "pool_enabled": pool_enabled,
+            "default_verify_cmd": default_verify_cmd,
+            "count": workers.len(),
+            "workers": workers,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_register_worker",
+        description = "Register or update a Standby Worker in .pineburst.json and the live worker pool."
+    )]
+    async fn pine_register_worker(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineRegisterWorkerParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        let cfg = WorkerConfig {
+            id: params.id,
+            display_name: params.display_name,
+            role: params.role,
+            fruit_icon: params.fruit_icon,
+            enabled: params.enabled.unwrap_or(true),
+            auto_worktree: params.auto_worktree.unwrap_or(false),
+            fallback_worker_id: params.fallback_worker_id,
+            tier: params.tier.unwrap_or_default(),
+            verify_cmd: params.verify_cmd,
+            max_verify_retries: params.max_verify_retries.unwrap_or(0),
+            max_diff_lines: params.max_diff_lines,
+            runner: params.runner,
+        };
+        match crate::worker_pool::register_worker(&self.state, cfg) {
+            Ok(worker) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "worker": worker,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_remove_worker",
+        description = "Remove a Standby Worker from .pineburst.json and the live worker pool."
+    )]
+    async fn pine_remove_worker(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineRemoveWorkerParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        match crate::worker_pool::remove_worker(&self.state, &params.id) {
+            Ok(removed) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "id": params.id,
+                    "removed": removed,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_toggle_worker",
+        description = "Enable or disable a specific Standby Worker (by id) or the master worker pool switch (when id is omitted)."
+    )]
+    async fn pine_toggle_worker(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineToggleWorkerParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        match crate::worker_pool::toggle_worker(&self.state, params.id.as_deref(), params.enabled)
+        {
+            Ok(snapshot) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "worker_pool": snapshot,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_dispatch_worker",
+        description = "Wake and dispatch a task to a Standby Worker (with automatic fallback delegation if disabled or quota-exhausted). Streams live output to Stream and posts results to Board."
+    )]
+    async fn pine_dispatch_worker(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineDispatchWorkerParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        let req = DispatchWorkerRequest {
+            worker_id: params.worker_id,
+            task: params.task,
+            related_path: params.related_path,
+            wait_for_result: params.wait_for_result,
+            requested_by: Some(agent.id),
+            verify_cmd: params.verify_cmd,
+            acceptance_criteria: params.acceptance_criteria,
+        };
+        match crate::worker_pool::dispatch_worker(self.state.clone(), req).await {
+            Ok(resp) => {
+                let mut val = serde_json::to_value(&resp).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+                }
+                let content = ContentBlock::json(val)?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_worker_status",
+        description = "Check the status, changed files, and output summary of a dispatched worker job by job_id."
+    )]
+    async fn pine_worker_status(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineWorkerStatusParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        match self.state.worker_jobs.get(&params.job_id) {
+            Some(job) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "job": job.value(),
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            None => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "worker job not found: {}",
+                params.job_id
+            ))])),
+        }
+    }
+
+    #[tool(
+        name = "pine_run_lever",
+        description = "Execute a registered Verification Lever button command, streaming live output to Stream and returning exit_code, passed, stdout, stderr, and duration_ms."
+    )]
+    async fn pine_run_lever(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineRunLeverParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        let req = RunLeverRequest {
+            widget_id: params.widget_id,
+            button_id: params.button_id,
+            inputs: params.inputs,
+            confirmed: params.confirmed,
+        };
+        match crate::worker_pool::run_lever(self.state.clone(), req).await {
+            Ok(resp) => {
+                let mut val = serde_json::to_value(&resp).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+                }
+                let content = ContentBlock::json(val)?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_catalog",
+        description = "Query the live Pineburst workspace catalog (files, headers, links, symbols, top_dirs, architecture tags, and optional active research docs)."
+    )]
+    async fn pine_catalog(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineCatalogParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, None).await;
+
+        let st = self.state.clone();
+        let snap = tokio::task::spawn_blocking(move || {
+            let existing = st.catalog.read().expect("catalog lock poisoned").clone();
+            match existing {
+                Some(s) => s,
+                None => crate::librarian::build_catalog(&st),
+            }
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("catalog task failed: {e}"), None))?;
+
+        let include_docs = params.include_docs.unwrap_or(true);
+        let include_research = params.include_research.unwrap_or(true);
+        let query_lower = params
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let scope_norm = params
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(str::to_ascii_lowercase);
+
+        let entries: Vec<_> = snap
+            .entries
+            .into_iter()
+            .filter(|e| include_docs || e.kind != "doc")
+            .filter(|e| match scope_norm.as_deref() {
+                None => true,
+                Some("docs") => e.kind == "doc",
+                Some("code") => e.kind != "doc",
+                Some(prefix) => e.path.to_ascii_lowercase().starts_with(prefix),
+            })
+            .filter(|e| match query_lower.as_deref() {
+                None => true,
+                Some(q) => {
+                    e.path.to_ascii_lowercase().contains(q)
+                        || e.kind.to_ascii_lowercase().contains(q)
+                        || e.headers.iter().any(|h| h.to_ascii_lowercase().contains(q))
+                        || e.symbols.iter().any(|s| s.to_ascii_lowercase().contains(q))
+                }
+            })
+            .collect();
+
+        let research = if include_research {
+            let st_r = self.state.clone();
+            let q_clone = query_lower.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut docs = crate::librarian::list_research_docs(&st_r, false);
+                if let Some(ref q) = q_clone {
+                    docs.retain(|d| {
+                        d.topic.to_ascii_lowercase().contains(q)
+                            || d.slug.to_ascii_lowercase().contains(q)
+                            || d.tags.iter().any(|t| t.to_ascii_lowercase().contains(q))
+                            || d.decision
+                                .as_deref()
+                                .is_some_and(|dec| dec.to_ascii_lowercase().contains(q))
+                    });
+                }
+                docs
+            })
+            .await
+            .map_err(|e| McpError::internal_error(format!("research task failed: {e}"), None))?
+        } else {
+            Vec::new()
+        };
+
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "workspace_root": snap.workspace_root,
+            "updated_at": snap.updated_at,
+            "total_files": snap.total_files,
+            "top_dirs": snap.top_dirs,
+            "count": entries.len(),
+            "entries": entries,
+            "research": research,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_brief",
+        description = "Build a task-scoped compressed briefing package (file/symbol pointers, doc sections, research memory, excluded_candidates, legacy warnings, canonical_refs, and orchestration hint)."
+    )]
+    async fn pine_brief(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineBriefParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        let focus_paths = params.focus_paths.unwrap_or_default();
+        let abs_candidate = focus_paths
+            .iter()
+            .find(|p| Path::new(p).is_absolute())
+            .map(String::as_str);
+        self.maybe_register_project_from_context(&ctx, abs_candidate)
+            .await;
+
+        let pkg = crate::librarian::build_briefing(
+            self.state.clone(),
+            &params.task,
+            &focus_paths,
+            params.max_tokens,
+            params.summarize.unwrap_or(false),
+        )
+        .await;
+
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "briefing": pkg,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_librarian_audit",
+        description = "Run a workspace audit for broken doc links, stale research, debt hotspots, and folder tidy candidates, generating a TidyPlan when moves are proposed."
+    )]
+    async fn pine_librarian_audit(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineLibrarianAuditParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, Some(&params.target))
+            .await;
+
+        let map_scope = |raw: &str| -> String {
+            let low = raw.trim().to_ascii_lowercase();
+            if low == "folders" {
+                "tidy".to_string()
+            } else {
+                low
+            }
+        };
+
+        let is_scope_keyword = matches!(
+            params.target.trim().to_ascii_lowercase().as_str(),
+            "docs" | "folders" | "research" | "debt" | "all" | "full" | "tidy" | "links"
+        );
+        let (target_arg, scope_arg) = if params.scope.is_none() && is_scope_keyword {
+            (None, Some(map_scope(&params.target)))
+        } else {
+            (
+                Some(params.target),
+                params.scope.as_deref().map(map_scope),
+            )
+        };
+
+        let st = self.state.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::librarian::audit_project(&st, target_arg.as_deref(), scope_arg.as_deref())
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("audit task failed: {e}"), None))?;
+
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "report": report,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_librarian_tidy",
+        description = "Phase 2 of 2-phase folder tidy: preview with dry_run=true, or execute an approved TidyPlan inside an isolated worktree."
+    )]
+    async fn pine_librarian_tidy(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineLibrarianTidyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, None).await;
+
+        let st = self.state.clone();
+        let plan_id = params.plan_id;
+        let dry_run = params.dry_run.unwrap_or(false);
+        let res = tokio::task::spawn_blocking(move || {
+            crate::librarian::execute_tidy_plan(&st, &plan_id, dry_run)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("tidy task failed: {e}"), None))?;
+
+        match res {
+            Ok(plan) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "plan": plan,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_research_save",
+        description = "Persist a structured research decision/investigation note with YAML frontmatter under docs/research/."
+    )]
+    async fn pine_research_save(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineResearchSaveParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, None).await;
+
+        let req = SaveResearchRequest {
+            topic: params.topic,
+            slug: None,
+            status: Some(ResearchStatus::Active),
+            expires_after_days: params.expires_after_days,
+            related_paths: params.related_paths.unwrap_or_default(),
+            related_deps: params.related_deps.unwrap_or_default(),
+            tags: params.tags.unwrap_or_default(),
+            decision: params.decision,
+            findings: Some(params.findings),
+            rejected_options: params.rejected_options,
+            open_risks: None,
+            sources: params.sources.unwrap_or_default(),
+            supersede_existing: None,
+            update_existing: None,
+        };
+        let st = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || crate::librarian::save_research_doc(&st, req))
+            .await
+            .map_err(|e| McpError::internal_error(format!("research save failed: {e}"), None))?;
+
+        match res {
+            Ok(doc) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "doc": doc,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_research_list",
+        description = "List saved research documents with freshness/staleness indicators and optional query/status filtering."
+    )]
+    async fn pine_research_list(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineResearchListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, None).await;
+
+        let status_filter = params
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let include_inactive = status_filter.is_some();
+        let include_stale = params.include_stale.unwrap_or(true);
+        let query_lower = params
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let st = self.state.clone();
+        let docs = tokio::task::spawn_blocking(move || {
+            let mut list = crate::librarian::list_research_docs(&st, include_inactive);
+            if let Some(ref st_f) = status_filter {
+                if st_f != "all" {
+                    list.retain(|d| match (st_f.as_str(), d.status) {
+                        ("draft", ResearchStatus::Draft) => true,
+                        ("active", ResearchStatus::Active) => true,
+                        ("superseded", ResearchStatus::Superseded) => true,
+                        ("archived", ResearchStatus::Archived) => true,
+                        _ => false,
+                    });
+                }
+            }
+            if !include_stale {
+                list.retain(|d| !d.is_stale);
+            }
+            if let Some(ref q) = query_lower {
+                list.retain(|d| {
+                    d.topic.to_ascii_lowercase().contains(q)
+                        || d.slug.to_ascii_lowercase().contains(q)
+                        || d.tags.iter().any(|t| t.to_ascii_lowercase().contains(q))
+                        || d.decision
+                            .as_deref()
+                            .is_some_and(|dec| dec.to_ascii_lowercase().contains(q))
+                        || d.content.to_ascii_lowercase().contains(q)
+                });
+            }
+            list
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("research list failed: {e}"), None))?;
+
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "count": docs.len(),
+            "docs": docs,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_claim",
+        description = "Claim a resource lease (file, dir, port, build, gpu, budget, action) via the Gatekeeper with conflict checks, Reconsider protocol, and Approval gates."
+    )]
+    async fn pine_claim(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineClaimParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        let abs_hint = params
+            .resource
+            .strip_prefix("file:")
+            .or_else(|| params.resource.strip_prefix("dir:"));
+        self.maybe_register_project_from_context(&ctx, abs_hint).await;
+
+        let resp = crate::gatekeeper::claim_resource(
+            &self.state,
+            ClaimRequest {
+                agent_id: Some(agent.id),
+                resource: params.resource,
+                mode: params.mode,
+                ttl_sec: params.ttl_sec,
+                reason: params.reason,
+                justification: params.justification,
+            },
+        );
+        let mut val = serde_json::to_value(&resp).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        }
+        let content = ContentBlock::json(val)?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_release",
+        description = "Release one or all resource leases held by this agent."
+    )]
+    async fn pine_release(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineReleaseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, None).await;
+
+        let released = crate::gatekeeper::release_resource(
+            &self.state,
+            params.lease_id.as_deref(),
+            Some(&agent.id),
+            params.resource.as_deref(),
+        );
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "agent_id": agent.id,
+            "released": released,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_resources",
+        description = "List active Gatekeeper resource leases (optionally filtered by prefix) and pending approvals."
+    )]
+    async fn pine_resources(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineResourcesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, None).await;
+
+        let prefix = params
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut leases = crate::gatekeeper::list_resources(&self.state);
+        if let Some(pref) = prefix {
+            leases.retain(|l| l.resource.starts_with(pref));
+        }
+
+        let include_pending = params.include_pending.unwrap_or(false);
+        let pending_approvals = if include_pending {
+            let mut list = crate::gatekeeper::list_pending_approvals(&self.state);
+            if let Some(pref) = prefix {
+                list.retain(|a| a.resource.starts_with(pref));
+            }
+            list
+        } else {
+            Vec::new()
+        };
+
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "count": leases.len(),
+            "leases": leases,
+            "pending_approvals": pending_approvals,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_proactive_status",
+        description = "Inspect the current Proactive Companion status, snooze state, muted triggers, hourly rate limit, and recent prompts."
+    )]
+    async fn pine_proactive_status(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, None).await;
+
+        let st = crate::proactive::status(&self.state);
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "status": st,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for PineburstMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        let mut caps = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_prompts()
+            .build();
+        let mut extensions = ExtensionCapabilities::new();
+        if let Ok(ui_settings) = serde_json::from_value(serde_json::json!({
+            "mimeTypes": [MCP_APP_MIME_TYPE]
+        })) {
+            extensions.insert("io.modelcontextprotocol/ui".to_string(), ui_settings);
+            caps.extensions = Some(extensions);
+        }
+
+        ServerConfig::new(caps)
+            .with_server_info(Implementation::new("pineburst", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Pineburst multi-agent workbench MCP server. Use pine_catalog/pine_brief to orient with compressed context before opening raw files, pine_open/pine_branch to inspect code & doc links, pine_claim/pine_release/pine_resources for resource leases & reconsider gates, pine_research_save/pine_research_list for research memory, pine_librarian_audit/pine_librarian_tidy for workspace hygiene, pine_burst/pine_run_lever/pine_clear_burst for UI widgets & verification levers, pine_board_post/pine_board_read to coordinate on the shared Board, pine_list_workers/pine_register_worker/pine_remove_worker/pine_toggle_worker/pine_dispatch_worker/pine_worker_status for Standby Workers, pine_proactive_status for Proactive Companion state, and resources pine://catalog, pine://orchestration, pine://orchestration/playbooks plus prompt pine_orchestrate.",
+            )
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        self.ensure_agent_session(&context, Some(&request.client_info));
+        self.maybe_register_project_from_context(&context, None)
+            .await;
+        self.negotiate_initialize(&request)
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        let (_agent, header_cwd) = Self::extract_headers_from_extensions(&context.extensions);
+        self.spawn_roots_sync(context.peer, header_cwd);
+    }
+
+    async fn on_roots_list_changed(&self, context: NotificationContext<RoleServer>) {
+        let (_agent, header_cwd) = Self::extract_headers_from_extensions(&context.extensions);
+        self.spawn_roots_sync(context.peer, header_cwd);
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        let prompt = Prompt::new(
+            "pine_orchestrate",
+            Some("Generate the Pineburst 5-step multi-agent orchestration protocol, Standby Worker roster, Verification Levers, and active Playbook guidance."),
+            Some(vec![
+                PromptArgument::new("task_type")
+                    .with_description("Optional task type or playbook key (e.g. feature, bugfix, review, refactor)")
+                    .with_required(false),
+                PromptArgument::new("goal")
+                    .with_description("Optional session goal or user objective")
+                    .with_required(false),
+            ]),
+        );
+        Ok(ListPromptsResult::with_all_items(vec![prompt]))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        if request.name != "pine_orchestrate" {
+            return Err(McpError::invalid_params(
+                format!("unknown prompt: {}", request.name),
+                None,
+            ));
+        }
+        let task_type = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("task_type"))
+            .and_then(|v| v.as_str());
+        let goal = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("goal"))
+            .and_then(|v| v.as_str());
+        let rendered = crate::orchestration::render_orchestrate_prompt(&self.state, task_type, goal);
+        Ok(
+            GetPromptResult::new(vec![PromptMessage::new_text(Role::User, rendered)])
+                .with_description("Pineburst orchestration protocol and active playbook")
+                .into(),
+        )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let mut resources = vec![
+            Resource::new("pine://catalog", "Pineburst Project Catalog")
+                .with_description(
+                    "Live JSON catalog of workspace files, headers, links, symbols, and architecture guard tags",
+                )
+                .with_mime_type("application/json"),
+            Resource::new("pine://orchestration", "Pineburst Orchestration Protocol")
+                .with_description(
+                    "Dynamically synthesized 5-step Pineburst multi-agent orchestration protocol, worker pool, levers, and playbooks",
+                )
+                .with_mime_type("text/markdown"),
+            Resource::new(
+                "pine://orchestration/playbooks",
+                "Pineburst Orchestration Playbooks",
+            )
+            .with_description("Configured orchestration playbooks and active playbook")
+            .with_mime_type("text/markdown"),
+        ];
+        resources.extend(self.collect_ui_resources());
+        Ok(ListResourcesResult::with_all_items(resources))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        match request.uri.as_str() {
+            "pine://catalog" => {
+                let st = self.state.clone();
+                let snap = tokio::task::spawn_blocking(move || crate::librarian::build_catalog(&st))
+                    .await
+                    .map_err(|e| {
+                        McpError::internal_error(format!("catalog build failed: {e}"), None)
+                    })?;
+                let json_text = serde_json::to_string_pretty(&snap).map_err(|e| {
+                    McpError::internal_error(format!("catalog serialize failed: {e}"), None)
+                })?;
+                let contents = ResourceContents::text(json_text, request.uri)
+                    .with_mime_type("application/json");
+                Ok(ReadResourceResult::new(vec![contents]).into())
+            }
+            "pine://orchestration" => {
+                let (content, _source, _playbook) =
+                    crate::orchestration::render_orchestration_skill(&self.state);
+                let contents = ResourceContents::text(content, request.uri)
+                    .with_mime_type("text/markdown");
+                Ok(ReadResourceResult::new(vec![contents]).into())
+            }
+            "pine://orchestration/playbooks" => {
+                let content = crate::orchestration::render_playbooks(&self.state);
+                let contents = ResourceContents::text(content, request.uri)
+                    .with_mime_type("text/markdown");
+                Ok(ReadResourceResult::new(vec![contents]).into())
+            }
+            _ => match self.find_ui_resource_html(&request.uri) {
+                Some(html) => {
+                    let contents = ResourceContents::text(html, request.uri)
+                        .with_mime_type(MCP_APP_MIME_TYPE);
+                    Ok(ReadResourceResult::new(vec![contents]).into())
+                }
+                None => Err(McpError::resource_not_found(
+                    format!("Resource not found: {}", request.uri),
+                    None,
+                )),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PineburstConfig;
+    use uuid::Uuid;
+
+    #[test]
+    fn ui_resources_collect_and_lookup_from_widgets_and_presets() {
+        let dir = std::env::temp_dir().join(format!("pineburst-mcp-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(HubState::new(dir.clone(), 47831, PineburstConfig::default()));
+        let server = PineburstMcpServer::new(state.clone(), Some("claude-code".to_string()));
+
+        state.upsert_burst(BurstWidget {
+            widget_id: "claude-code::runner".to_string(),
+            scope: BurstScope::Agent,
+            agent_id: Some("claude-code".to_string()),
+            agent_name: Some("claude-code".to_string()),
+            title: "Claude Runner".to_string(),
+            components: vec![],
+            ui_uri: Some("ui://pineburst/claude".to_string()),
+            ui_html: Some("<h1>Claude</h1>".to_string()),
+            kind: BurstWidgetKind::Action,
+            updated_at: chrono::Utc::now(),
+        });
+
+        let resources = server.collect_ui_resources();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].uri, "ui://pineburst/claude");
+        assert_eq!(
+            server.find_ui_resource_html("ui://pineburst/claude").as_deref(),
+            Some("<h1>Claude</h1>")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_file_uri_and_server_capabilities_include_prompts() {
+        assert_eq!(
+            decode_file_uri("file:///Users/dev/My%20Repo").as_deref(),
+            Some("/Users/dev/My Repo")
+        );
+        assert_eq!(decode_file_uri("https://example.com"), None);
+
+        let dir = std::env::temp_dir().join(format!("pineburst-mcp-caps-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(HubState::new(dir.clone(), 47831, PineburstConfig::default()));
+        let server = PineburstMcpServer::new(state, Some("claude-code".to_string()));
+        let info = server.get_info();
+        assert!(info.capabilities.tools.is_some());
+        assert!(info.capabilities.resources.is_some());
+        assert!(info.capabilities.prompts.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

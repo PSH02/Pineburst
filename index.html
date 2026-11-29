@@ -1,11 +1,36 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Pineburst</title>
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem("pineburst-theme");
+          const theme =
+            saved === "light" || saved === "dark"
+              ? saved
+              : window.matchMedia("(prefers-color-scheme: light)").matches
+                ? "light"
+                : "dark";
+          document.documentElement.dataset.theme = theme;
+          document.documentElement.classList.toggle("dark", theme === "dark");
+          document.documentElement.style.colorScheme = theme;
+        } catch {
+          document.documentElement.dataset.theme = "dark";
+          document.documentElement.classList.add("dark");
+          document.documentElement.style.colorScheme = "dark";
+        }
+      })();
+    </script>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Cpath d='M7.2 4.3C7.4 6.7 9.1 8.1 11.2 8.4C10.6 6.3 9.2 4.8 7.2 4.3Z' fill='%2310B981' stroke='%23059669' stroke-width='1.25' stroke-linejoin='round'/%3E%3Cpath d='M16.8 4.3C16.6 6.7 14.9 8.1 12.8 8.4C13.4 6.3 14.8 4.8 16.8 4.3Z' fill='%2310B981' stroke='%23059669' stroke-width='1.25' stroke-linejoin='round'/%3E%3Cpath d='M12 2.2C10.3 4.4 10.3 7.1 12 8.4C13.7 7.1 13.7 4.4 12 2.2Z' fill='%2334D399' stroke='%23059669' stroke-width='1.25' stroke-linejoin='round'/%3E%3Crect x='6.5' y='7.8' width='11' height='13.8' rx='5.5' fill='%23FCD34D' stroke='%23D97706' stroke-width='1.4'/%3E%3Cpath d='M9.2 10.8L14.8 16.4M14.8 10.8L9.2 16.4M8.4 14.4L12.2 18.2M15.6 14.4L11.8 18.2' stroke='%23F59E0B' stroke-width='1.15' stroke-linecap='round' opacity='0.72'/%3E%3Cpath d='M8.8 11.2A3.2 3.2 0 0 1 11.1 9.3' stroke='%23FEF3C7' stroke-width='1.25' stroke-linecap='round'/%3E%3C/svg%3E"
+    />
   </head>
-  <body class="bg-zinc-950 text-zinc-100 antialiased selection:bg-emerald-500/30">
+  <body class="antialiased selection:bg-emerald-500/25">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

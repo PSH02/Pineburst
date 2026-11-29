@@ -1,0 +1,3836 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures::StreamExt;
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::config;
+use crate::models::{
+    AvailableWorkerInfo, BoardMessage, BurstComponent, DiffStat, DispatchWorkerRequest,
+    DispatchWorkerResponse, HubEvent, RerunVerifyRequest, RunLeverRequest, RunLeverResponse,
+    StreamChunk, StreamRun, StreamSource, StreamStatus, WorkerConfig, WorkerJob, WorkerJobStatus,
+    WorkerPoolSnapshot, WorkerRunnerConfig, WorkerStatus, WorkerTestResult, WorkerView,
+};
+use crate::state::HubState;
+
+const QUOTA_PATTERNS: &[&str] = &[
+    "insufficient_quota",
+    "rate_limit_exceeded",
+    "quota exceeded",
+    "exceeded your current quota",
+    "credit balance is too low",
+    "rate limit",
+];
+
+fn spawn_bg<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        tauri::async_runtime::spawn(fut);
+    }
+}
+
+pub fn build_worker_view(
+    cfg: &WorkerConfig,
+    pool_enabled: bool,
+    existing: Option<&WorkerView>,
+) -> WorkerView {
+    let avatar = cfg
+        .fruit_icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| HubState::avatar_for_agent(&cfg.id));
+
+    let status = if !pool_enabled || !cfg.enabled {
+        match existing.map(|e| e.status) {
+            Some(WorkerStatus::Running) => WorkerStatus::Running,
+            Some(WorkerStatus::Verifying) => WorkerStatus::Verifying,
+            _ => WorkerStatus::Disabled,
+        }
+    } else {
+        match existing.map(|e| e.status) {
+            Some(WorkerStatus::Running) => WorkerStatus::Running,
+            Some(WorkerStatus::Verifying) => WorkerStatus::Verifying,
+            Some(WorkerStatus::Exhausted) => WorkerStatus::Exhausted,
+            _ => WorkerStatus::Standby,
+        }
+    };
+
+    WorkerView {
+        id: cfg.id.clone(),
+        display_name: cfg.display_name.clone(),
+        role: cfg.role.clone(),
+        fruit_icon: cfg.fruit_icon.clone(),
+        enabled: cfg.enabled,
+        auto_worktree: cfg.auto_worktree,
+        fallback_worker_id: cfg.fallback_worker_id.clone(),
+        tier: cfg.tier,
+        verify_cmd: cfg.verify_cmd.clone(),
+        max_verify_retries: cfg.max_verify_retries,
+        max_diff_lines: cfg.max_diff_lines,
+        runner: cfg.runner.clone(),
+        status,
+        color: HubState::color_for_agent(&cfg.id),
+        avatar,
+        active_job_id: existing.and_then(|e| e.active_job_id.clone()),
+        last_error: existing.and_then(|e| e.last_error.clone()),
+        last_run_at: existing.and_then(|e| e.last_run_at),
+        last_stream_id: existing.and_then(|e| e.last_stream_id.clone()),
+        total_runs: existing.map_or(0, |e| e.total_runs),
+    }
+}
+
+pub fn sync_workers_from_config(state: &HubState) {
+    let pool_cfg = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .worker_pool
+        .clone();
+
+    *state
+        .worker_pool_enabled
+        .write()
+        .expect("worker_pool_enabled lock poisoned") = pool_cfg.enabled;
+
+    let configured_ids: HashSet<String> = pool_cfg.workers.iter().map(|w| w.id.clone()).collect();
+    state
+        .workers
+        .retain(|id, _| configured_ids.contains(id));
+
+    for cfg in &pool_cfg.workers {
+        let existing = state.workers.get(&cfg.id).map(|e| e.value().clone());
+        let view = build_worker_view(cfg, pool_cfg.enabled, existing.as_ref());
+        state.workers.insert(cfg.id.clone(), view);
+    }
+
+    state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+}
+
+pub fn list_workers(state: &HubState, include_disabled: bool) -> (bool, Vec<WorkerView>) {
+    let snap = state.worker_pool_snapshot();
+    if include_disabled {
+        (snap.enabled, snap.workers)
+    } else {
+        let active = snap
+            .workers
+            .into_iter()
+            .filter(|w| w.enabled && w.status != WorkerStatus::Disabled)
+            .collect();
+        (snap.enabled, active)
+    }
+}
+
+pub fn register_worker(state: &HubState, mut cfg: WorkerConfig) -> Result<WorkerView, String> {
+    let trimmed_id = cfg.id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err("worker id cannot be empty".to_string());
+    }
+    cfg.id = trimmed_id.clone();
+    if cfg.display_name.trim().is_empty() {
+        cfg.display_name = trimmed_id.clone();
+    }
+    if cfg.role.trim().is_empty() {
+        cfg.role = "Worker".to_string();
+    }
+    if let Some(ref mut fb) = cfg.fallback_worker_id {
+        let trimmed = fb.trim().to_string();
+        if trimmed.is_empty() {
+            cfg.fallback_worker_id = None;
+        } else {
+            *fb = trimmed;
+        }
+    }
+    if let Some(ref mut vc) = cfg.verify_cmd {
+        let trimmed = vc.trim().to_string();
+        if trimmed.is_empty() {
+            cfg.verify_cmd = None;
+        } else {
+            *vc = trimmed;
+        }
+    }
+
+    let mut full_cfg = state.config.read().expect("config lock poisoned").clone();
+    if let Some(existing) = full_cfg
+        .worker_pool
+        .workers
+        .iter_mut()
+        .find(|w| w.id == cfg.id)
+    {
+        *existing = cfg;
+    } else {
+        full_cfg.worker_pool.workers.push(cfg);
+    }
+
+    config::save_config(&state.workspace_root(), &full_cfg)?;
+    state.set_config(full_cfg);
+    sync_workers_from_config(state);
+
+    state
+        .workers
+        .get(&trimmed_id)
+        .map(|e| e.value().clone())
+        .ok_or_else(|| format!("worker not found after registration: {trimmed_id}"))
+}
+
+pub fn remove_worker(state: &HubState, id: &str) -> Result<bool, String> {
+    let mut full_cfg = state.config.read().expect("config lock poisoned").clone();
+    let before = full_cfg.worker_pool.workers.len();
+    full_cfg.worker_pool.workers.retain(|w| w.id != id);
+    let removed = full_cfg.worker_pool.workers.len() != before;
+    if removed {
+        config::save_config(&state.workspace_root(), &full_cfg)?;
+        state.set_config(full_cfg);
+        sync_workers_from_config(state);
+    }
+    Ok(removed)
+}
+
+pub fn toggle_worker(
+    state: &HubState,
+    id: Option<&str>,
+    enabled: bool,
+) -> Result<WorkerPoolSnapshot, String> {
+    let mut full_cfg = state.config.read().expect("config lock poisoned").clone();
+    match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(worker_id) => {
+            let target = full_cfg
+                .worker_pool
+                .workers
+                .iter_mut()
+                .find(|w| w.id == worker_id)
+                .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+            target.enabled = enabled;
+        }
+        None => {
+            full_cfg.worker_pool.enabled = enabled;
+        }
+    }
+
+    config::save_config(&state.workspace_root(), &full_cfg)?;
+    state.set_config(full_cfg);
+    sync_workers_from_config(state);
+    Ok(state.worker_pool_snapshot())
+}
+
+pub fn reset_worker(state: &HubState, id: &str) -> Result<WorkerView, String> {
+    let pool_enabled = *state
+        .worker_pool_enabled
+        .read()
+        .expect("worker_pool_enabled lock poisoned");
+
+    let updated = {
+        let mut entry = state
+            .workers
+            .get_mut(id)
+            .ok_or_else(|| format!("worker not found: {id}"))?;
+        entry.last_error = None;
+        if entry.status != WorkerStatus::Running {
+            entry.status = if pool_enabled && entry.enabled {
+                WorkerStatus::Standby
+            } else {
+                WorkerStatus::Disabled
+            };
+        }
+        entry.clone()
+    };
+
+    state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+    Ok(updated)
+}
+
+pub async fn test_worker(state: &HubState, id: &str) -> Result<WorkerTestResult, String> {
+    let worker = state
+        .workers
+        .get(id)
+        .map(|e| e.value().clone())
+        .ok_or_else(|| format!("worker not found: {id}"))?;
+
+    match &worker.runner {
+        WorkerRunnerConfig::Cli { command, cwd, .. } => {
+            let cmd_trimmed = command.trim();
+            if cmd_trimmed.is_empty() {
+                return Ok(WorkerTestResult {
+                    worker_id: worker.id,
+                    ok: false,
+                    message: "CLI command is empty".to_string(),
+                    latency_ms: Some(0),
+                    http_status: None,
+                });
+            }
+
+            let effective_cwd = cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| state.resolve_path(c))
+                .unwrap_or_else(|| state.workspace_root());
+
+            let started = Instant::now();
+            let resolved_bin = resolve_cli_executable(cmd_trimmed, &effective_cwd).await;
+            let version_check = tokio::time::timeout(
+                Duration::from_secs(2),
+                Command::new(cmd_trimmed)
+                    .arg("--version")
+                    .current_dir(&effective_cwd)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output(),
+            )
+            .await;
+
+            let latency_ms = Some(started.elapsed().as_millis() as u64);
+
+            match version_check {
+                Ok(Ok(output)) if output.status.success() => {
+                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let first_line = stdout.lines().next().unwrap_or("ok");
+                    let msg = if first_line.is_empty() {
+                        resolved_bin.unwrap_or_else(|| format!("Executable '{cmd_trimmed}' ready"))
+                    } else {
+                        first_line.to_string()
+                    };
+                    Ok(WorkerTestResult {
+                        worker_id: worker.id,
+                        ok: true,
+                        message: msg,
+                        latency_ms,
+                        http_status: None,
+                    })
+                }
+                Ok(Ok(_)) => {
+                    if let Some(path_msg) = resolved_bin {
+                        Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: true,
+                            message: format!("Executable found: {path_msg}"),
+                            latency_ms,
+                            http_status: None,
+                        })
+                    } else {
+                        Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: false,
+                            message: format!("Command '{cmd_trimmed}' exited with non-zero status on --version"),
+                            latency_ms,
+                            http_status: None,
+                        })
+                    }
+                }
+                Ok(Err(err)) => {
+                    if let Some(path_msg) = resolved_bin {
+                        Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: true,
+                            message: format!("Executable found: {path_msg}"),
+                            latency_ms,
+                            http_status: None,
+                        })
+                    } else {
+                        Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: false,
+                            message: format!("Executable '{cmd_trimmed}' not available: {err}"),
+                            latency_ms,
+                            http_status: None,
+                        })
+                    }
+                }
+                Err(_) => {
+                    if let Some(path_msg) = resolved_bin {
+                        Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: true,
+                            message: format!("Executable found ({path_msg}); --version timed out"),
+                            latency_ms,
+                            http_status: None,
+                        })
+                    } else {
+                        Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: false,
+                            message: format!("Command '{cmd_trimmed}' --version timed out after 2s"),
+                            latency_ms,
+                            http_status: None,
+                        })
+                    }
+                }
+            }
+        }
+        WorkerRunnerConfig::OpenaiCompatible {
+            base_url,
+            model,
+            api_key_env,
+            ..
+        } => {
+            let api_key = match api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(env_name) => match std::env::var(env_name) {
+                    Ok(val) if !val.trim().is_empty() => Some(val),
+                    _ => {
+                        return Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: false,
+                            message: format!("Environment variable '{env_name}' is not set"),
+                            latency_ms: Some(0),
+                            http_status: None,
+                        });
+                    }
+                },
+                None => None,
+            };
+
+            let url = format!("{}/models", base_url.trim_end_matches('/'));
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(4))
+                .build()
+                .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+
+            let mut req = client.get(&url);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+
+            let started = Instant::now();
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let latency_ms = Some(started.elapsed().as_millis() as u64);
+                    if resp.status().is_success() {
+                        Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: true,
+                            message: format!("Connected to {url} (model: {model})"),
+                            latency_ms,
+                            http_status: Some(status),
+                        })
+                    } else if status == 401 || status == 403 {
+                        Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: false,
+                            message: format!("Authentication rejected by {url} (HTTP {status})"),
+                            latency_ms,
+                            http_status: Some(status),
+                        })
+                    } else {
+                        Ok(WorkerTestResult {
+                            worker_id: worker.id,
+                            ok: false,
+                            message: format!("Endpoint {url} returned HTTP {status}"),
+                            latency_ms,
+                            http_status: Some(status),
+                        })
+                    }
+                }
+                Err(err) => Ok(WorkerTestResult {
+                    worker_id: worker.id,
+                    ok: false,
+                    message: format!("Failed to reach {url}: {err}"),
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    http_status: None,
+                }),
+            }
+        }
+    }
+}
+
+async fn resolve_cli_executable(cmd: &str, cwd: &Path) -> Option<String> {
+    let p = Path::new(cmd);
+    if cmd.contains('/') || cmd.contains('\\') {
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+        return None;
+    }
+
+    let which_cmd = if cfg!(windows) { "where" } else { "which" };
+    if let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new(which_cmd).arg(cmd).output(),
+    )
+    .await
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if let Some(first) = text.lines().next() {
+                if !first.is_empty() {
+                    return Some(first.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn substitute_cli_args(
+    args: &[String],
+    prompt: &str,
+    file: Option<&str>,
+    cwd: &str,
+) -> Vec<String> {
+    substitute_cli_args_with_brief(args, prompt, file, cwd, None)
+}
+
+pub fn substitute_cli_args_with_brief(
+    args: &[String],
+    prompt: &str,
+    file: Option<&str>,
+    cwd: &str,
+    brief: Option<&str>,
+) -> Vec<String> {
+    let file_val = file.unwrap_or("");
+    let brief_val = brief.unwrap_or("");
+    args.iter()
+        .map(|arg| {
+            arg.replace("{{prompt}}", prompt)
+                .replace("{{file}}", file_val)
+                .replace("{{cwd}}", cwd)
+                .replace("{{brief}}", brief_val)
+        })
+        .collect()
+}
+
+fn cli_args_use_brief_placeholder(worker: &WorkerView) -> bool {
+    match &worker.runner {
+        WorkerRunnerConfig::Cli { args, .. } => args.iter().any(|a| a.contains("{{brief}}")),
+        WorkerRunnerConfig::OpenaiCompatible { .. } => false,
+    }
+}
+
+fn has_substantive_brief_context(pkg: &crate::models::BriefingPackage) -> bool {
+    !pkg.pointers.is_empty()
+        || !pkg.doc_sections.is_empty()
+        || !pkg.research.is_empty()
+        || !pkg.legacy_warnings.is_empty()
+        || !pkg.canonical_refs.is_empty()
+}
+
+fn format_compressed_brief(pkg: &crate::models::BriefingPackage) -> String {
+    let mut parts = Vec::new();
+    if !pkg.pointers.is_empty() {
+        let ptrs: Vec<String> = pkg
+            .pointers
+            .iter()
+            .take(8)
+            .map(|p| {
+                let sym = p
+                    .symbol_name
+                    .as_deref()
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                format!(
+                    "- {}:{}-{}{}: {}",
+                    p.path, p.start_line, p.end_line, sym, p.reason
+                )
+            })
+            .collect();
+        parts.push(format!("Pointers:\n{}", ptrs.join("\n")));
+    }
+    if !pkg.research.is_empty() {
+        let res: Vec<String> = pkg
+            .research
+            .iter()
+            .take(4)
+            .map(|r| {
+                let stale = if r.is_stale { " [STALE]" } else { "" };
+                let dec = r.decision.as_deref().unwrap_or("");
+                format!("- {}{stale}: {dec}", r.topic)
+            })
+            .collect();
+        parts.push(format!("Research:\n{}", res.join("\n")));
+    }
+    if !pkg.legacy_warnings.is_empty() {
+        parts.push(format!("Legacy Warnings:\n- {}", pkg.legacy_warnings.join("\n- ")));
+    }
+    if !pkg.canonical_refs.is_empty() {
+        let refs: Vec<String> = pkg
+            .canonical_refs
+            .iter()
+            .map(|c| format!("- {}: {}", c.topic, c.path))
+            .collect();
+        parts.push(format!("Canonical Refs:\n{}", refs.join("\n")));
+    }
+    if !pkg.excluded_candidates.is_empty() {
+        parts.push(format!(
+            "Excluded Candidates: {}",
+            pkg.excluded_candidates.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if let Some(ref hint) = pkg.orchestration_hint {
+        if !hint.trim().is_empty() {
+            parts.push(format!("Orchestration Hint:\n{}", hint.trim()));
+        }
+    }
+    parts.join("\n\n")
+}
+
+pub fn is_quota_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    QUOTA_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+pub fn is_quota_error(http_status: Option<u16>, text: &str) -> bool {
+    http_status == Some(429) || is_quota_error_text(text)
+}
+
+pub fn list_available_workers(state: &HubState) -> Vec<AvailableWorkerInfo> {
+    let snap = state.worker_pool_snapshot();
+    if !snap.enabled {
+        return Vec::new();
+    }
+    snap.workers
+        .into_iter()
+        .filter(|w| {
+            w.enabled
+                && w.status != WorkerStatus::Disabled
+                && w.status != WorkerStatus::Exhausted
+        })
+        .map(|w| AvailableWorkerInfo {
+            id: w.id,
+            display_name: w.display_name,
+            role: w.role,
+            fruit_icon: w.fruit_icon,
+            status: w.status,
+        })
+        .collect()
+}
+
+pub fn find_fallback_worker(
+    state: &HubState,
+    start_worker_id: &str,
+    visited: &mut HashSet<String>,
+) -> Option<WorkerView> {
+    visited.insert(start_worker_id.to_string());
+    let mut current_id = start_worker_id.to_string();
+    loop {
+        let next_id = state
+            .workers
+            .get(&current_id)
+            .and_then(|w| w.fallback_worker_id.clone())?;
+        let trimmed = next_id.trim().to_string();
+        if trimmed.is_empty() || !visited.insert(trimmed.clone()) {
+            return None;
+        }
+        let candidate = state.workers.get(&trimmed).map(|e| e.value().clone())?;
+        if candidate.enabled
+            && candidate.status != WorkerStatus::Disabled
+            && candidate.status != WorkerStatus::Exhausted
+        {
+            return Some(candidate);
+        }
+        current_id = trimmed;
+    }
+}
+
+fn sanitize_worktree_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "worker".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn prepare_worker_worktree(
+    state: &HubState,
+    worker: &WorkerView,
+) -> (PathBuf, Option<String>, Option<String>) {
+    let fallback_cwd = match &worker.runner {
+        WorkerRunnerConfig::Cli {
+            cwd: Some(custom), ..
+        } if !custom.trim().is_empty() => state.resolve_path(custom.trim()),
+        _ => state.workspace_root(),
+    };
+
+    if !worker.auto_worktree {
+        return (fallback_cwd, None, None);
+    }
+
+    let ws = state.workspace_root();
+    let is_git_with_head = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(&ws)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    if !is_git_with_head {
+        return (fallback_cwd, None, None);
+    }
+
+    let safe_id = sanitize_worktree_segment(&worker.id);
+    let wt_base = ws.join(".pineburst-worktrees");
+    let wt_dir = wt_base.join(&safe_id);
+    let branch_name = format!("pineburst/{safe_id}");
+
+    if wt_dir.exists() && wt_dir.join(".git").exists() {
+        let canon = wt_dir.canonicalize().unwrap_or(wt_dir);
+        crate::watcher::ensure_watching_worktree(state, &canon);
+        let detected = crate::worktree::detect_worktree(&canon);
+        return (
+            canon.clone(),
+            Some(canon.to_string_lossy().to_string()),
+            detected.branch_name.or(Some(branch_name)),
+        );
+    }
+
+    if let Err(err) = std::fs::create_dir_all(&wt_base) {
+        tracing::warn!(error = %err, "Failed to create .pineburst-worktrees directory");
+        return (fallback_cwd, None, None);
+    }
+
+    let wt_str = wt_dir.to_string_lossy().to_string();
+    let add_b = std::process::Command::new("git")
+        .args(["worktree", "add", "-B", &branch_name, &wt_str])
+        .current_dir(&ws)
+        .output();
+
+    let created = match add_b {
+        Ok(out) if out.status.success() => true,
+        _ => std::process::Command::new("git")
+            .args(["worktree", "add", &wt_str, &branch_name])
+            .current_dir(&ws)
+            .output()
+            .is_ok_and(|out| out.status.success()),
+    };
+
+    if created && wt_dir.exists() {
+        let canon = wt_dir.canonicalize().unwrap_or(wt_dir);
+        crate::watcher::ensure_watching_worktree(state, &canon);
+        let detected = crate::worktree::detect_worktree(&canon);
+        (
+            canon.clone(),
+            Some(canon.to_string_lossy().to_string()),
+            detected.branch_name.or(Some(branch_name)),
+        )
+    } else {
+        tracing::warn!(worker_id = %worker.id, "Failed to provision git worktree; falling back to workspace root");
+        (fallback_cwd, None, None)
+    }
+}
+
+fn collect_changed_files(cwd: &Path) -> Vec<String> {
+    let Ok(output) = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(cwd)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut files = Vec::new();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let path_part = line[3..].trim();
+        let clean = path_part
+            .rsplit(" -> ")
+            .next()
+            .unwrap_or(path_part)
+            .trim_matches('"')
+            .to_string();
+        if !clean.is_empty() && !files.contains(&clean) {
+            files.push(clean);
+        }
+    }
+    files
+}
+
+struct RunnerOutcome {
+    success: bool,
+    exit_code: Option<i32>,
+    output: String,
+    error: Option<String>,
+    quota_hit: bool,
+    quota_reason: Option<String>,
+}
+
+async fn execute_cli_runner(
+    state: &HubState,
+    run_id: &str,
+    command: &str,
+    args: &[String],
+    effective_cwd: &Path,
+    task: &str,
+    related_path: Option<&str>,
+    brief: Option<&str>,
+) -> RunnerOutcome {
+    let cwd_str = effective_cwd.to_string_lossy().to_string();
+    let final_args = substitute_cli_args_with_brief(args, task, related_path, &cwd_str, brief);
+
+    let mut cmd = Command::new(command);
+    cmd.args(&final_args)
+        .current_dir(effective_cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(b) = brief.filter(|s| !s.trim().is_empty()) {
+        cmd.env("PINEBURST_BRIEF", b);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("failed to spawn '{command}': {err}");
+            state.append_stream_chunk(StreamChunk {
+                run_id: run_id.to_string(),
+                stream: StreamSource::System,
+                line: msg.clone(),
+                timestamp: Utc::now(),
+            });
+            let quota_hit = is_quota_error_text(&msg);
+            return RunnerOutcome {
+                success: false,
+                exit_code: None,
+                output: String::new(),
+                error: Some(msg.clone()),
+                quota_hit,
+                quota_reason: if quota_hit { Some(msg) } else { None },
+            };
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let mut stdout_lines = Vec::new();
+    let mut stderr_lines = Vec::new();
+
+    let mut out_reader = stdout.map(|s| BufReader::new(s).lines());
+    let mut err_reader = stderr.map(|s| BufReader::new(s).lines());
+
+    loop {
+        match (out_reader.as_mut(), err_reader.as_mut()) {
+            (Some(or), Some(er)) => {
+                tokio::select! {
+                    res = or.next_line() => match res {
+                        Ok(Some(line)) => {
+                            state.append_stream_chunk(StreamChunk {
+                                run_id: run_id.to_string(),
+                                stream: StreamSource::Stdout,
+                                line: line.clone(),
+                                timestamp: Utc::now(),
+                            });
+                            stdout_lines.push(line);
+                        }
+                        _ => { out_reader = None; }
+                    },
+                    res = er.next_line() => match res {
+                        Ok(Some(line)) => {
+                            state.append_stream_chunk(StreamChunk {
+                                run_id: run_id.to_string(),
+                                stream: StreamSource::Stderr,
+                                line: line.clone(),
+                                timestamp: Utc::now(),
+                            });
+                            stderr_lines.push(line);
+                        }
+                        _ => { err_reader = None; }
+                    }
+                }
+            }
+            (Some(or), None) => match or.next_line().await {
+                Ok(Some(line)) => {
+                    state.append_stream_chunk(StreamChunk {
+                        run_id: run_id.to_string(),
+                        stream: StreamSource::Stdout,
+                        line: line.clone(),
+                        timestamp: Utc::now(),
+                    });
+                    stdout_lines.push(line);
+                }
+                _ => {
+                    out_reader = None;
+                }
+            },
+            (None, Some(er)) => match er.next_line().await {
+                Ok(Some(line)) => {
+                    state.append_stream_chunk(StreamChunk {
+                        run_id: run_id.to_string(),
+                        stream: StreamSource::Stderr,
+                        line: line.clone(),
+                        timestamp: Utc::now(),
+                    });
+                    stderr_lines.push(line);
+                }
+                _ => {
+                    err_reader = None;
+                }
+            },
+            (None, None) => break,
+        }
+    }
+
+    match child.wait().await {
+        Ok(status) => {
+            let exit_code = status.code();
+            let stdout_joined = stdout_lines.join("\n");
+            let stderr_joined = stderr_lines.join("\n");
+            let combined_err = if !stderr_joined.is_empty() {
+                stderr_joined.clone()
+            } else {
+                stdout_joined.clone()
+            };
+
+            let quota_hit = is_quota_error_text(&stderr_joined)
+                || (!status.success() && is_quota_error_text(&stdout_joined));
+
+            if quota_hit {
+                let reason = combined_err
+                    .lines()
+                    .find(|l| is_quota_error_text(l))
+                    .unwrap_or("Worker quota or rate limit exceeded")
+                    .to_string();
+                RunnerOutcome {
+                    success: false,
+                    exit_code,
+                    output: stdout_joined,
+                    error: Some(reason.clone()),
+                    quota_hit: true,
+                    quota_reason: Some(reason),
+                }
+            } else if status.success() {
+                RunnerOutcome {
+                    success: true,
+                    exit_code,
+                    output: stdout_joined,
+                    error: None,
+                    quota_hit: false,
+                    quota_reason: None,
+                }
+            } else {
+                let err_msg = if stderr_joined.trim().is_empty() {
+                    format!("Process exited with code {}", exit_code.unwrap_or(-1))
+                } else {
+                    stderr_joined
+                };
+                RunnerOutcome {
+                    success: false,
+                    exit_code,
+                    output: stdout_joined,
+                    error: Some(err_msg),
+                    quota_hit: false,
+                    quota_reason: None,
+                }
+            }
+        }
+        Err(err) => RunnerOutcome {
+            success: false,
+            exit_code: None,
+            output: stdout_lines.join("\n"),
+            error: Some(format!("failed waiting for process: {err}")),
+            quota_hit: false,
+            quota_reason: None,
+        },
+    }
+}
+
+fn flush_line_buffer(state: &HubState, run_id: &str, line_buf: &mut String, force: bool) {
+    while let Some(pos) = line_buf.find('\n') {
+        let line = line_buf[..pos].trim_end_matches('\r').to_string();
+        line_buf.drain(..=pos);
+        state.append_stream_chunk(StreamChunk {
+            run_id: run_id.to_string(),
+            stream: StreamSource::Stdout,
+            line,
+            timestamp: Utc::now(),
+        });
+    }
+    if force && !line_buf.is_empty() {
+        let rem = std::mem::take(line_buf);
+        state.append_stream_chunk(StreamChunk {
+            run_id: run_id.to_string(),
+            stream: StreamSource::Stdout,
+            line: rem,
+            timestamp: Utc::now(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_openai_runner(
+    state: &HubState,
+    run_id: &str,
+    base_url: &str,
+    model: &str,
+    api_key_env: Option<&str>,
+    system_prompt: Option<&str>,
+    task: &str,
+    related_path: Option<&str>,
+    brief: Option<&str>,
+) -> RunnerOutcome {
+    let api_key = match api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(env_name) => match std::env::var(env_name) {
+            Ok(v) if !v.trim().is_empty() => Some(v),
+            _ => {
+                let msg = format!("Environment variable '{env_name}' is not set");
+                state.append_stream_chunk(StreamChunk {
+                    run_id: run_id.to_string(),
+                    stream: StreamSource::System,
+                    line: msg.clone(),
+                    timestamp: Utc::now(),
+                });
+                return RunnerOutcome {
+                    success: false,
+                    exit_code: None,
+                    output: String::new(),
+                    error: Some(msg),
+                    quota_hit: false,
+                    quota_reason: None,
+                };
+            }
+        },
+        None => None,
+    };
+
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let user_prompt = match related_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => format!("Related file: {path}\n\n{task}"),
+        None => task.to_string(),
+    };
+
+    let mut messages = Vec::new();
+    let sys_combined = match (
+        system_prompt.map(str::trim).filter(|s| !s.is_empty()),
+        brief.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(sys), Some(b)) => Some(format!("{sys}\n\n[Pineburst Context Brief]\n{b}")),
+        (Some(sys), None) => Some(sys.to_string()),
+        (None, Some(b)) => Some(format!("[Pineburst Context Brief]\n{b}")),
+        (None, None) => None,
+    };
+    if let Some(sys) = sys_combined {
+        messages.push(json!({ "role": "system", "content": sys }));
+    }
+    messages.push(json!({ "role": "user", "content": user_prompt }));
+
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(120))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return RunnerOutcome {
+                success: false,
+                exit_code: None,
+                output: String::new(),
+                error: Some(format!("failed to build HTTP client: {err}")),
+                quota_hit: false,
+                quota_reason: None,
+            };
+        }
+    };
+
+    let mut req = client.post(&url).json(&json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+    }));
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = format!("HTTP request to {url} failed: {err}");
+            state.append_stream_chunk(StreamChunk {
+                run_id: run_id.to_string(),
+                stream: StreamSource::Stderr,
+                line: msg.clone(),
+                timestamp: Utc::now(),
+            });
+            return RunnerOutcome {
+                success: false,
+                exit_code: None,
+                output: String::new(),
+                error: Some(msg),
+                quota_hit: false,
+                quota_reason: None,
+            };
+        }
+    };
+
+    let status = resp.status();
+    let status_u16 = status.as_u16();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let err_msg = if body.trim().is_empty() {
+            format!("HTTP {status_u16} from {url}")
+        } else {
+            format!("HTTP {status_u16}: {}", body.trim())
+        };
+        state.append_stream_chunk(StreamChunk {
+            run_id: run_id.to_string(),
+            stream: StreamSource::Stderr,
+            line: err_msg.clone(),
+            timestamp: Utc::now(),
+        });
+        let quota_hit = is_quota_error(Some(status_u16), &body);
+        return RunnerOutcome {
+            success: false,
+            exit_code: Some(status_u16 as i32),
+            output: String::new(),
+            error: Some(err_msg.clone()),
+            quota_hit,
+            quota_reason: if quota_hit { Some(err_msg) } else { None },
+        };
+    }
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Non-streaming JSON fallback if server ignored `stream: true`
+    if content_type.contains("application/json") && !content_type.contains("text/event-stream") {
+        let body = resp.text().await.unwrap_or_default();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(err_obj) = val.get("error") {
+                let err_str = err_obj.to_string();
+                let quota_hit = is_quota_error_text(&err_str);
+                state.append_stream_chunk(StreamChunk {
+                    run_id: run_id.to_string(),
+                    stream: StreamSource::Stderr,
+                    line: err_str.clone(),
+                    timestamp: Utc::now(),
+                });
+                return RunnerOutcome {
+                    success: false,
+                    exit_code: None,
+                    output: String::new(),
+                    error: Some(err_str.clone()),
+                    quota_hit,
+                    quota_reason: if quota_hit { Some(err_str) } else { None },
+                };
+            }
+            if let Some(content) = val["choices"][0]["message"]["content"].as_str() {
+                let mut buf = content.to_string();
+                flush_line_buffer(state, run_id, &mut buf, true);
+                return RunnerOutcome {
+                    success: true,
+                    exit_code: Some(0),
+                    output: content.to_string(),
+                    error: None,
+                    quota_hit: false,
+                    quota_reason: None,
+                };
+            }
+        }
+        return RunnerOutcome {
+            success: false,
+            exit_code: None,
+            output: body.clone(),
+            error: Some("unexpected JSON response from OpenAI-compatible endpoint".to_string()),
+            quota_hit: is_quota_error_text(&body),
+            quota_reason: if is_quota_error_text(&body) {
+                Some(body)
+            } else {
+                None
+            },
+        };
+    }
+
+    let mut byte_stream = resp.bytes_stream();
+    let mut sse_buf = String::new();
+    let mut line_buf = String::new();
+    let mut full_output = String::new();
+    let mut sse_error: Option<String> = None;
+
+    while let Some(chunk_res) = byte_stream.next().await {
+        let bytes = match chunk_res {
+            Ok(b) => b,
+            Err(err) => {
+                sse_error = Some(format!("SSE stream read error: {err}"));
+                break;
+            }
+        };
+        sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+
+        while let Some(nl_pos) = sse_buf.find('\n') {
+            let raw_line = sse_buf[..nl_pos].trim_end_matches('\r').to_string();
+            sse_buf.drain(..=nl_pos);
+
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(':') {
+                continue;
+            }
+            if let Some(data_raw) = trimmed.strip_prefix("data:") {
+                let data = data_raw.trim();
+                if data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                    if let Some(err_obj) = val.get("error") {
+                        let msg = err_obj
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| err_obj.to_string());
+                        sse_error = Some(msg);
+                        break;
+                    }
+                    if let Some(delta) = val["choices"][0]["delta"]["content"].as_str() {
+                        full_output.push_str(delta);
+                        line_buf.push_str(delta);
+                        flush_line_buffer(state, run_id, &mut line_buf, false);
+                    } else if let Some(msg_content) =
+                        val["choices"][0]["message"]["content"].as_str()
+                    {
+                        full_output.push_str(msg_content);
+                        line_buf.push_str(msg_content);
+                        flush_line_buffer(state, run_id, &mut line_buf, false);
+                    }
+                }
+            }
+        }
+        if sse_error.is_some() {
+            break;
+        }
+    }
+
+    flush_line_buffer(state, run_id, &mut line_buf, true);
+
+    if let Some(err_msg) = sse_error {
+        state.append_stream_chunk(StreamChunk {
+            run_id: run_id.to_string(),
+            stream: StreamSource::Stderr,
+            line: err_msg.clone(),
+            timestamp: Utc::now(),
+        });
+        let quota_hit = is_quota_error_text(&err_msg);
+        return RunnerOutcome {
+            success: false,
+            exit_code: None,
+            output: full_output,
+            error: Some(err_msg.clone()),
+            quota_hit,
+            quota_reason: if quota_hit { Some(err_msg) } else { None },
+        };
+    }
+
+    RunnerOutcome {
+        success: true,
+        exit_code: Some(0),
+        output: full_output,
+        error: None,
+        quota_hit: false,
+        quota_reason: None,
+    }
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub fn resolve_effective_verify_cmd(
+    state: &HubState,
+    req_verify_cmd: Option<&str>,
+    worker_verify_cmd: Option<&str>,
+) -> Option<String> {
+    if let Some(cmd) = non_empty_trimmed(req_verify_cmd) {
+        return Some(cmd);
+    }
+    if let Some(cmd) = non_empty_trimmed(worker_verify_cmd) {
+        return Some(cmd);
+    }
+    let default_cmd = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .worker_pool
+        .default_verify_cmd
+        .clone();
+    non_empty_trimmed(default_cmd.as_deref())
+}
+
+fn build_worker_task_prompt(task: &str, acceptance_criteria: Option<&str>) -> String {
+    match non_empty_trimmed(acceptance_criteria) {
+        Some(ac) => format!("{task}\n\nAcceptance Criteria:\n{ac}"),
+        None => task.to_string(),
+    }
+}
+
+fn tail_text(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_string()
+    } else {
+        let skipped: String = trimmed.chars().skip(count - max_chars).collect();
+        format!("...{skipped}")
+    }
+}
+
+fn format_verify_output(stdout: &str, stderr: &str) -> Option<String> {
+    let out_t = stdout.trim();
+    let err_t = stderr.trim();
+    let combined = match (out_t.is_empty(), err_t.is_empty()) {
+        (true, true) => return None,
+        (false, true) => out_t.to_string(),
+        (true, false) => err_t.to_string(),
+        (false, false) => format!("{out_t}\n--- stderr ---\n{err_t}"),
+    };
+    Some(tail_text(&combined, 2000))
+}
+
+fn build_self_correction_prompt(
+    task: &str,
+    acceptance_criteria: Option<&str>,
+    verify_cmd: &str,
+    exit_code: Option<i32>,
+    verify_output: Option<&str>,
+) -> String {
+    let base = build_worker_task_prompt(task, acceptance_criteria);
+    let code_str = exit_code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let output_block = verify_output
+        .map(|s| tail_text(s, 1500))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(no output captured)".to_string());
+    format!(
+        "{base}\n\nPrevious attempt failed verification.\nVerification command: {verify_cmd}\nExit code: {code_str}\nOutput:\n{output_block}\n\nPlease fix the issue and satisfy all acceptance criteria."
+    )
+}
+
+pub fn parse_git_shortstat(output: &str, max_diff_lines: Option<u32>) -> DiffStat {
+    let mut files_changed = 0u32;
+    let mut insertions = 0u32;
+    let mut deletions = 0u32;
+
+    for segment in output.trim().split(',') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(num_str) = seg.split_whitespace().next() else {
+            continue;
+        };
+        let Ok(num) = num_str.parse::<u32>() else {
+            continue;
+        };
+        let lower = seg.to_ascii_lowercase();
+        if lower.contains("file") {
+            files_changed = num;
+        } else if lower.contains("insertion") {
+            insertions = num;
+        } else if lower.contains("deletion") {
+            deletions = num;
+        }
+    }
+
+    let total_lines = insertions.saturating_add(deletions);
+    let blast_radius_warning = max_diff_lines.is_some_and(|m| total_lines > m);
+    DiffStat {
+        files_changed,
+        insertions,
+        deletions,
+        total_lines,
+        blast_radius_warning,
+        max_diff_lines,
+    }
+}
+
+pub fn compute_diff_stat(cwd: &Path, max_diff_lines: Option<u32>) -> DiffStat {
+    let head_out = std::process::Command::new("git")
+        .args(["diff", "HEAD", "--shortstat"])
+        .current_dir(cwd)
+        .output();
+
+    if let Ok(out) = head_out {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_git_shortstat(&text, max_diff_lines);
+        }
+    }
+
+    let fallback_out = std::process::Command::new("git")
+        .args(["diff", "--shortstat"])
+        .current_dir(cwd)
+        .output();
+
+    if let Ok(out) = fallback_out {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_git_shortstat(&text, max_diff_lines);
+        }
+    }
+
+    parse_git_shortstat("", max_diff_lines)
+}
+
+struct ShellRunResult {
+    run_id: String,
+    exit_code: Option<i32>,
+    passed: bool,
+    stdout: String,
+    stderr: String,
+    duration_ms: u64,
+}
+
+async fn run_streaming_shell_command(
+    state: &HubState,
+    widget_id: Option<String>,
+    label: String,
+    command: String,
+    cwd: &Path,
+) -> Result<ShellRunResult, String> {
+    let run_id = Uuid::new_v4().to_string();
+    let run = StreamRun {
+        run_id: run_id.clone(),
+        widget_id,
+        label,
+        command: command.clone(),
+        cwd: Some(cwd.to_string_lossy().to_string()),
+        status: StreamStatus::Running,
+        exit_code: None,
+        started_at: Utc::now(),
+        finished_at: None,
+        chunks: Vec::new(),
+    };
+    state.start_stream(run);
+
+    let started = Instant::now();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(&command)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("failed to spawn shell command in {}: {err}", cwd.display());
+            state.append_stream_chunk(StreamChunk {
+                run_id: run_id.clone(),
+                stream: StreamSource::System,
+                line: msg.clone(),
+                timestamp: Utc::now(),
+            });
+            state.finish_stream(&run_id, StreamStatus::Failed, None);
+            return Err(msg);
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut stdout_lines = Vec::new();
+    let mut stderr_lines = Vec::new();
+    let mut out_reader = stdout.map(|s| BufReader::new(s).lines());
+    let mut err_reader = stderr.map(|s| BufReader::new(s).lines());
+
+    loop {
+        match (out_reader.as_mut(), err_reader.as_mut()) {
+            (Some(or), Some(er)) => {
+                tokio::select! {
+                    res = or.next_line() => match res {
+                        Ok(Some(line)) => {
+                            state.append_stream_chunk(StreamChunk {
+                                run_id: run_id.clone(),
+                                stream: StreamSource::Stdout,
+                                line: line.clone(),
+                                timestamp: Utc::now(),
+                            });
+                            stdout_lines.push(line);
+                        }
+                        _ => { out_reader = None; }
+                    },
+                    res = er.next_line() => match res {
+                        Ok(Some(line)) => {
+                            state.append_stream_chunk(StreamChunk {
+                                run_id: run_id.clone(),
+                                stream: StreamSource::Stderr,
+                                line: line.clone(),
+                                timestamp: Utc::now(),
+                            });
+                            stderr_lines.push(line);
+                        }
+                        _ => { err_reader = None; }
+                    }
+                }
+            }
+            (Some(or), None) => match or.next_line().await {
+                Ok(Some(line)) => {
+                    state.append_stream_chunk(StreamChunk {
+                        run_id: run_id.clone(),
+                        stream: StreamSource::Stdout,
+                        line: line.clone(),
+                        timestamp: Utc::now(),
+                    });
+                    stdout_lines.push(line);
+                }
+                _ => {
+                    out_reader = None;
+                }
+            },
+            (None, Some(er)) => match er.next_line().await {
+                Ok(Some(line)) => {
+                    state.append_stream_chunk(StreamChunk {
+                        run_id: run_id.clone(),
+                        stream: StreamSource::Stderr,
+                        line: line.clone(),
+                        timestamp: Utc::now(),
+                    });
+                    stderr_lines.push(line);
+                }
+                _ => {
+                    err_reader = None;
+                }
+            },
+            (None, None) => break,
+        }
+    }
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match child.wait().await {
+        Ok(status) => {
+            let exit_code = status.code();
+            let passed = status.success();
+            let stream_status = if passed {
+                StreamStatus::Success
+            } else {
+                StreamStatus::Failed
+            };
+            state.finish_stream(&run_id, stream_status, exit_code);
+            Ok(ShellRunResult {
+                run_id,
+                exit_code,
+                passed,
+                stdout: stdout_lines.join("\n"),
+                stderr: stderr_lines.join("\n"),
+                duration_ms,
+            })
+        }
+        Err(err) => {
+            let msg = format!("failed waiting for shell command: {err}");
+            state.append_stream_chunk(StreamChunk {
+                run_id: run_id.clone(),
+                stream: StreamSource::System,
+                line: msg.clone(),
+                timestamp: Utc::now(),
+            });
+            state.finish_stream(&run_id, StreamStatus::Failed, None);
+            Ok(ShellRunResult {
+                run_id,
+                exit_code: None,
+                passed: false,
+                stdout: stdout_lines.join("\n"),
+                stderr: msg,
+                duration_ms,
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_worker_attempt(
+    state: &HubState,
+    worker: &WorkerView,
+    stream_id: &str,
+    cwd: &Path,
+    prompt: &str,
+    related_path: Option<&str>,
+    brief: Option<&str>,
+) -> RunnerOutcome {
+    match &worker.runner {
+        WorkerRunnerConfig::Cli { command, args, .. } => {
+            execute_cli_runner(
+                state,
+                stream_id,
+                command,
+                args,
+                cwd,
+                prompt,
+                related_path,
+                brief,
+            )
+            .await
+        }
+        WorkerRunnerConfig::OpenaiCompatible {
+            base_url,
+            model,
+            api_key_env,
+            system_prompt,
+        } => {
+            execute_openai_runner(
+                state,
+                stream_id,
+                base_url,
+                model,
+                api_key_env.as_deref(),
+                system_prompt.as_deref(),
+                prompt,
+                related_path,
+                brief,
+            )
+            .await
+        }
+    }
+}
+
+fn create_worker_stream_run(
+    state: &HubState,
+    worker: &WorkerView,
+    cwd: &Path,
+    label_suffix: Option<&str>,
+) -> String {
+    let stream_run_id = Uuid::new_v4().to_string();
+    let command_label = match &worker.runner {
+        WorkerRunnerConfig::Cli { command, args, .. } => {
+            if args.is_empty() {
+                command.clone()
+            } else {
+                format!("{command} {}", args.join(" "))
+            }
+        }
+        WorkerRunnerConfig::OpenaiCompatible {
+            base_url, model, ..
+        } => format!("openai://{model} ({base_url})"),
+    };
+    let label = match label_suffix {
+        Some(suffix) => format!("{} ({}) · {suffix}", worker.display_name, worker.role),
+        None => format!("{} ({})", worker.display_name, worker.role),
+    };
+    let run = StreamRun {
+        run_id: stream_run_id.clone(),
+        widget_id: Some(format!("worker::{}", worker.id)),
+        label,
+        command: command_label,
+        cwd: Some(cwd.to_string_lossy().to_string()),
+        status: StreamStatus::Running,
+        exit_code: None,
+        started_at: Utc::now(),
+        finished_at: None,
+        chunks: Vec::new(),
+    };
+    state.start_stream(run);
+    stream_run_id
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_evidence_metadata(
+    worker: &WorkerView,
+    job: &WorkerJob,
+    verify_ran: bool,
+    verify_exit_code: Option<i32>,
+) -> serde_json::Value {
+    json!({
+        "kind": "worker_evidence",
+        "worker_id": worker.id,
+        "job_id": job.job_id,
+        "tier": worker.tier,
+        "verified": job.verified,
+        "verify_ran": verify_ran,
+        "verify_cmd": job.verify_cmd,
+        "verify_exit_code": verify_exit_code,
+        "verify_attempts": job.verify_attempts,
+        "verify_output": job.verify_output,
+        "verify_stream_id": job.verify_stream_id,
+        "worktree_path": job.worktree_path,
+        "branch_name": job.branch_name,
+        "diff_stat": job.diff_stat,
+        "changed_files": job.changed_files,
+    })
+}
+
+fn summarize_output(output: &str, error: Option<&str>, success: bool) -> String {
+    let trimmed = output.trim();
+    if !trimmed.is_empty() {
+        const MAX_SUMMARY_CHARS: usize = 1500;
+        if trimmed.chars().count() > MAX_SUMMARY_CHARS {
+            let truncated: String = trimmed.chars().take(MAX_SUMMARY_CHARS).collect();
+            format!("{truncated}...")
+        } else {
+            trimmed.to_string()
+        }
+    } else if let Some(err) = error {
+        err.trim().to_string()
+    } else if success {
+        "Task completed.".to_string()
+    } else {
+        "Task failed.".to_string()
+    }
+}
+
+fn start_worker_job(
+    state: &HubState,
+    worker: &WorkerView,
+    req: &DispatchWorkerRequest,
+    delegated_from: Option<String>,
+) -> (WorkerJob, String, PathBuf) {
+    let (effective_cwd, worktree_path, branch_name) = prepare_worker_worktree(state, worker);
+    let job_id = Uuid::new_v4().to_string();
+    let stream_run_id = create_worker_stream_run(state, worker, &effective_cwd, None);
+    let effective_verify_cmd = resolve_effective_verify_cmd(
+        state,
+        req.verify_cmd.as_deref(),
+        worker.verify_cmd.as_deref(),
+    );
+
+    let now = Utc::now();
+    let job = WorkerJob {
+        job_id: job_id.clone(),
+        worker_id: worker.id.clone(),
+        requested_by: req.requested_by.clone(),
+        delegated_from,
+        task: req.task.clone(),
+        related_path: req.related_path.clone(),
+        status: WorkerJobStatus::Running,
+        stream_run_id: Some(stream_run_id.clone()),
+        worktree_path,
+        branch_name,
+        summary: None,
+        error: None,
+        changed_files: Vec::new(),
+        verified: false,
+        verify_cmd: effective_verify_cmd,
+        acceptance_criteria: non_empty_trimmed(req.acceptance_criteria.as_deref()),
+        verify_attempts: 0,
+        verify_output: None,
+        verify_stream_id: None,
+        diff_stat: None,
+        started_at: now,
+        finished_at: None,
+    };
+    state.worker_jobs.insert(job_id.clone(), job.clone());
+
+    if let Some(mut entry) = state.workers.get_mut(&worker.id) {
+        entry.status = WorkerStatus::Running;
+        entry.active_job_id = Some(job_id);
+        entry.last_stream_id = Some(stream_run_id.clone());
+        entry.last_run_at = Some(now);
+        entry.total_runs += 1;
+    }
+
+    state.emit(HubEvent::WorkerJobUpdated(job.clone()));
+    state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+
+    (job, stream_run_id, effective_cwd)
+}
+
+fn set_worker_finished_status(state: &HubState, worker_id: &str, error: Option<String>) {
+    let pool_now_enabled = *state
+        .worker_pool_enabled
+        .read()
+        .expect("worker_pool_enabled lock poisoned");
+    if let Some(mut entry) = state.workers.get_mut(worker_id) {
+        entry.active_job_id = None;
+        if entry.status != WorkerStatus::Exhausted {
+            entry.status = if pool_now_enabled && entry.enabled {
+                WorkerStatus::Standby
+            } else {
+                WorkerStatus::Disabled
+            };
+        }
+        entry.last_error = error;
+    }
+}
+
+enum VerifyLoopResult {
+    QuotaHit {
+        outcome: RunnerOutcome,
+        stream_id: String,
+    },
+    Finished {
+        outcome: RunnerOutcome,
+        stream_id: String,
+        verify_passed: bool,
+        verify_exit_code: Option<i32>,
+        verify_attempts: u32,
+        verify_output: Option<String>,
+        verify_stream_id: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_verify_and_retry_loop(
+    state: &Arc<HubState>,
+    worker: &WorkerView,
+    job: &mut WorkerJob,
+    mut stream_id: String,
+    cwd: &Path,
+    req: &DispatchWorkerRequest,
+    verify_cmd: &str,
+    mut latest_outcome: RunnerOutcome,
+    brief: Option<&str>,
+) -> VerifyLoopResult {
+    let mut retry_count = 0u32;
+    let mut verify_attempts = 0u32;
+
+    loop {
+        if let Some(mut entry) = state.workers.get_mut(&worker.id) {
+            entry.status = WorkerStatus::Verifying;
+        }
+        job.status = WorkerJobStatus::Verifying;
+        job.verify_cmd = Some(verify_cmd.to_string());
+        state.worker_jobs.insert(job.job_id.clone(), job.clone());
+        state.emit(HubEvent::WorkerJobUpdated(job.clone()));
+        state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+
+        verify_attempts += 1;
+        let verify_label = format!("Verify · {} (#{verify_attempts})", worker.display_name);
+        let verify_res = run_streaming_shell_command(
+            state,
+            Some(format!("verify::{}", worker.id)),
+            verify_label,
+            verify_cmd.to_string(),
+            cwd,
+        )
+        .await;
+
+        let (verify_stream_id, verify_passed, verify_exit_code, verify_output) = match verify_res {
+            Ok(res) => {
+                let out = format_verify_output(&res.stdout, &res.stderr);
+                (res.run_id, res.passed, res.exit_code, out)
+            }
+            Err(err) => {
+                let fallback_id = Uuid::new_v4().to_string();
+                (fallback_id, false, None, Some(err))
+            }
+        };
+
+        job.verify_attempts = verify_attempts;
+        job.verify_stream_id = Some(verify_stream_id.clone());
+        job.verify_output = verify_output.clone();
+        if let Some(mut entry) = state.workers.get_mut(&worker.id) {
+            entry.last_stream_id = Some(verify_stream_id.clone());
+        }
+        state.worker_jobs.insert(job.job_id.clone(), job.clone());
+        state.emit(HubEvent::WorkerJobUpdated(job.clone()));
+
+        if verify_passed {
+            return VerifyLoopResult::Finished {
+                outcome: latest_outcome,
+                stream_id,
+                verify_passed: true,
+                verify_exit_code,
+                verify_attempts,
+                verify_output,
+                verify_stream_id,
+            };
+        }
+
+        let err_tail = verify_output
+            .as_deref()
+            .unwrap_or("Verification command failed");
+        let _ = crate::proactive::record_stream_failure_and_maybe_propose(
+            state.clone(),
+            verify_cmd,
+            err_tail,
+        )
+        .await;
+
+        if retry_count >= worker.max_verify_retries {
+            return VerifyLoopResult::Finished {
+                outcome: latest_outcome,
+                stream_id,
+                verify_passed: false,
+                verify_exit_code,
+                verify_attempts,
+                verify_output,
+                verify_stream_id,
+            };
+        }
+
+        retry_count += 1;
+        let retry_prompt = build_self_correction_prompt(
+            &req.task,
+            req.acceptance_criteria.as_deref(),
+            verify_cmd,
+            verify_exit_code,
+            verify_output.as_deref(),
+        );
+
+        stream_id = create_worker_stream_run(
+            state,
+            worker,
+            cwd,
+            Some(&format!("Retry #{retry_count}")),
+        );
+        job.status = WorkerJobStatus::Running;
+        job.stream_run_id = Some(stream_id.clone());
+        state.worker_jobs.insert(job.job_id.clone(), job.clone());
+
+        if let Some(mut entry) = state.workers.get_mut(&worker.id) {
+            entry.status = WorkerStatus::Running;
+            entry.last_stream_id = Some(stream_id.clone());
+            entry.total_runs += 1;
+        }
+        state.emit(HubEvent::WorkerJobUpdated(job.clone()));
+        state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+
+        let retry_outcome = execute_worker_attempt(
+            state,
+            worker,
+            &stream_id,
+            cwd,
+            &retry_prompt,
+            req.related_path.as_deref(),
+            brief,
+        )
+        .await;
+
+        if retry_outcome.quota_hit {
+            return VerifyLoopResult::QuotaHit {
+                outcome: retry_outcome,
+                stream_id,
+            };
+        }
+
+        let retry_stream_status = if retry_outcome.success {
+            StreamStatus::Success
+        } else {
+            StreamStatus::Failed
+        };
+        state.finish_stream(&stream_id, retry_stream_status, retry_outcome.exit_code);
+        latest_outcome = retry_outcome;
+
+        if !latest_outcome.success {
+            return VerifyLoopResult::Finished {
+                outcome: latest_outcome,
+                stream_id,
+                verify_passed: false,
+                verify_exit_code,
+                verify_attempts,
+                verify_output,
+                verify_stream_id,
+            };
+        }
+    }
+}
+
+fn semaphore_limit_matches(candidate: &str, limit_key: &str) -> bool {
+    let key = limit_key.trim();
+    if key.is_empty() {
+        return false;
+    }
+    if candidate == key {
+        return true;
+    }
+    if let Some(prefix) = key.strip_suffix('*') {
+        return candidate.starts_with(prefix);
+    }
+    candidate.starts_with(&format!("{key}:"))
+}
+
+fn collect_worker_semaphore_candidates(
+    worker: &WorkerView,
+    verify_cmd: Option<&str>,
+) -> Vec<String> {
+    let tier_str = match worker.tier {
+        crate::models::WorkerTier::Heavy => "heavy",
+        crate::models::WorkerTier::Standard => "standard",
+        crate::models::WorkerTier::Fast => "fast",
+    };
+    let mut candidates = vec![format!("budget:{tier_str}")];
+    if let WorkerRunnerConfig::OpenaiCompatible {
+        base_url, model, ..
+    } = &worker.runner
+    {
+        candidates.push(format!("gpu:{}", worker.id));
+        if base_url.to_ascii_lowercase().contains("ollama")
+            || model.to_ascii_lowercase().contains("ollama")
+            || worker.id.to_ascii_lowercase().contains("ollama")
+        {
+            candidates.push("gpu:ollama".to_string());
+        }
+    }
+    if verify_cmd.is_some_and(|c| c.to_ascii_lowercase().contains("cargo")) {
+        candidates.push("build:cargo".to_string());
+    }
+    candidates
+}
+
+fn acquire_worker_semaphores(
+    state: &HubState,
+    worker: &WorkerView,
+    verify_cmd: Option<&str>,
+    job_id: &str,
+) -> Result<Vec<String>, String> {
+    let (gk_enabled, limits) = {
+        let cfg = state.config.read().expect("config lock poisoned");
+        (
+            cfg.gatekeeper.enabled,
+            cfg.gatekeeper.resource_limits.clone(),
+        )
+    };
+    if !gk_enabled || limits.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let now = Utc::now();
+    let candidates = collect_worker_semaphore_candidates(worker, verify_cmd);
+    let mut acquired_ids: Vec<String> = Vec::new();
+
+    for cand in candidates {
+        if !limits.keys().any(|k| semaphore_limit_matches(&cand, k)) {
+            continue;
+        }
+        let scoped_resource = format!("{cand}:{job_id}");
+        if let Err((msg, _, _)) =
+            crate::gatekeeper::try_acquire_semaphore(state, &scoped_resource, &worker.id, now)
+        {
+            for lid in &acquired_ids {
+                crate::gatekeeper::release_resource(state, Some(lid), None, None);
+            }
+            return Err(msg);
+        }
+        let lease_id = Uuid::new_v4().to_string();
+        let lease = crate::models::ResourceLease {
+            lease_id: lease_id.clone(),
+            resource: scoped_resource,
+            agent_id: worker.id.clone(),
+            agent_name: worker.display_name.clone(),
+            agent_avatar: worker.avatar.clone(),
+            agent_color: worker.color.clone(),
+            mode: crate::models::LeaseMode::Exclusive,
+            acquired_at: now,
+            expires_at: now + chrono::Duration::seconds(600),
+            reason: Some(format!("worker dispatch semaphore ({})", worker.id)),
+            constrained: false,
+            max_diff_lines: None,
+        };
+        state.leases.insert(lease_id.clone(), lease);
+        acquired_ids.push(lease_id);
+    }
+
+    if !acquired_ids.is_empty() {
+        let active = crate::gatekeeper::list_resources(state);
+        state.emit(HubEvent::LeasesUpdated(active));
+    }
+    Ok(acquired_ids)
+}
+
+fn release_worker_semaphores(state: &HubState, lease_ids: &[String]) {
+    for lid in lease_ids {
+        crate::gatekeeper::release_resource(state, Some(lid), None, None);
+    }
+}
+
+pub async fn dispatch_worker(
+    state: Arc<HubState>,
+    req: DispatchWorkerRequest,
+) -> Result<DispatchWorkerResponse, String> {
+    dispatch_worker_inner(state, req, false).await
+}
+
+async fn dispatch_worker_inner(
+    state: Arc<HubState>,
+    req: DispatchWorkerRequest,
+    from_board_mention: bool,
+) -> Result<DispatchWorkerResponse, String> {
+    let target = state
+        .workers
+        .get(&req.worker_id)
+        .map(|e| e.value().clone())
+        .ok_or_else(|| format!("unknown worker: {}", req.worker_id))?;
+
+    let pool_enabled = *state
+        .worker_pool_enabled
+        .read()
+        .expect("worker_pool_enabled lock poisoned");
+
+    if !pool_enabled {
+        let reason = "Worker pool master switch is disabled".to_string();
+        state.post_board_message_with_meta(
+            "system",
+            None,
+            format!(
+                "Worker '{}' was requested, but the Worker Pool master switch is disabled.",
+                req.worker_id
+            ),
+            req.related_path.clone(),
+            Some(json!({
+                "kind": "worker_disabled",
+                "worker_id": req.worker_id,
+                "reason": reason,
+                "task": req.task,
+                "related_path": req.related_path,
+                "available_workers": [],
+            })),
+        );
+        return Ok(DispatchWorkerResponse {
+            status: "disabled".to_string(),
+            worker_id: req.worker_id,
+            job_id: None,
+            stream_run_id: None,
+            delegated_to: None,
+            summary: None,
+            reason: Some(reason),
+            changed_files: Vec::new(),
+            available_workers: Vec::new(),
+            verified: None,
+            diff_stat: None,
+            verify_cmd: None,
+            verify_output: None,
+            verify_attempts: None,
+        });
+    }
+
+    let mut tried_workers = HashSet::new();
+    let mut initial_delegated_to: Option<String> = None;
+
+    let active_worker = if !target.enabled
+        || target.status == WorkerStatus::Disabled
+        || target.status == WorkerStatus::Exhausted
+    {
+        if let Some(fb) = find_fallback_worker(&state, &target.id, &mut tried_workers) {
+            let status_word = if target.status == WorkerStatus::Exhausted {
+                "exhausted"
+            } else {
+                "disabled"
+            };
+            initial_delegated_to = Some(fb.id.clone());
+            state.post_board_message_with_meta(
+                "system",
+                Some(fb.id.clone()),
+                format!(
+                    "Worker '{}' is {status_word}; delegating task to @{} ({}).",
+                    target.id, fb.id, fb.display_name
+                ),
+                req.related_path.clone(),
+                Some(json!({
+                    "kind": "worker_delegated",
+                    "worker_id": target.id,
+                    "delegated_to": fb.id,
+                    "task": req.task,
+                    "related_path": req.related_path,
+                })),
+            );
+            fb
+        } else {
+            let avail = list_available_workers(&state);
+            let is_exhausted = target.status == WorkerStatus::Exhausted;
+            let status_str = if is_exhausted {
+                "exhausted"
+            } else {
+                "disabled"
+            };
+            let kind_str = if is_exhausted {
+                "worker_exhausted"
+            } else {
+                "worker_disabled"
+            };
+            let reason = if is_exhausted {
+                target
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| format!("Worker '{}' is exhausted", target.id))
+            } else {
+                format!("Worker '{}' is disabled", target.id)
+            };
+            state.post_board_message_with_meta(
+                "system",
+                None,
+                format!(
+                    "Worker '{}' is {status_str} and has no eligible fallback. {}",
+                    target.id, reason
+                ),
+                req.related_path.clone(),
+                Some(json!({
+                    "kind": kind_str,
+                    "worker_id": target.id,
+                    "reason": reason,
+                    "task": req.task,
+                    "related_path": req.related_path,
+                    "available_workers": avail,
+                })),
+            );
+            return Ok(DispatchWorkerResponse {
+                status: status_str.to_string(),
+                worker_id: req.worker_id,
+                job_id: None,
+                stream_run_id: None,
+                delegated_to: None,
+                summary: None,
+                reason: Some(reason),
+                changed_files: Vec::new(),
+                available_workers: avail,
+                verified: None,
+                diff_stat: None,
+                verify_cmd: None,
+                verify_output: None,
+                verify_attempts: None,
+            });
+        }
+    } else {
+        tried_workers.insert(target.id.clone());
+        target
+    };
+
+    let wait_for_result = req.wait_for_result.unwrap_or(false);
+    let preview_job_id = Uuid::new_v4().to_string();
+    let preview_verify = resolve_effective_verify_cmd(
+        &state,
+        req.verify_cmd.as_deref(),
+        active_worker.verify_cmd.as_deref(),
+    );
+    let initial_semaphores = acquire_worker_semaphores(
+        &state,
+        &active_worker,
+        preview_verify.as_deref(),
+        &preview_job_id,
+    )?;
+
+    let (first_job, first_stream_id, first_cwd) = start_worker_job(
+        &state,
+        &active_worker,
+        &req,
+        initial_delegated_to
+            .as_ref()
+            .map(|_| req.worker_id.clone()),
+    );
+    let first_job_id = first_job.job_id.clone();
+    let first_stream_id_ret = first_stream_id.clone();
+
+    let (result_tx, result_rx) = oneshot::channel::<DispatchWorkerResponse>();
+    let bg_state = state.clone();
+    let bg_req = req.clone();
+    let bg_delegated_to = initial_delegated_to.clone();
+
+    spawn_bg(async move {
+        let mut current_worker = active_worker;
+        let mut current_job = first_job;
+        let mut current_stream_id = first_stream_id;
+        let mut current_cwd = first_cwd;
+        let mut current_delegated_to = bg_delegated_to;
+        let mut active_semaphores = initial_semaphores;
+
+        let base_prompt =
+            build_worker_task_prompt(&bg_req.task, bg_req.acceptance_criteria.as_deref());
+        let (lib_enabled, auto_inject_brief) = {
+            let cfg = bg_state.config.read().expect("config lock poisoned");
+            (cfg.librarian.enabled, cfg.librarian.auto_inject_worker_brief)
+        };
+        let uses_brief_placeholder = cli_args_use_brief_placeholder(&current_worker);
+        let should_build_brief =
+            (lib_enabled && auto_inject_brief && !from_board_mention) || uses_brief_placeholder;
+
+        let (initial_prompt, brief_text) = if should_build_brief {
+            let focus_paths: Vec<String> = bg_req
+                .related_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| vec![p.to_string()])
+                .unwrap_or_default();
+            let pkg = crate::librarian::build_briefing(
+                bg_state.clone(),
+                &bg_req.task,
+                &focus_paths,
+                None,
+                false,
+            )
+            .await;
+            let formatted = format_compressed_brief(&pkg);
+            let prompt_with_brief = if !uses_brief_placeholder
+                && matches!(current_worker.runner, WorkerRunnerConfig::Cli { .. })
+                && has_substantive_brief_context(&pkg)
+                && !formatted.is_empty()
+            {
+                format!("{base_prompt}\n\n[Pineburst Context Brief]\n{formatted}")
+            } else {
+                base_prompt
+            };
+            (
+                prompt_with_brief,
+                if formatted.is_empty() {
+                    None
+                } else {
+                    Some(formatted)
+                },
+            )
+        } else {
+            (base_prompt, None)
+        };
+
+        let final_response = loop {
+            let outcome = execute_worker_attempt(
+                &bg_state,
+                &current_worker,
+                &current_stream_id,
+                &current_cwd,
+                &initial_prompt,
+                bg_req.related_path.as_deref(),
+                brief_text.as_deref(),
+            )
+            .await;
+
+            let mut quota_outcome: Option<RunnerOutcome> = None;
+
+            let (
+                final_outcome,
+                verify_ran,
+                verify_passed,
+                verify_exit_code,
+                verify_attempts,
+                verify_output,
+                verify_stream_id,
+            ) = if outcome.quota_hit {
+                quota_outcome = Some(outcome);
+                (
+                    RunnerOutcome {
+                        success: false,
+                        exit_code: None,
+                        output: String::new(),
+                        error: None,
+                        quota_hit: true,
+                        quota_reason: None,
+                    },
+                    false,
+                    false,
+                    None,
+                    0,
+                    None,
+                    None,
+                )
+            } else {
+                let stream_status = if outcome.success {
+                    StreamStatus::Success
+                } else {
+                    StreamStatus::Failed
+                };
+                bg_state.finish_stream(&current_stream_id, stream_status, outcome.exit_code);
+
+                let effective_verify_cmd = resolve_effective_verify_cmd(
+                    &bg_state,
+                    bg_req.verify_cmd.as_deref(),
+                    current_worker.verify_cmd.as_deref(),
+                );
+
+                if outcome.success {
+                    if let Some(ref vcmd) = effective_verify_cmd {
+                        match run_verify_and_retry_loop(
+                            &bg_state,
+                            &current_worker,
+                            &mut current_job,
+                            current_stream_id.clone(),
+                            &current_cwd,
+                            &bg_req,
+                            vcmd,
+                            outcome,
+                            brief_text.as_deref(),
+                        )
+                        .await
+                        {
+                            VerifyLoopResult::QuotaHit {
+                                outcome: q,
+                                stream_id: q_stream_id,
+                            } => {
+                                current_stream_id = q_stream_id;
+                                quota_outcome = Some(q);
+                                (
+                                    RunnerOutcome {
+                                        success: false,
+                                        exit_code: None,
+                                        output: String::new(),
+                                        error: None,
+                                        quota_hit: true,
+                                        quota_reason: None,
+                                    },
+                                    false,
+                                    false,
+                                    None,
+                                    0,
+                                    None,
+                                    None,
+                                )
+                            }
+                            VerifyLoopResult::Finished {
+                                outcome: final_out,
+                                stream_id: final_sid,
+                                verify_passed,
+                                verify_exit_code,
+                                verify_attempts,
+                                verify_output,
+                                verify_stream_id,
+                            } => {
+                                current_stream_id = final_sid;
+                                (
+                                    final_out,
+                                    true,
+                                    verify_passed,
+                                    verify_exit_code,
+                                    verify_attempts,
+                                    verify_output,
+                                    Some(verify_stream_id),
+                                )
+                            }
+                        }
+                    } else {
+                        (outcome, false, false, None, 0, None, None)
+                    }
+                } else {
+                    (outcome, false, false, None, 0, None, None)
+                }
+            };
+
+            if let Some(q_outcome) = quota_outcome {
+                let reason = q_outcome
+                    .quota_reason
+                    .clone()
+                    .unwrap_or_else(|| "Quota or rate limit exceeded".to_string());
+
+                if let Some(mut entry) = bg_state.workers.get_mut(&current_worker.id) {
+                    entry.status = WorkerStatus::Exhausted;
+                    entry.last_error = Some(reason.clone());
+                    entry.active_job_id = None;
+                }
+                bg_state.finish_stream(
+                    &current_stream_id,
+                    StreamStatus::Failed,
+                    q_outcome.exit_code,
+                );
+
+                current_job.status = WorkerJobStatus::Failed;
+                current_job.error = Some(reason.clone());
+                current_job.finished_at = Some(Utc::now());
+                bg_state
+                    .worker_jobs
+                    .insert(current_job.job_id.clone(), current_job.clone());
+                bg_state.emit(HubEvent::WorkerJobUpdated(current_job.clone()));
+                bg_state.emit(HubEvent::WorkerPoolUpdated(bg_state.worker_pool_snapshot()));
+
+                release_worker_semaphores(&bg_state, &active_semaphores);
+                active_semaphores.clear();
+
+                if let Some(fb) =
+                    find_fallback_worker(&bg_state, &current_worker.id, &mut tried_workers)
+                {
+                    let prev_id = current_worker.id.clone();
+                    let fb_verify = resolve_effective_verify_cmd(
+                        &bg_state,
+                        bg_req.verify_cmd.as_deref(),
+                        fb.verify_cmd.as_deref(),
+                    );
+                    let fb_sem_id = Uuid::new_v4().to_string();
+                    match acquire_worker_semaphores(&bg_state, &fb, fb_verify.as_deref(), &fb_sem_id)
+                    {
+                        Ok(sems) => active_semaphores = sems,
+                        Err(sem_err) => {
+                            let avail = list_available_workers(&bg_state);
+                            break DispatchWorkerResponse {
+                                status: "exhausted".to_string(),
+                                worker_id: bg_req.worker_id.clone(),
+                                job_id: Some(current_job.job_id.clone()),
+                                stream_run_id: Some(current_stream_id.clone()),
+                                delegated_to: current_delegated_to.clone(),
+                                summary: None,
+                                reason: Some(format!("{reason} (fallback blocked: {sem_err})")),
+                                changed_files: Vec::new(),
+                                available_workers: avail,
+                                verified: None,
+                                diff_stat: None,
+                                verify_cmd: current_job.verify_cmd.clone(),
+                                verify_output: current_job.verify_output.clone(),
+                                verify_attempts: Some(current_job.verify_attempts),
+                            };
+                        }
+                    }
+                    current_delegated_to = Some(fb.id.clone());
+                    bg_state.post_board_message_with_meta(
+                        "system",
+                        Some(fb.id.clone()),
+                        format!(
+                            "Worker '{}' hit quota/rate limit ({reason}); delegating task to @{} ({}).",
+                            prev_id, fb.id, fb.display_name
+                        ),
+                        bg_req.related_path.clone(),
+                        Some(json!({
+                            "kind": "worker_delegated",
+                            "worker_id": prev_id,
+                            "delegated_to": fb.id,
+                            "reason": reason,
+                            "task": bg_req.task,
+                            "related_path": bg_req.related_path,
+                        })),
+                    );
+                    let (next_job, next_stream_id, next_cwd) =
+                        start_worker_job(&bg_state, &fb, &bg_req, Some(prev_id));
+                    current_worker = fb;
+                    current_job = next_job;
+                    current_stream_id = next_stream_id;
+                    current_cwd = next_cwd;
+                    continue;
+                } else {
+                    let avail = list_available_workers(&bg_state);
+                    bg_state.post_board_message_with_meta(
+                        "system",
+                        None,
+                        format!(
+                            "Worker '{}' exhausted ({reason}) and no fallback is available.",
+                            current_worker.id
+                        ),
+                        bg_req.related_path.clone(),
+                        Some(json!({
+                            "kind": "worker_exhausted",
+                            "worker_id": current_worker.id,
+                            "reason": reason,
+                            "task": bg_req.task,
+                            "related_path": bg_req.related_path,
+                            "available_workers": avail,
+                        })),
+                    );
+                    break DispatchWorkerResponse {
+                        status: "exhausted".to_string(),
+                        worker_id: bg_req.worker_id.clone(),
+                        job_id: Some(current_job.job_id.clone()),
+                        stream_run_id: Some(current_stream_id.clone()),
+                        delegated_to: current_delegated_to.clone(),
+                        summary: None,
+                        reason: Some(reason),
+                        changed_files: Vec::new(),
+                        available_workers: avail,
+                        verified: None,
+                        diff_stat: None,
+                        verify_cmd: current_job.verify_cmd.clone(),
+                        verify_output: current_job.verify_output.clone(),
+                        verify_attempts: Some(current_job.verify_attempts),
+                    };
+                }
+            }
+
+            let changed_files = collect_changed_files(&current_cwd);
+            let diff_stat = compute_diff_stat(&current_cwd, current_worker.max_diff_lines);
+
+            let overall_success = final_outcome.success && (!verify_ran || verify_passed);
+            let summary = summarize_output(
+                &final_outcome.output,
+                final_outcome.error.as_deref(),
+                overall_success,
+            );
+            let job_error = if overall_success {
+                None
+            } else if verify_ran && !verify_passed {
+                verify_output
+                    .clone()
+                    .or_else(|| final_outcome.error.clone())
+                    .or_else(|| Some("Verification command failed".to_string()))
+            } else {
+                final_outcome.error.clone()
+            };
+
+            current_job.status = if verify_ran {
+                if verify_passed {
+                    WorkerJobStatus::Verified
+                } else {
+                    WorkerJobStatus::Failed
+                }
+            } else if final_outcome.success {
+                WorkerJobStatus::Done
+            } else {
+                WorkerJobStatus::Failed
+            };
+            current_job.verified = verify_ran && verify_passed;
+            current_job.verify_attempts = verify_attempts;
+            current_job.verify_output = verify_output.clone();
+            current_job.verify_stream_id = verify_stream_id.clone();
+            current_job.diff_stat = Some(diff_stat.clone());
+            current_job.summary = Some(summary.clone());
+            current_job.error = job_error.clone();
+            current_job.changed_files = changed_files.clone();
+            current_job.finished_at = Some(Utc::now());
+            bg_state
+                .worker_jobs
+                .insert(current_job.job_id.clone(), current_job.clone());
+
+            set_worker_finished_status(&bg_state, &current_worker.id, job_error.clone());
+
+            bg_state.emit(HubEvent::WorkerJobUpdated(current_job.clone()));
+            bg_state.emit(HubEvent::WorkerPoolUpdated(bg_state.worker_pool_snapshot()));
+
+            let status_tag = if verify_ran {
+                if verify_passed {
+                    "verified"
+                } else {
+                    "failed"
+                }
+            } else if final_outcome.success {
+                "done"
+            } else {
+                "failed"
+            };
+            let board_marker = if verify_ran {
+                if verify_passed {
+                    "[done] Verified ✓"
+                } else {
+                    "[failed] Failed ✗"
+                }
+            } else if final_outcome.success {
+                "[done]"
+            } else {
+                "[failed]"
+            };
+            let board_content = match bg_req.requested_by.as_deref() {
+                Some(req_by) if !req_by.trim().is_empty() && req_by != "user" => {
+                    format!("@{req_by} {board_marker} {summary}")
+                }
+                _ => format!("{board_marker} {summary}"),
+            };
+            let board_related = bg_req
+                .related_path
+                .clone()
+                .or_else(|| changed_files.first().cloned());
+            let evidence_meta =
+                build_evidence_metadata(&current_worker, &current_job, verify_ran, verify_exit_code);
+            bg_state.post_board_message_with_meta(
+                &current_worker.id,
+                bg_req.requested_by.clone(),
+                board_content,
+                board_related,
+                Some(evidence_meta),
+            );
+
+            if !final_outcome.success && (!verify_ran || verify_passed) {
+                let err_tail = job_error.as_deref().unwrap_or(&summary);
+                let _ = crate::proactive::record_stream_failure_and_maybe_propose(
+                    bg_state.clone(),
+                    &current_worker.id,
+                    err_tail,
+                )
+                .await;
+            }
+
+            release_worker_semaphores(&bg_state, &active_semaphores);
+
+            break DispatchWorkerResponse {
+                status: status_tag.to_string(),
+                worker_id: bg_req.worker_id.clone(),
+                job_id: Some(current_job.job_id.clone()),
+                stream_run_id: Some(current_stream_id.clone()),
+                delegated_to: current_delegated_to.clone(),
+                summary: Some(summary),
+                reason: job_error,
+                changed_files,
+                available_workers: Vec::new(),
+                verified: Some(current_job.verified),
+                diff_stat: Some(diff_stat),
+                verify_cmd: current_job.verify_cmd.clone(),
+                verify_output,
+                verify_attempts: Some(verify_attempts),
+            };
+        };
+
+        let _ = result_tx.send(final_response);
+    });
+
+    if wait_for_result {
+        result_rx
+            .await
+            .map_err(|_| "worker execution task terminated unexpectedly".to_string())
+    } else {
+        Ok(DispatchWorkerResponse {
+            status: "running".to_string(),
+            worker_id: req.worker_id,
+            job_id: Some(first_job_id),
+            stream_run_id: Some(first_stream_id_ret),
+            delegated_to: initial_delegated_to,
+            summary: None,
+            reason: None,
+            changed_files: Vec::new(),
+            available_workers: Vec::new(),
+            verified: None,
+            diff_stat: None,
+            verify_cmd: None,
+            verify_output: None,
+            verify_attempts: None,
+        })
+    }
+}
+
+pub async fn rerun_worker_verify(
+    state: Arc<HubState>,
+    worker_id: &str,
+    req: RerunVerifyRequest,
+) -> Result<WorkerJob, String> {
+    let worker = state
+        .workers
+        .get(worker_id)
+        .map(|e| e.value().clone())
+        .ok_or_else(|| format!("unknown worker: {worker_id}"))?;
+
+    let existing_job = if let Some(ref jid) = non_empty_trimmed(req.job_id.as_deref()) {
+        Some(
+            state
+                .worker_jobs
+                .get(jid)
+                .map(|e| e.value().clone())
+                .ok_or_else(|| format!("worker job not found: {jid}"))?,
+        )
+    } else {
+        let mut jobs: Vec<WorkerJob> = state
+            .worker_jobs
+            .iter()
+            .filter(|e| e.value().worker_id == worker_id)
+            .map(|e| e.value().clone())
+            .collect();
+        jobs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        jobs.into_iter().next()
+    };
+
+    let effective_verify_cmd = resolve_effective_verify_cmd(
+        &state,
+        req.verify_cmd.as_deref(),
+        existing_job
+            .as_ref()
+            .and_then(|j| j.verify_cmd.as_deref())
+            .or(worker.verify_cmd.as_deref()),
+    )
+    .ok_or_else(|| format!("no verify_cmd configured for worker '{worker_id}'"))?;
+
+    let effective_cwd = if let Some(wt) = non_empty_trimmed(req.worktree_path.as_deref()) {
+        PathBuf::from(wt)
+    } else if let Some(wt) = existing_job
+        .as_ref()
+        .and_then(|j| non_empty_trimmed(j.worktree_path.as_deref()))
+    {
+        PathBuf::from(wt)
+    } else {
+        prepare_worker_worktree(&state, &worker).0
+    };
+
+    let mut job = existing_job.unwrap_or_else(|| WorkerJob {
+        job_id: Uuid::new_v4().to_string(),
+        worker_id: worker.id.clone(),
+        requested_by: None,
+        delegated_from: None,
+        task: format!("Manual verification: {effective_verify_cmd}"),
+        related_path: None,
+        status: WorkerJobStatus::Verifying,
+        stream_run_id: None,
+        worktree_path: None,
+        branch_name: None,
+        summary: None,
+        error: None,
+        changed_files: Vec::new(),
+        verified: false,
+        verify_cmd: Some(effective_verify_cmd.clone()),
+        acceptance_criteria: None,
+        verify_attempts: 0,
+        verify_output: None,
+        verify_stream_id: None,
+        diff_stat: None,
+        started_at: Utc::now(),
+        finished_at: None,
+    });
+
+    if let Some(mut entry) = state.workers.get_mut(&worker.id) {
+        entry.status = WorkerStatus::Verifying;
+        entry.active_job_id = Some(job.job_id.clone());
+    }
+    job.status = WorkerJobStatus::Verifying;
+    job.verify_cmd = Some(effective_verify_cmd.clone());
+    state.worker_jobs.insert(job.job_id.clone(), job.clone());
+    state.emit(HubEvent::WorkerJobUpdated(job.clone()));
+    state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+
+    let attempt = job.verify_attempts + 1;
+    let label = format!("Verify · {} (#{attempt})", worker.display_name);
+    let verify_res = run_streaming_shell_command(
+        &state,
+        Some(format!("verify::{}", worker.id)),
+        label,
+        effective_verify_cmd.clone(),
+        &effective_cwd,
+    )
+    .await;
+
+    let (verify_stream_id, verify_passed, verify_exit_code, verify_output) = match verify_res {
+        Ok(res) => {
+            let out = format_verify_output(&res.stdout, &res.stderr);
+            (res.run_id, res.passed, res.exit_code, out)
+        }
+        Err(err) => (Uuid::new_v4().to_string(), false, None, Some(err)),
+    };
+
+    let changed_files = collect_changed_files(&effective_cwd);
+    let diff_stat = compute_diff_stat(&effective_cwd, worker.max_diff_lines);
+
+    job.status = if verify_passed {
+        WorkerJobStatus::Verified
+    } else {
+        WorkerJobStatus::Failed
+    };
+    job.verified = verify_passed;
+    job.verify_attempts = attempt;
+    job.verify_output = verify_output.clone();
+    job.verify_stream_id = Some(verify_stream_id.clone());
+    job.diff_stat = Some(diff_stat);
+    job.changed_files = changed_files.clone();
+    job.finished_at = Some(Utc::now());
+    job.error = if verify_passed {
+        None
+    } else {
+        verify_output
+            .clone()
+            .or_else(|| Some("Verification failed".to_string()))
+    };
+
+    state.worker_jobs.insert(job.job_id.clone(), job.clone());
+    if let Some(mut entry) = state.workers.get_mut(&worker.id) {
+        entry.last_stream_id = Some(verify_stream_id);
+    }
+    set_worker_finished_status(&state, &worker.id, job.error.clone());
+
+    state.emit(HubEvent::WorkerJobUpdated(job.clone()));
+    state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+
+    let board_marker = if verify_passed {
+        "[done] Verified ✓"
+    } else {
+        "[failed] Failed ✗"
+    };
+    let summary_text = verify_output
+        .clone()
+        .unwrap_or_else(|| format!("Verify `{effective_verify_cmd}`"));
+    let board_content = match job.requested_by.as_deref() {
+        Some(req_by) if !req_by.trim().is_empty() && req_by != "user" => {
+            format!("@{req_by} {board_marker} {summary_text}")
+        }
+        _ => format!("{board_marker} {summary_text}"),
+    };
+    let board_related = job
+        .related_path
+        .clone()
+        .or_else(|| changed_files.first().cloned());
+    let evidence_meta = build_evidence_metadata(&worker, &job, true, verify_exit_code);
+    state.post_board_message_with_meta(
+        &worker.id,
+        job.requested_by.clone(),
+        board_content,
+        board_related,
+        Some(evidence_meta),
+    );
+
+    if !verify_passed {
+        let err_tail = verify_output
+            .as_deref()
+            .unwrap_or("Verification failed");
+        let _ = crate::proactive::record_stream_failure_and_maybe_propose(
+            state.clone(),
+            &effective_verify_cmd,
+            err_tail,
+        )
+        .await;
+    }
+
+    Ok(job)
+}
+
+async fn run_builtin_lever_streamed(
+    state: Arc<HubState>,
+    req: RunLeverRequest,
+    canonical_id: String,
+    short_name: &str,
+) -> Result<RunLeverResponse, String> {
+    let run_id = Uuid::new_v4().to_string();
+    let started = Instant::now();
+    let ws = state.workspace_root();
+    let command_label = format!("builtin:{short_name}");
+    let run = StreamRun {
+        run_id: run_id.clone(),
+        widget_id: Some(canonical_id.clone()),
+        label: short_name.to_string(),
+        command: command_label.clone(),
+        cwd: Some(ws.to_string_lossy().to_string()),
+        status: StreamStatus::Running,
+        exit_code: None,
+        started_at: Utc::now(),
+        finished_at: None,
+        chunks: Vec::new(),
+    };
+    state.start_stream(run);
+
+    let st_blocking = state.clone();
+    let id_blocking = canonical_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::librarian::run_builtin_lever(&st_blocking, &id_blocking, None)
+    })
+    .await
+    .map_err(|e| format!("builtin lever task panicked: {e}"))?;
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let (passed, stdout, stderr) = match res {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            state.append_stream_chunk(StreamChunk {
+                run_id: run_id.clone(),
+                stream: StreamSource::System,
+                line: err.clone(),
+                timestamp: Utc::now(),
+            });
+            state.finish_stream(&run_id, StreamStatus::Failed, Some(1));
+            return Err(err);
+        }
+    };
+
+    for line in stdout.lines() {
+        state.append_stream_chunk(StreamChunk {
+            run_id: run_id.clone(),
+            stream: StreamSource::Stdout,
+            line: line.to_string(),
+            timestamp: Utc::now(),
+        });
+    }
+    for line in stderr.lines() {
+        state.append_stream_chunk(StreamChunk {
+            run_id: run_id.clone(),
+            stream: StreamSource::Stderr,
+            line: line.to_string(),
+            timestamp: Utc::now(),
+        });
+    }
+
+    let exit_code = Some(if passed { 0 } else { 1 });
+    state.finish_stream(
+        &run_id,
+        if passed {
+            StreamStatus::Success
+        } else {
+            StreamStatus::Failed
+        },
+        exit_code,
+    );
+
+    if !passed {
+        let err_tail = if stderr.trim().is_empty() {
+            stdout.as_str()
+        } else {
+            stderr.as_str()
+        };
+        let _ = crate::proactive::record_stream_failure_and_maybe_propose(
+            state.clone(),
+            &canonical_id,
+            err_tail,
+        )
+        .await;
+    }
+
+    Ok(RunLeverResponse {
+        widget_id: canonical_id,
+        button_id: req.button_id,
+        label: short_name.to_string(),
+        command: command_label,
+        run_id,
+        exit_code,
+        passed,
+        stdout,
+        stderr,
+        duration_ms,
+    })
+}
+
+pub async fn run_lever(state: Arc<HubState>, req: RunLeverRequest) -> Result<RunLeverResponse, String> {
+    let trimmed_widget = req.widget_id.trim();
+    let builtin_short = trimmed_widget
+        .strip_prefix("lever:")
+        .unwrap_or(trimmed_widget)
+        .to_string();
+    if matches!(
+        builtin_short.as_str(),
+        "doc-lint" | "repo-audit" | "arch-guard"
+    ) {
+        let canonical = format!("lever:{builtin_short}");
+        return run_builtin_lever_streamed(state, req, canonical, &builtin_short).await;
+    }
+    let mut resolved_widget_id = req.widget_id.clone();
+    let mut components: Option<Vec<BurstComponent>> = None;
+
+    if let Some(widget) = state.widgets.get(&req.widget_id) {
+        resolved_widget_id = widget.widget_id.clone();
+        components = Some(widget.components.clone());
+    } else if let Some(stripped) = req.widget_id.strip_prefix("lever:") {
+        if let Some(widget) = state.widgets.get(stripped) {
+            resolved_widget_id = widget.widget_id.clone();
+            components = Some(widget.components.clone());
+        }
+    }
+
+    if components.is_none() {
+        let cfg = state.config.read().expect("config lock poisoned");
+        let lever_prefixed = format!("lever:{}", req.widget_id);
+        if let Some(preset) = cfg.presets.iter().find(|p| {
+            p.id == req.widget_id
+                || p.id == lever_prefixed
+                || p.id.strip_prefix("lever:") == Some(req.widget_id.as_str())
+        }) {
+            resolved_widget_id = preset
+                .id
+                .strip_prefix("lever:")
+                .unwrap_or(&preset.id)
+                .to_string();
+            components = Some(preset.components.clone());
+        }
+    }
+
+    let components =
+        components.ok_or_else(|| format!("lever widget not found: {}", req.widget_id))?;
+
+    let (button_label, raw_command, destructive, button_cwd) = components
+        .into_iter()
+        .find_map(|comp| match comp {
+            BurstComponent::Button {
+                id,
+                label,
+                command,
+                destructive,
+                cwd,
+                ..
+            } if id == req.button_id => Some((label, command, destructive, cwd)),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            format!(
+                "button '{}' not found in lever widget '{}'",
+                req.button_id, req.widget_id
+            )
+        })?;
+
+    let interpolated = crate::stream::interpolate_command(&raw_command, req.inputs.as_ref());
+    if crate::stream::is_destructive_request(
+        &state,
+        &raw_command,
+        &interpolated,
+        Some(destructive),
+    ) && !req.confirmed.unwrap_or(false)
+    {
+        return Err(
+            "CONFIRMATION_REQUIRED: This lever command is destructive and requires explicit confirmation."
+                .to_string(),
+        );
+    }
+
+    let working_dir = match non_empty_trimmed(button_cwd.as_deref()) {
+        Some(cwd) => state.resolve_path(&cwd),
+        None => state.workspace_root(),
+    };
+
+    let res = run_streaming_shell_command(
+        &state,
+        Some(resolved_widget_id.clone()),
+        button_label.clone(),
+        interpolated.clone(),
+        &working_dir,
+    )
+    .await?;
+
+    if !res.passed {
+        let err_tail = if res.stderr.trim().is_empty() {
+            res.stdout.as_str()
+        } else {
+            res.stderr.as_str()
+        };
+        let _ = crate::proactive::record_stream_failure_and_maybe_propose(
+            state.clone(),
+            &resolved_widget_id,
+            err_tail,
+        )
+        .await;
+    }
+
+    Ok(RunLeverResponse {
+        widget_id: resolved_widget_id,
+        button_id: req.button_id,
+        label: button_label,
+        command: interpolated,
+        run_id: res.run_id,
+        exit_code: res.exit_code,
+        passed: res.passed,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        duration_ms: res.duration_ms,
+    })
+}
+
+pub fn extract_board_mentions(to_agent: Option<&str>, content: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(to) = to_agent.map(str::trim).filter(|s| !s.is_empty()) {
+        if !to.eq_ignore_ascii_case("all") && seen.insert(to.to_ascii_lowercase()) {
+            targets.push(to.to_string());
+        }
+    }
+
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                let prev = content[..i].chars().next_back().unwrap_or(' ');
+                !prev.is_ascii_alphanumeric() && prev != '_' && prev != '-'
+            };
+            if prev_ok {
+                let rest = &content[i + 1..];
+                let token_len = rest
+                    .char_indices()
+                    .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .last()
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .unwrap_or(0);
+                if token_len > 0 {
+                    let token = &rest[..token_len];
+                    if !token.eq_ignore_ascii_case("all")
+                        && seen.insert(token.to_ascii_lowercase())
+                    {
+                        targets.push(token.to_string());
+                    }
+                    i += 1 + token_len;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    targets
+}
+
+pub fn dispatch_board_mentions(state: Arc<HubState>, msg: &BoardMessage) {
+    if msg.from_agent == "system" {
+        return;
+    }
+
+    let candidates = extract_board_mentions(msg.to_agent.as_deref(), &msg.content);
+    if candidates.is_empty() {
+        return;
+    }
+
+    let worker_lookup: HashMap<String, String> = state
+        .workers
+        .iter()
+        .map(|e| (e.key().to_ascii_lowercase(), e.key().clone()))
+        .collect();
+
+    for cand in candidates {
+        let Some(worker_id) = worker_lookup.get(&cand.to_ascii_lowercase()) else {
+            continue;
+        };
+        if worker_id.eq_ignore_ascii_case(&msg.from_agent) {
+            continue;
+        }
+        let st = state.clone();
+        let req = DispatchWorkerRequest {
+            worker_id: worker_id.clone(),
+            task: msg.content.clone(),
+            related_path: msg.related_path.clone(),
+            wait_for_result: Some(false),
+            requested_by: Some(msg.from_agent.clone()),
+            verify_cmd: None,
+            acceptance_criteria: None,
+        };
+        spawn_bg(async move {
+            if let Err(err) = dispatch_worker_inner(st, req, true).await {
+                tracing::warn!(error = %err, "Failed to dispatch worker from board mention");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        BurstScope, BurstWidget, BurstWidgetKind, PineburstConfig, WorkerPoolConfig, WorkerTier,
+    };
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn cli_worker(id: &str, cmd: &str, args: Vec<&str>) -> WorkerConfig {
+        WorkerConfig {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            role: "Tester".to_string(),
+            fruit_icon: None,
+            enabled: true,
+            auto_worktree: false,
+            fallback_worker_id: None,
+            tier: WorkerTier::Standard,
+            verify_cmd: None,
+            max_verify_retries: 0,
+            max_diff_lines: None,
+            runner: WorkerRunnerConfig::Cli {
+                command: cmd.to_string(),
+                args: args.into_iter().map(ToOwned::to_owned).collect(),
+                cwd: None,
+            },
+        }
+    }
+
+    #[test]
+    fn test_template_substitution() {
+        let args = vec![
+            "-p".to_string(),
+            "Fix {{prompt}} in {{file}} at {{cwd}}".to_string(),
+            "{{file}}".to_string(),
+        ];
+        let out = substitute_cli_args(&args, "bug 42", Some("src/lib.rs"), "/repo");
+        assert_eq!(
+            out,
+            vec![
+                "-p",
+                "Fix bug 42 in src/lib.rs at /repo",
+                "src/lib.rs"
+            ]
+        );
+
+        let no_file = substitute_cli_args(&args, "hello", None, "/tmp");
+        assert_eq!(no_file, vec!["-p", "Fix hello in  at /tmp", ""]);
+    }
+
+    #[test]
+    fn test_quota_detection() {
+        assert!(is_quota_error(Some(429), ""));
+        assert!(is_quota_error(Some(200), "error: insufficient_quota"));
+        assert!(is_quota_error(None, "Rate_Limit_Exceeded on model"));
+        assert!(is_quota_error(None, "You exceeded your current quota, please check"));
+        assert!(is_quota_error(None, "Your credit balance is too low"));
+        assert!(is_quota_error(None, "Quota Exceeded for org"));
+        assert!(is_quota_error(None, "Rate limit reached"));
+        assert!(!is_quota_error(Some(200), "All tests passed cleanly"));
+    }
+
+    #[test]
+    fn test_fallback_cycle_guard() {
+        let mut a = cli_worker("a", "echo", vec!["a"]);
+        a.enabled = false;
+        a.fallback_worker_id = Some("b".to_string());
+
+        let mut b = cli_worker("b", "echo", vec!["b"]);
+        b.enabled = false;
+        b.fallback_worker_id = Some("a".to_string());
+
+        let cfg = PineburstConfig {
+            worker_pool: WorkerPoolConfig {
+                enabled: true,
+                default_verify_cmd: None,
+                workers: vec![a, b],
+            },
+            ..Default::default()
+        };
+        let state = HubState::new(std::env::temp_dir(), 0, cfg);
+
+        let mut visited = HashSet::new();
+        let fb = find_fallback_worker(&state, "a", &mut visited);
+        assert!(fb.is_none());
+        assert!(visited.contains("a"));
+        assert!(visited.contains("b"));
+    }
+
+    #[tokio::test]
+    async fn test_cli_worker_execution_and_quota_fallback() {
+        let dir = std::env::temp_dir().join(format!("pineburst-wp-cli-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut primary = cli_worker(
+            "primary",
+            "sh",
+            vec!["-c", "echo 'Error: insufficient_quota' >&2; exit 1"],
+        );
+        primary.fallback_worker_id = Some("backup".to_string());
+
+        let backup = cli_worker("backup", "sh", vec!["-c", "echo \"done:{{prompt}}\""]);
+
+        let cfg = PineburstConfig {
+            worker_pool: WorkerPoolConfig {
+                enabled: true,
+                default_verify_cmd: None,
+                workers: vec![primary, backup],
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(HubState::new(dir.clone(), 0, cfg));
+
+        let resp = dispatch_worker(
+            state.clone(),
+            DispatchWorkerRequest {
+                worker_id: "primary".to_string(),
+                task: "check-lib".to_string(),
+                related_path: Some("src/lib.rs".to_string()),
+                wait_for_result: Some(true),
+                requested_by: Some("claude".to_string()),
+                verify_cmd: None,
+                acceptance_criteria: None,
+            },
+        )
+        .await
+        .expect("dispatch_worker should succeed via fallback");
+
+        assert_eq!(resp.status, "done");
+        assert_eq!(resp.delegated_to.as_deref(), Some("backup"));
+        assert_eq!(resp.summary.as_deref(), Some("done:check-lib"));
+        assert_eq!(
+            state.workers.get("primary").unwrap().status,
+            WorkerStatus::Exhausted
+        );
+        assert_eq!(
+            state.workers.get("backup").unwrap().status,
+            WorkerStatus::Standby
+        );
+
+        let board = state.board.read().unwrap();
+        assert!(board.iter().any(|m| {
+            m.metadata
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(|k| k.as_str())
+                == Some("worker_delegated")
+        }));
+        assert!(board.iter().any(|m| {
+            m.from_agent == "backup" && m.content.contains("done:check-lib")
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_mock_openai_sse_streaming_and_429_fallback() {
+        let dir = std::env::temp_dir().join(format!("pineburst-wp-sse-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let counter_clone = call_count.clone();
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = counter_clone.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            r#"{"error":{"message":"You exceeded your current quota"}}"#,
+                        )
+                            .into_response()
+                    } else {
+                        let sse_body = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Pineburst!\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            sse_body,
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}/v1");
+
+        let paid = WorkerConfig {
+            id: "paid-api".to_string(),
+            display_name: "Paid API".to_string(),
+            role: "Reviewer".to_string(),
+            fruit_icon: Some("peach".to_string()),
+            enabled: true,
+            auto_worktree: false,
+            fallback_worker_id: Some("local-ollama".to_string()),
+            tier: WorkerTier::Heavy,
+            verify_cmd: None,
+            max_verify_retries: 0,
+            max_diff_lines: None,
+            runner: WorkerRunnerConfig::OpenaiCompatible {
+                base_url: base_url.clone(),
+                model: "gpt-4o".to_string(),
+                api_key_env: None,
+                system_prompt: Some("Be concise.".to_string()),
+            },
+        };
+        let local = WorkerConfig {
+            id: "local-ollama".to_string(),
+            display_name: "Local Ollama".to_string(),
+            role: "Fallback".to_string(),
+            fruit_icon: Some("lemon".to_string()),
+            enabled: true,
+            auto_worktree: false,
+            fallback_worker_id: None,
+            tier: WorkerTier::Fast,
+            verify_cmd: None,
+            max_verify_retries: 0,
+            max_diff_lines: None,
+            runner: WorkerRunnerConfig::OpenaiCompatible {
+                base_url,
+                model: "qwen2.5-coder".to_string(),
+                api_key_env: None,
+                system_prompt: None,
+            },
+        };
+
+        let cfg = PineburstConfig {
+            worker_pool: WorkerPoolConfig {
+                enabled: true,
+                default_verify_cmd: None,
+                workers: vec![paid, local],
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(HubState::new(dir.clone(), 0, cfg));
+
+        let resp = dispatch_worker(
+            state.clone(),
+            DispatchWorkerRequest {
+                worker_id: "paid-api".to_string(),
+                task: "Review code".to_string(),
+                related_path: None,
+                wait_for_result: Some(true),
+                requested_by: Some("codex".to_string()),
+                verify_cmd: None,
+                acceptance_criteria: None,
+            },
+        )
+        .await
+        .expect("dispatch_worker should fall back on 429");
+
+        assert_eq!(resp.status, "done");
+        assert_eq!(resp.delegated_to.as_deref(), Some("local-ollama"));
+        assert_eq!(resp.summary.as_deref(), Some("Hello Pineburst!"));
+        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state.workers.get("paid-api").unwrap().status,
+            WorkerStatus::Exhausted
+        );
+
+        let stream_id = resp.stream_run_id.unwrap();
+        let stream_run = state.streams.get(&stream_id).unwrap();
+        assert_eq!(stream_run.status, StreamStatus::Success);
+        assert!(stream_run
+            .chunks
+            .iter()
+            .any(|c| c.line == "Hello Pineburst!"));
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_disabled_worker_and_master_switch_board_alerts() {
+        let dir = std::env::temp_dir().join(format!("pineburst-wp-dis-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut off_worker = cli_worker("off", "echo", vec!["hi"]);
+        off_worker.enabled = false;
+        let ready_worker = cli_worker("ready", "echo", vec!["ready"]);
+
+        let cfg = PineburstConfig {
+            worker_pool: WorkerPoolConfig {
+                enabled: true,
+                default_verify_cmd: None,
+                workers: vec![off_worker, ready_worker],
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(HubState::new(dir.clone(), 0, cfg));
+
+        let res = dispatch_worker(
+            state.clone(),
+            DispatchWorkerRequest {
+                worker_id: "off".to_string(),
+                task: "run check".to_string(),
+                related_path: Some("src/main.rs".to_string()),
+                wait_for_result: Some(false),
+                requested_by: Some("claude".to_string()),
+                verify_cmd: None,
+                acceptance_criteria: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.status, "disabled");
+        assert_eq!(res.available_workers.len(), 1);
+        assert_eq!(res.available_workers[0].id, "ready");
+
+        toggle_worker(&state, None, false).unwrap();
+        let res_pool_off = dispatch_worker(
+            state.clone(),
+            DispatchWorkerRequest {
+                worker_id: "ready".to_string(),
+                task: "run check".to_string(),
+                related_path: None,
+                wait_for_result: Some(false),
+                requested_by: None,
+                verify_cmd: None,
+                acceptance_criteria: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_pool_off.status, "disabled");
+        assert!(res_pool_off
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("master switch"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_board_mention_dispatch_and_system_loop_guard() {
+        let dir = std::env::temp_dir().join(format!("pineburst-wp-mention-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let helper = cli_worker("helper", "sh", vec!["-c", "echo \"ack:{{prompt}}\""]);
+        let cfg = PineburstConfig {
+            worker_pool: WorkerPoolConfig {
+                enabled: true,
+                default_verify_cmd: None,
+                workers: vec![helper],
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(HubState::new(dir.clone(), 0, cfg));
+
+        // System message mentioning @helper must NOT dispatch
+        let sys_msg = state.post_board_message("system", None, "@helper ignored".to_string(), None);
+        dispatch_board_mentions(state.clone(), &sys_msg);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(state.worker_jobs.is_empty());
+
+        // Agent message mentioning @helper MUST dispatch
+        let user_msg = state.post_board_message("claude", None, "Please @helper run check".to_string(), None);
+        dispatch_board_mentions(state.clone(), &user_msg);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if state
+                .board
+                .read()
+                .unwrap()
+                .iter()
+                .any(|m| m.from_agent == "helper" && m.content.contains("[done]"))
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for @helper board mention execution");
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_git_shortstat() {
+        let single = parse_git_shortstat(" 1 file changed, 1 insertion(+)\n", Some(5));
+        assert_eq!(single.files_changed, 1);
+        assert_eq!(single.insertions, 1);
+        assert_eq!(single.deletions, 0);
+        assert_eq!(single.total_lines, 1);
+        assert!(!single.blast_radius_warning);
+
+        let plural = parse_git_shortstat(
+            " 2 files changed, 12 insertions(+), 3 deletions(-)\n",
+            Some(10),
+        );
+        assert_eq!(plural.files_changed, 2);
+        assert_eq!(plural.insertions, 12);
+        assert_eq!(plural.deletions, 3);
+        assert_eq!(plural.total_lines, 15);
+        assert!(plural.blast_radius_warning);
+
+        let ins_only = parse_git_shortstat(" 3 files changed, 7 insertions(+)", Some(7));
+        assert_eq!(ins_only.files_changed, 3);
+        assert_eq!(ins_only.insertions, 7);
+        assert_eq!(ins_only.deletions, 0);
+        assert_eq!(ins_only.total_lines, 7);
+        assert!(!ins_only.blast_radius_warning);
+
+        let del_only = parse_git_shortstat(" 1 file changed, 4 deletions(-)", None);
+        assert_eq!(del_only.files_changed, 1);
+        assert_eq!(del_only.insertions, 0);
+        assert_eq!(del_only.deletions, 4);
+        assert_eq!(del_only.total_lines, 4);
+        assert!(!del_only.blast_radius_warning);
+
+        let empty = parse_git_shortstat("   \n", Some(5));
+        assert_eq!(empty.files_changed, 0);
+        assert_eq!(empty.insertions, 0);
+        assert_eq!(empty.deletions, 0);
+        assert_eq!(empty.total_lines, 0);
+        assert!(!empty.blast_radius_warning);
+    }
+
+    #[tokio::test]
+    async fn test_evidence_gate_self_correction_retry_and_rerun() {
+        let dir = std::env::temp_dir().join(format!("pineburst-wp-verify-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let git_ok = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-b", "main"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("target.txt"), "initial\n").unwrap();
+        git_ok(&["add", "target.txt"]);
+        git_ok(&["commit", "-m", "init"]);
+
+        // First attempt writes "bad", second attempt (receiving self-correction prompt) writes "good"
+        let script = r#"
+case "$1" in
+  *"Previous attempt failed verification"*)
+    printf "line1\nline2\ngood\n" > target.txt
+    echo "fixed"
+    ;;
+  *)
+    printf "bad\n" > target.txt
+    echo "initial"
+    ;;
+esac
+"#;
+        let mut worker = cli_worker("fixer", "sh", vec!["-c", script, "sh", "{{prompt}}"]);
+        worker.tier = WorkerTier::Heavy;
+        worker.verify_cmd = Some("grep -q '^good$' target.txt".to_string());
+        worker.max_verify_retries = 1;
+        worker.max_diff_lines = Some(2);
+
+        let cfg = PineburstConfig {
+            worker_pool: WorkerPoolConfig {
+                enabled: true,
+                default_verify_cmd: None,
+                workers: vec![worker],
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(HubState::new(dir.clone(), 0, cfg));
+
+        let resp = dispatch_worker(
+            state.clone(),
+            DispatchWorkerRequest {
+                worker_id: "fixer".to_string(),
+                task: "Update target.txt".to_string(),
+                related_path: Some("target.txt".to_string()),
+                wait_for_result: Some(true),
+                requested_by: Some("claude".to_string()),
+                verify_cmd: None,
+                acceptance_criteria: Some("File must contain 'good'".to_string()),
+            },
+        )
+        .await
+        .expect("dispatch_worker should complete");
+
+        assert_eq!(resp.status, "verified");
+        assert_eq!(resp.verified, Some(true));
+        assert_eq!(resp.verify_attempts, Some(2));
+        let diff = resp.diff_stat.expect("diff_stat populated");
+        assert_eq!(diff.files_changed, 1);
+        assert!(diff.blast_radius_warning);
+
+        let job_id = resp.job_id.clone().unwrap();
+        let job = state.worker_jobs.get(&job_id).unwrap().clone();
+        assert_eq!(job.status, WorkerJobStatus::Verified);
+        assert!(job.verified);
+        assert_eq!(job.verify_attempts, 2);
+        assert!(job.verify_stream_id.is_some());
+
+        {
+            let board = state.board.read().unwrap();
+            assert!(board.iter().any(|m| {
+                m.from_agent == "fixer"
+                    && m.content.contains("Verified ✓")
+                    && m.metadata
+                        .as_ref()
+                        .and_then(|v| v.get("kind"))
+                        .and_then(|k| k.as_str())
+                        == Some("worker_evidence")
+                    && m.metadata
+                        .as_ref()
+                        .and_then(|v| v.get("verified"))
+                        .and_then(|b| b.as_bool())
+                        == Some(true)
+            }));
+        }
+
+        // Manual re-run verify
+        let rerun_job = rerun_worker_verify(
+            state.clone(),
+            "fixer",
+            RerunVerifyRequest {
+                verify_cmd: Some("grep -q '^good$' target.txt".to_string()),
+                worktree_path: None,
+                job_id: Some(job_id),
+            },
+        )
+        .await
+        .expect("rerun_worker_verify should pass");
+        assert_eq!(rerun_job.status, WorkerJobStatus::Verified);
+        assert_eq!(rerun_job.verify_attempts, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_lever_hydration_and_run_lever() {
+        let dir = std::env::temp_dir().join(format!("pineburst-wp-lever-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = Arc::new(HubState::new(dir.clone(), 0, PineburstConfig::default()));
+        let lever_widget = BurstWidget {
+            widget_id: "unit-lever".to_string(),
+            scope: BurstScope::Global,
+            agent_id: None,
+            agent_name: None,
+            title: "Unit Lever".to_string(),
+            components: vec![
+                BurstComponent::Button {
+                    id: "run-check".to_string(),
+                    label: "Run Check".to_string(),
+                    command: "echo lever:{{target}}".to_string(),
+                    destructive: false,
+                    variant: None,
+                    cwd: None,
+                },
+                BurstComponent::Button {
+                    id: "nuke".to_string(),
+                    label: "Destroy".to_string(),
+                    command: "rm -rf /tmp/never-runs".to_string(),
+                    destructive: true,
+                    variant: None,
+                    cwd: None,
+                },
+            ],
+            ui_uri: None,
+            ui_html: None,
+            kind: BurstWidgetKind::Lever,
+            updated_at: Utc::now(),
+        };
+        state.upsert_burst(lever_widget.clone());
+        config::upsert_lever_preset(&state, &lever_widget).unwrap();
+
+        // Reload config and verify HubState::new hydrates the lever widget
+        let reloaded_cfg = config::load_config(&dir);
+        assert_eq!(reloaded_cfg.presets.len(), 1);
+        assert_eq!(reloaded_cfg.presets[0].id, "lever:unit-lever");
+        assert_eq!(reloaded_cfg.presets[0].kind, BurstWidgetKind::Lever);
+
+        let fresh_state = Arc::new(HubState::new(dir.clone(), 0, reloaded_cfg));
+        let hydrated = fresh_state
+            .widgets
+            .get("unit-lever")
+            .expect("lever widget must hydrate on startup");
+        assert_eq!(hydrated.kind, BurstWidgetKind::Lever);
+        drop(hydrated);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("target".to_string(), serde_json::json!("pineburst"));
+        let res = run_lever(
+            fresh_state.clone(),
+            RunLeverRequest {
+                widget_id: "unit-lever".to_string(),
+                button_id: "run-check".to_string(),
+                inputs: Some(inputs),
+                confirmed: None,
+            },
+        )
+        .await
+        .expect("run_lever should succeed");
+        assert!(res.passed);
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(res.stdout.trim(), "lever:pineburst");
+
+        let destructive_err = run_lever(
+            fresh_state,
+            RunLeverRequest {
+                widget_id: "unit-lever".to_string(),
+                button_id: "nuke".to_string(),
+                inputs: None,
+                confirmed: Some(false),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(destructive_err.starts_with("CONFIRMATION_REQUIRED:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_builtin_lever_execution_via_run_lever() {
+        let dir = std::env::temp_dir().join(format!("pineburst-wp-builtin-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/guide.md"), "# Guide\nOk link.\n").unwrap();
+
+        let state = Arc::new(HubState::new(dir.clone(), 0, PineburstConfig::default()));
+        let res = run_lever(
+            state.clone(),
+            RunLeverRequest {
+                widget_id: "lever:doc-lint".to_string(),
+                button_id: "run".to_string(),
+                inputs: None,
+                confirmed: None,
+            },
+        )
+        .await
+        .expect("builtin doc-lint lever should succeed");
+        assert!(res.passed);
+        assert_eq!(res.widget_id, "lever:doc-lint");
+        assert!(res.stdout.contains("lever:doc-lint"));
+        assert!(state.streams.contains_key(&res.run_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
