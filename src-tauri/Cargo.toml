@@ -1,0 +1,43 @@
+[package]
+name = "pineburst"
+version = "0.1.0"
+description = "Pineburst lightweight multi-agent coding workbench"
+authors = ["Pineburst"]
+edition = "2021"
+
+[[bin]]
+name = "pine"
+path = "src/main.rs"
+
+[lib]
+name = "pineburst_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+path = "src/lib.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server", "transport-io"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures = "0.3"
+dashmap = "6"
+notify = "8"
+similar = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.25"
