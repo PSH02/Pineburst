@@ -476,6 +476,7 @@ pub enum WorkerJobStatus {
 pub enum WorktreeLandMode {
     SquashMerge,
     ApplyPatch,
+    PushPr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +524,8 @@ pub struct WorktreeLandRequest {
     pub cleanup: Option<bool>,
     pub run_post_verify: Option<bool>,
     pub allow_dirty_target: Option<bool>,
+    #[serde(default)]
+    pub automerge: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -531,6 +534,8 @@ pub struct WorktreeLandResponse {
     pub mode: WorktreeLandMode,
     pub target_branch: String,
     pub landed_commit: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
     pub cleaned_up: bool,
     pub stream_run_id: String,
     pub post_verify_passed: Option<bool>,
@@ -733,6 +738,37 @@ pub struct ToggleWorkerRequest {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitConfig {
+    #[serde(default)]
+    pub auto_branch: bool,
+    #[serde(default = "default_branch_prefix")]
+    pub branch_prefix: String,
+    #[serde(default)]
+    pub pr_automerge_label: bool,
+    #[serde(default = "default_base_branches")]
+    pub base_branches: Vec<String>,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            auto_branch: false,
+            branch_prefix: default_branch_prefix(),
+            pr_automerge_label: false,
+            base_branches: default_base_branches(),
+        }
+    }
+}
+
+fn default_branch_prefix() -> String {
+    "pine/".to_string()
+}
+
+fn default_base_branches() -> Vec<String> {
+    vec!["main".to_string(), "master".to_string()]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PineburstConfig {
     #[serde(default)]
@@ -755,6 +791,8 @@ pub struct PineburstConfig {
     pub orchestration: OrchestrationConfig,
     #[serde(default)]
     pub proactive: ProactiveConfig,
+    #[serde(default)]
+    pub git: GitConfig,
 }
 
 fn default_librarian_worker_id() -> String {

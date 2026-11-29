@@ -20,6 +20,8 @@
     "preflightConflict": "병합 충돌",
     "modeSquash": "스쿼시 병합",
     "modePatch": "패치 적용 (스테이징 안 함)",
+    "modePushPr": "브랜치 푸시 및 PR 열기",
+    "prAutomerge": "automerge 라벨 추가 (CI 통과 시 자동 머지)",
     "landed": "반영됨 ✓",
     "discarded": "폐기됨",
     "discardWarning": "이 워크트리의 모든 변경을 버리고 디렉터리와 임시 브랜치를 제거할까요?",

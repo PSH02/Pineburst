@@ -20,6 +20,8 @@
     "preflightConflict": "マージ競合",
     "modeSquash": "スカッシュマージ",
     "modePatch": "パッチを適用（ステージなし）",
+    "modePushPr": "ブランチをプッシュして PR を作成",
+    "prAutomerge": "automerge ラベルを追加（CI 通過後に自動マージ）",
     "landed": "反映済み ✓",
     "discarded": "破棄済み",
     "discardWarning": "このワークツリーのすべての変更を破棄し、ディレクトリと一時ブランチを削除しますか？",

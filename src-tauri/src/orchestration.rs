@@ -387,6 +387,13 @@ pub fn render_orchestrate_prompt(
         }
     }
     out.push_str(&format!("- **Skill Source**: `{source}`\n\n"));
+    if cfg.git.auto_branch {
+        out.push_str(&format!(
+            "- **Git Auto-Branch**: `enabled` (prefix=`{}`, base={}). Call `pine_ensure_branch` before editing if the workspace is on a base branch.\n\n",
+            cfg.git.branch_prefix,
+            cfg.git.base_branches.join("/")
+        ));
+    }
     out.push_str(&skill_content);
     out
 }
@@ -441,7 +448,14 @@ pub fn render_hint(state: &HubState) -> String {
         cfg.gatekeeper.protected_paths.len(),
         cfg.orchestration.default_escalation_policy
     );
-    let line5 = "5. Closeout: release leases (pine_release), save findings (pine_research_save), post summary (pine_board_post)".to_string();
+    let line5 = if cfg.git.auto_branch {
+        format!(
+            "5. Git & Closeout: call pine_ensure_branch before editing on {}; release leases (pine_release), save findings (pine_research_save), post summary (pine_board_post)",
+            cfg.git.base_branches.join("/")
+        )
+    } else {
+        "5. Closeout: release leases (pine_release), save findings (pine_research_save), post summary (pine_board_post)".to_string()
+    };
 
     format!("{line1}\n{line2}\n{line3}\n{line4}\n{line5}")
 }

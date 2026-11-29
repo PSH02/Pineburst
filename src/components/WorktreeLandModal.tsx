@@ -148,7 +148,7 @@ function WorktreeLandModal({
   onDone: (status: "discarded") => void;
 }) {
   const { t } = useTranslation();
-  const { workerPool } = useHubStoreSnapshot();
+  const { workerPool, config } = useHubStoreSnapshot();
   const verifyCommand = workerPool.default_verify_cmd?.trim();
   const titleId = useId();
   const [preview, setPreview] = useState<WorktreePreflightResponse | null>(null);
@@ -157,6 +157,7 @@ function WorktreeLandModal({
   const [cleanup, setCleanup] = useState(true);
   const [verify, setVerify] = useState(true);
   const [allowDirty, setAllowDirty] = useState(false);
+  const [automerge, setAutomerge] = useState(Boolean(config.git?.pr_automerge_label));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { worktree_path, worker_id, job_id } = request;
@@ -182,9 +183,13 @@ function WorktreeLandModal({
     return () => window.removeEventListener("keydown", handleKey);
   }, [busy, onClose]);
 
-  const canLand = preview && (mode === "squash_merge"
-    ? preview.can_land_squash
-    : preview.can_land_patch && (!preview.target_dirty || allowDirty));
+  const canLand = preview && (
+    mode === "squash_merge"
+      ? preview.can_land_squash
+      : mode === "push_pr"
+        ? preview.has_changes
+        : preview.can_land_patch && (!preview.target_dirty || allowDirty)
+  );
 
   async function execute(sendToWorker = false) {
     setBusy(true);
@@ -211,6 +216,7 @@ function WorktreeLandModal({
           cleanup,
           run_post_verify: Boolean(verifyCommand && verify),
           allow_dirty_target: mode === "apply_patch" && allowDirty,
+          automerge: mode === "push_pr" ? automerge : undefined,
         });
       }
     } catch (err) {
@@ -294,6 +300,23 @@ function WorktreeLandModal({
                         <input type="checkbox" checked={allowDirty} onChange={(event) => setAllowDirty(event.target.checked)} />
                         {t("worktree.allowDirty")}
                       </label>
+                    )}
+                    <label className="flex items-center gap-2">
+                      <input type="radio" checked={mode === "push_pr"} onChange={() => setMode("push_pr")} />
+                      {t("worktree.modePushPr")}
+                    </label>
+                    {mode === "push_pr" && (
+                      <div className="space-y-2 pl-5">
+                        <label className="block space-y-1">
+                          <span>{t("worktree.commitMessage")}</span>
+                          <input value={commitMessage} onChange={(event) => setCommitMessage(event.target.value)}
+                            className="w-full rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface)] p-2" />
+                        </label>
+                        <label className="flex items-center gap-2">
+                          <input type="checkbox" checked={automerge} onChange={(event) => setAutomerge(event.target.checked)} />
+                          {t("worktree.prAutomerge")}
+                        </label>
+                      </div>
                     )}
                     <label className="flex items-center gap-2">
                       <input type="checkbox" checked={cleanup} onChange={(event) => setCleanup(event.target.checked)} />

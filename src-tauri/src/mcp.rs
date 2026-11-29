@@ -692,6 +692,14 @@ impl PineburstMcpServer {
     }
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EnsureBranchInput {
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub task: Option<String>,
+}
+
 #[tool_router]
 impl PineburstMcpServer {
     #[tool(
@@ -1651,6 +1659,39 @@ impl PineburstMcpServer {
         let content = ContentBlock::json(serde_json::json!({
             "ok": true,
             "status": st,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_ensure_branch",
+        description = "Ensure the workspace is on a feature branch (creates and switches to a new branch from main/master if git.auto_branch is enabled or when requested)."
+    )]
+    async fn pine_ensure_branch(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<EnsureBranchInput>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        self.maybe_register_project_from_context(&ctx, None).await;
+
+        let root = self.state.workspace_root();
+        let git_cfg = self.state.config.read().unwrap().git.clone();
+        let result = crate::worktree::ensure_feature_branch(
+            &root,
+            &git_cfg,
+            args.branch_name.as_deref(),
+            args.task.as_deref(),
+        )
+        .map_err(|e| McpError::internal_error(e, None))?;
+
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "branch": result.branch,
+            "base_branch": result.base_branch,
+            "created": result.created,
+            "switched": result.switched,
+            "message": result.message,
         }))?;
         Ok(CallToolResult::success(vec![content]))
     }

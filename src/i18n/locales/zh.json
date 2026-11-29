@@ -20,6 +20,8 @@
     "preflightConflict": "存在合并冲突",
     "modeSquash": "压缩合并",
     "modePatch": "应用补丁（不暂存）",
+    "modePushPr": "推送分支并创建 PR",
+    "prAutomerge": "添加 automerge 标签（CI 通过后自动合并）",
     "landed": "已合入 ✓",
     "discarded": "已丢弃",
     "discardWarning": "要丢弃此工作树中的全部修改，并删除目录和临时分支吗？",

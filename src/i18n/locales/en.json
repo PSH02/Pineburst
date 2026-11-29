@@ -20,6 +20,8 @@
     "preflightConflict": "Merge conflicts",
     "modeSquash": "Squash Merge",
     "modePatch": "Apply Patch (unstaged)",
+    "modePushPr": "Push Branch & Open PR",
+    "prAutomerge": "Add automerge label (auto-merge when CI passes)",
     "landed": "Landed ✓",
     "discarded": "Discarded",
     "discardWarning": "Discard all changes in this worktree and remove its directory and temporary branch?",

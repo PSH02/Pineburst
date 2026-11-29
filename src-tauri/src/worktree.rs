@@ -9,7 +9,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::models::{
-    DiffStat, HubEvent, StreamChunk, StreamRun, StreamSource, StreamStatus, WorkerJob,
+    DiffStat, GitConfig, HubEvent, StreamChunk, StreamRun, StreamSource, StreamStatus, WorkerJob,
     WorkerJobStatus, WorkerStatus, WorktreeAvailability, WorktreeDiscardRequest, WorktreeLandMode,
     WorktreeLandRequest, WorktreeLandResponse, WorktreeLandStatus, WorktreePreflightRequest,
     WorktreePreflightResponse,
@@ -778,6 +778,7 @@ fn apply_landing(
     let can_land = match req.mode {
         WorktreeLandMode::SquashMerge => preview.can_land_squash,
         WorktreeLandMode::ApplyPatch => preview.can_land_patch,
+        WorktreeLandMode::PushPr => preview.has_changes,
     };
     if !can_land {
         return Err(conflict("Worktree changes cannot be applied to the target"));
@@ -1159,6 +1160,218 @@ fn run_landing_git(
     })
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EnsureBranchResult {
+    pub branch: String,
+    pub base_branch: String,
+    pub created: bool,
+    pub switched: bool,
+    pub message: String,
+}
+
+fn slugify_branch_part(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("task-{}", Utc::now().format("%Y%m%d-%H%M%S"))
+    } else {
+        trimmed
+    }
+}
+
+pub fn ensure_feature_branch(
+    workspace_root: &Path,
+    cfg: &GitConfig,
+    branch_name: Option<&str>,
+    task: Option<&str>,
+) -> Result<EnsureBranchResult, String> {
+    let current = git_value(workspace_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map_err(|e| format!("failed to read current branch: {e}"))?;
+    let is_base = cfg
+        .base_branches
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(current.trim()));
+
+    if !is_base && current.trim() != "HEAD" && branch_name.is_none() {
+        return Ok(EnsureBranchResult {
+            branch: current.clone(),
+            base_branch: current,
+            created: false,
+            switched: false,
+            message: "Already on a non-base branch.".to_string(),
+        });
+    }
+
+    let prefix = if cfg.branch_prefix.trim().is_empty() {
+        "pine/"
+    } else {
+        cfg.branch_prefix.trim()
+    };
+    let target = match branch_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            if name.starts_with(prefix) || name.contains('/') {
+                name.to_string()
+            } else {
+                format!("{prefix}{}", slugify_branch_part(name))
+            }
+        }
+        None => {
+            let slug = slugify_branch_part(task.unwrap_or("work"));
+            format!("{prefix}{slug}")
+        }
+    };
+
+    if current.trim() == target {
+        return Ok(EnsureBranchResult {
+            branch: target,
+            base_branch: current,
+            created: false,
+            switched: false,
+            message: "Already on target branch.".to_string(),
+        });
+    }
+
+    let exists = Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{target}")])
+        .current_dir(workspace_root)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let output = if exists {
+        Command::new("git")
+            .args(["checkout", &target])
+            .current_dir(workspace_root)
+            .output()
+    } else {
+        Command::new("git")
+            .args(["checkout", "-b", &target])
+            .current_dir(workspace_root)
+            .output()
+    }
+    .map_err(|e| format!("failed to run git checkout: {e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("git checkout failed: {err}"));
+    }
+
+    Ok(EnsureBranchResult {
+        branch: target.clone(),
+        base_branch: current,
+        created: !exists,
+        switched: true,
+        message: if exists {
+            format!("Switched to existing branch {target}.")
+        } else {
+            format!("Created and switched to branch {target}.")
+        },
+    })
+}
+
+fn push_worktree_and_open_pr(
+    root: &Path,
+    worktree_path: &Path,
+    req: &WorktreeLandRequest,
+    pr_automerge_default: bool,
+    state: &HubState,
+    run_id: &str,
+) -> LandingResult<(String, Option<String>, Option<String>)> {
+    let source_branch = git_value(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let target_branch = git_value(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if source_branch == "HEAD" || source_branch == target_branch {
+        return Err(conflict("Worktree is not on a separate branch to push"));
+    }
+
+    let dirty = status_paths(worktree_path, true)?;
+    let title = req
+        .commit_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Pineburst worker changes")
+        .to_string();
+
+    if !dirty.is_empty() {
+        let mut add_cmd = Command::new("git");
+        add_cmd.args(["add", "-A"]).current_dir(worktree_path);
+        run_landing_git(state, run_id, "git add -A", &mut add_cmd)?;
+
+        let mut commit_cmd = Command::new("git");
+        commit_cmd
+            .args(["commit", "-m", &title])
+            .current_dir(worktree_path);
+        run_landing_git(state, run_id, "git commit", &mut commit_cmd)?;
+    }
+
+    let head_commit = git_value(worktree_path, &["rev-parse", "--short", "HEAD"])?;
+    let mut push_cmd = Command::new("git");
+    push_cmd
+        .args(["push", "-u", "origin", &source_branch])
+        .current_dir(worktree_path);
+    run_landing_git(
+        state,
+        run_id,
+        &format!("git push -u origin {source_branch}"),
+        &mut push_cmd,
+    )?;
+
+    let use_automerge = req.automerge.unwrap_or(pr_automerge_default);
+    let mut gh_cmd = Command::new("gh");
+    gh_cmd
+        .args([
+            "pr",
+            "create",
+            "--base",
+            &target_branch,
+            "--head",
+            &source_branch,
+            "--title",
+            &title,
+            "--body",
+            "Created by Pineburst Worktree Landing.",
+        ])
+        .current_dir(worktree_path);
+    if use_automerge {
+        gh_cmd.args(["--label", "automerge"]);
+    }
+
+    stream_line(state, run_id, "gh pr create ...");
+    let pr_output = gh_cmd
+        .output()
+        .map_err(|e| invalid(format!("failed to invoke gh pr create: {e}")))?;
+    if !pr_output.status.success() {
+        let stderr = String::from_utf8_lossy(&pr_output.stderr)
+            .trim()
+            .to_string();
+        return Err(invalid(format!("gh pr create failed: {stderr}")));
+    }
+    let pr_url = String::from_utf8_lossy(&pr_output.stdout)
+        .lines()
+        .last()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref url) = pr_url {
+        stream_line(state, run_id, format!("PR created: {url}"));
+    }
+    Ok((target_branch, Some(head_commit), pr_url))
+}
+
 pub async fn land_worktree(
     state: Arc<HubState>,
     req: WorktreeLandRequest,
@@ -1175,16 +1388,21 @@ pub async fn land_worktree(
             let worker_name = target.worker_id.as_ref().and_then(|id| state.workers.get(id))
                 .map(|worker| worker.display_name.clone())
                 .unwrap_or_else(|| target.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            let (protected, verify) = {
+            let (protected, verify, pr_automerge_default) = {
                 let config = state.config.read().unwrap();
                 let verify = config.worker_pool.default_verify_cmd.clone()
                     .filter(|cmd| req.run_post_verify.unwrap_or(true) && !cmd.trim().is_empty());
-                (config.gatekeeper.protected_paths.clone(), verify)
+                (
+                    config.gatekeeper.protected_paths.clone(),
+                    verify,
+                    config.git.pr_automerge_label,
+                )
             };
             let run_id = Uuid::new_v4().to_string();
             let command = match req.mode {
                 WorktreeLandMode::SquashMerge => "git merge --squash && git commit",
                 WorktreeLandMode::ApplyPatch => "git apply",
+                WorktreeLandMode::PushPr => "git push -u origin && gh pr create",
             };
             state.start_stream(StreamRun {
                 run_id: run_id.clone(), widget_id: None, label: format!("Land · {worker_name}"),
@@ -1193,32 +1411,60 @@ pub async fn land_worktree(
                 finished_at: None, chunks: Vec::new(),
             });
             stream_line(&state, &run_id, "Checking the target and computing the worker snapshot");
-            // Squash needs the snapshot's objects after it updates the real Git index.
-            let isolate_objects = req.mode != WorktreeLandMode::SquashMerge;
-            let result = prepare_landing(&target.root, &target.path, &protected, isolate_objects).and_then(|plan| {
-                if let Some(warning) = &plan.preview.warning {
-                    stream_line(&state, &run_id, warning);
+            let (target_branch, landed_commit, pr_url) = if req.mode == WorktreeLandMode::PushPr {
+                match push_worktree_and_open_pr(
+                    &target.root,
+                    &target.path,
+                    &req,
+                    pr_automerge_default,
+                    &state,
+                    &run_id,
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        stream_line(&state, &run_id, err.to_string());
+                        state.finish_stream(&run_id, StreamStatus::Failed, None);
+                        return Err(err);
+                    }
                 }
-                apply_landing(&target.root, &plan, &req, &state, &run_id)
-                    .map(|commit| (plan.preview.target_branch, commit))
-            });
-            let (target_branch, landed_commit) = match result {
-                Ok(result) => result,
-                Err(err) => {
-                    stream_line(&state, &run_id, err.to_string());
-                    state.finish_stream(&run_id, StreamStatus::Failed, None);
-                    return Err(err);
+            } else {
+                // Squash needs the snapshot's objects after it updates the real Git index.
+                let isolate_objects = req.mode != WorktreeLandMode::SquashMerge;
+                let result = prepare_landing(&target.root, &target.path, &protected, isolate_objects).and_then(|plan| {
+                    if let Some(warning) = &plan.preview.warning {
+                        stream_line(&state, &run_id, warning);
+                    }
+                    apply_landing(&target.root, &plan, &req, &state, &run_id)
+                        .map(|commit| (plan.preview.target_branch, commit, None))
+                });
+                match result {
+                    Ok(result) => result,
+                    Err(err) => {
+                        stream_line(&state, &run_id, err.to_string());
+                        state.finish_stream(&run_id, StreamStatus::Failed, None);
+                        return Err(err);
+                    }
                 }
             };
-            let mut message = match &landed_commit {
-                Some(commit) => format!("Landed on {target_branch} as {commit}."),
-                None => format!("Applied unstaged changes on {target_branch}."),
+            let mut message = match (&landed_commit, &pr_url) {
+                (_, Some(url)) => format!("Pushed branch and opened PR: {url}"),
+                (Some(commit), None) => format!("Landed on {target_branch} as {commit}."),
+                (None, None) => format!("Applied unstaged changes on {target_branch}."),
             };
             target.record(&state, WorktreeLandStatus::Landed);
             let mut cleaned_up = false;
             if req.cleanup.unwrap_or(true) {
-                stream_line(&state, &run_id, "git worktree remove --force / git worktree prune / git branch -D");
-                match cleanup_worktree(&state, &target.root, &target.path, true) {
+                let delete_branch = req.mode != WorktreeLandMode::PushPr;
+                stream_line(
+                    &state,
+                    &run_id,
+                    if delete_branch {
+                        "git worktree remove --force / git worktree prune / git branch -D"
+                    } else {
+                        "git worktree remove --force / git worktree prune"
+                    },
+                );
+                match cleanup_worktree(&state, &target.root, &target.path, delete_branch) {
                     Ok(()) => cleaned_up = true,
                     Err(err) => message.push_str(&format!(" Cleanup incomplete. {err}")),
                 }
@@ -1226,7 +1472,7 @@ pub async fn land_worktree(
             stream_line(&state, &run_id, &message);
             Ok((target, WorktreeLandResponse {
                 status: WorktreeLandStatus::Landed, mode: req.mode, target_branch, landed_commit,
-                cleaned_up, stream_run_id: run_id, post_verify_passed: None,
+                pr_url, cleaned_up, stream_run_id: run_id, post_verify_passed: None,
                 post_verify_stream_id: None, message,
             }, verify))
         }).await.map_err(invalid)??;
@@ -1364,6 +1610,7 @@ mod tests {
                 cleanup: None,
                 run_post_verify: None,
                 allow_dirty_target: None,
+                automerge: None,
             }
         }
 

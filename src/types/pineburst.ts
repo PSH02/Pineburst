@@ -307,7 +307,7 @@ export interface DiffStat {
   max_diff_lines?: number | null;
 }
 
-export type WorktreeLandMode = "squash_merge" | "apply_patch";
+export type WorktreeLandMode = "squash_merge" | "apply_patch" | "push_pr";
 export type WorktreeLandStatus = "ready" | "landed" | "discarded";
 
 export interface WorktreePreflightRequest {
@@ -349,6 +349,7 @@ export interface WorktreeLandRequest extends WorktreePreflightRequest {
   cleanup?: boolean;
   run_post_verify?: boolean;
   allow_dirty_target?: boolean;
+  automerge?: boolean | null;
 }
 
 export interface WorktreeLandResponse {
@@ -356,6 +357,7 @@ export interface WorktreeLandResponse {
   mode: WorktreeLandMode;
   target_branch: string;
   landed_commit: string | null;
+  pr_url?: string | null;
   cleaned_up: boolean;
   stream_run_id: string;
   post_verify_passed: boolean | null;
@@ -602,6 +604,13 @@ export interface ProactiveConfig {
   triggers: ProactiveTriggersConfig;
 }
 
+export interface GitConfig {
+  auto_branch: boolean;
+  branch_prefix: string;
+  pr_automerge_label: boolean;
+  base_branches: string[];
+}
+
 export interface PineburstConfig {
   presets: BurstPreset[];
   lsp: Record<string, LspServerConfig>;
@@ -613,6 +622,7 @@ export interface PineburstConfig {
   gatekeeper?: GatekeeperConfig;
   orchestration?: OrchestrationConfig;
   proactive?: ProactiveConfig;
+  git?: GitConfig;
 }
 
 export interface PulseRequest {
