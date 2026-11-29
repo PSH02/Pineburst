@@ -1,4 +1,17 @@
 {
+  "focus": {
+    "open": "Focus this job",
+    "clear": "Clear job focus",
+    "label": "Focused: {{worker}} · {{branch}}",
+    "workspace": "workspace"
+  },
+  "review": {
+    "add": "Review",
+    "comment": "Enter a review comment",
+    "open": "Review · Open",
+    "count": "Reviews ({{count}})",
+    "empty": "No open reviews"
+  },
   "worktree": {
     "verifyFailed": "Post-landing verification failed",
     "land": "Land",
@@ -123,6 +136,15 @@
     "emptyHint": "Agents can surface context-aware levers and controls here."
   },
   "board": {
+    "highlights": "Highlights",
+    "allEvents": "All",
+    "mentions": "Mentions",
+    "viewLog": "View Log",
+    "showMore": "Show more",
+    "showLess": "Show less",
+    "showVerifyOutput": "Show verification output",
+    "jobRunning": "Running",
+    "jobVerifying": "Verifying",
     "title": "Board",
     "placeholder": "Post a message or @worker-id to dispatch...",
     "attachFile": "Attach active file",
@@ -178,6 +200,11 @@
     "defaultHint": "Wrap copied code, diffs, streams, and Q&A with @path:line and structured headers."
   },
   "settings": {
+    "onDemandTitle": "On-Demand Skill (Recommended)",
+    "onDemandHint": "Install the skill and explicitly invoke it when you want Pineburst.",
+    "alwaysOnTitle": "Always-On Mode (--mode full)",
+    "alwaysOnHint": "Register MCP and Pulse hooks for continuous observation.",
+    "onDemandExample": "/run-in-pine Review the last change",
     "title": "Settings",
     "appearance": "Appearance",
     "language": "Language",
@@ -188,7 +215,7 @@
     "agentInstallTitle": "Install via Agent (Natural Language)",
     "agentInstallHint": "Paste this prompt into Claude Code, Codex, Cursor, OpenCode, or Antigravity to install pine, register MCP, and enable /pulse hooks automatically.",
     "agentInstallPromptLabel": "Natural-Language Prompt",
-    "agentInstallPrompt": "Install Pineburst in this repository (or clone Pineburst first if needed): read skills/install-pineburst/SKILL.md or run ./scripts/install.sh --agent auto, register the MCP server and /pulse hooks for my coding agent, and verify everything passes with pine doctor.",
+    "agentInstallPrompt": "Install Pineburst with ./scripts/install.sh --agent auto and verify the on-demand skill with pine doctor.",
     "agentInstallCliLabel": "One-Command CLI Setup",
     "agentInstallVerifyLabel": "Verify & Uninstall"
   },

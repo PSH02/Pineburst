@@ -3,3 +3,6 @@ dist
 src-tauri/target
 .DS_Store
 .pineburst-tmp
+.pineburst
+.pineburst-worktrees
+src-tauri/.pineburst

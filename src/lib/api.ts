@@ -10,6 +10,10 @@ import type {
   BurstWidget,
   CatalogSnapshot,
   CodeLocation,
+  CreateReviewRequest,
+  ReviewItem,
+  ReviewQuery,
+  ResolveReviewRequest,
   DispatchWorkerRequest,
   DispatchWorkerResponse,
   FilePayload,
@@ -97,6 +101,32 @@ export async function getSnapshot(): Promise<HubStateSnapshot> {
     return invoke<HubStateSnapshot>("get_snapshot");
   }
   return httpRequest<HubStateSnapshot>("/api/snapshot");
+}
+
+export function listReviews(query: ReviewQuery = {}): Promise<ReviewItem[]> {
+  if (isTauri()) return invoke("list_reviews", { query });
+  const params = new URLSearchParams();
+  if (query.status) params.set("status", query.status);
+  if (query.path) params.set("path", query.path);
+  if (query.job_id) params.set("job_id", query.job_id);
+  return httpRequest(`/api/reviews?${params}`);
+}
+
+export function createReview(request: CreateReviewRequest): Promise<ReviewItem> {
+  if (isTauri()) return invoke("create_review", { request });
+  return httpRequest("/api/reviews", { method: "POST", body: JSON.stringify(request) });
+}
+
+export function resolveReview(id: string, request: ResolveReviewRequest = {}): Promise<ReviewItem> {
+  if (isTauri()) return invoke("resolve_review", { id, request });
+  return httpRequest(`/api/reviews/${encodeURIComponent(id)}/resolve`, {
+    method: "POST", body: JSON.stringify(request),
+  });
+}
+
+export function deleteReview(id: string): Promise<boolean> {
+  if (isTauri()) return invoke("delete_review", { id });
+  return httpRequest(`/api/reviews/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function getFile(

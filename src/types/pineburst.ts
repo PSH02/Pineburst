@@ -375,6 +375,7 @@ export type WorkerJobStatus =
   | "failed";
 
 export interface WorkerJob {
+  board_message_id?: number | null;
   land_status?: WorktreeLandStatus | null;
   job_id: string;
   worker_id: string;
@@ -946,6 +947,37 @@ export interface ProactiveStatus {
   recent_prompts: ProactivePromptRecord[];
 }
 
+export interface CreateReviewRequest {
+  path: string;
+  start_line: number;
+  end_line: number;
+  snippet?: string | null;
+  comment: string;
+  branch_name?: string | null;
+  worktree_path?: string | null;
+  job_id?: string | null;
+}
+
+export interface ReviewItem extends CreateReviewRequest {
+  id: string;
+  status: "open" | "resolved";
+  created_at: string;
+  resolved_at?: string | null;
+  resolved_by?: string | null;
+  resolution_note?: string | null;
+}
+
+export interface ReviewQuery {
+  status?: "open" | "all";
+  path?: string;
+  job_id?: string;
+}
+
+export interface ResolveReviewRequest {
+  resolved_by?: string;
+  resolution_note?: string;
+}
+
 export interface HubStateSnapshot {
   workspace_root: string;
   hub_port: number;
@@ -960,6 +992,7 @@ export interface HubStateSnapshot {
   widgets: BurstWidget[];
   streams: StreamRun[];
   board?: BoardMessage[];
+  reviews?: ReviewItem[];
   trajectory?: TrajectoryEvent[];
   worker_pool?: WorkerPoolSnapshot;
   qa_history?: QaEntry[];
@@ -1000,7 +1033,8 @@ export type HubEvent =
         finished_at: string;
       };
     }
-  | { type: "board_posted"; payload: BoardMessage }
+  | { type: "board_posted" | "board_message_updated"; payload: BoardMessage }
+  | { type: "reviews_updated"; payload: ReviewItem[] }
   | { type: "trajectory_recorded"; payload: TrajectoryEvent }
   | { type: "config_updated"; payload: PineburstConfig }
   | { type: "worker_pool_updated"; payload: WorkerPoolSnapshot }

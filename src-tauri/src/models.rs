@@ -558,6 +558,8 @@ pub struct WorktreeAvailability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerJob {
     #[serde(default)]
+    pub board_message_id: Option<u64>,
+    #[serde(default)]
     pub land_status: Option<WorktreeLandStatus>,
     pub job_id: String,
     pub worker_id: String,
@@ -1694,6 +1696,71 @@ pub struct ProactiveRuntimeState {
     pub last_user_activity_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStatus {
+    Open,
+    Resolved,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewItem {
+    pub id: String,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub snippet: Option<String>,
+    pub comment: String,
+    pub branch_name: Option<String>,
+    pub worktree_path: Option<String>,
+    pub job_id: Option<String>,
+    pub status: ReviewStatus,
+    pub created_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolved_by: Option<String>,
+    pub resolution_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateReviewRequest {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub snippet: Option<String>,
+    pub comment: String,
+    pub branch_name: Option<String>,
+    pub worktree_path: Option<String>,
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFilter {
+    #[default]
+    Open,
+    All,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReviewQuery {
+    #[serde(default)]
+    pub status: ReviewFilter,
+    pub path: Option<String>,
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct ResolveReviewsRequest {
+    pub ids: Vec<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveReviewRequest {
+    pub resolved_by: Option<String>,
+    pub resolution_note: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubStateSnapshot {
     pub workspace_root: String,
@@ -1711,6 +1778,8 @@ pub struct HubStateSnapshot {
     pub streams: Vec<StreamRun>,
     #[serde(default)]
     pub board: Vec<BoardMessage>,
+    #[serde(default)]
+    pub reviews: Vec<ReviewItem>,
     #[serde(default)]
     pub trajectory: Vec<TrajectoryEvent>,
     #[serde(default)]
@@ -1767,6 +1836,8 @@ pub enum HubEvent {
         finished_at: DateTime<Utc>,
     },
     BoardPosted(BoardMessage),
+    BoardMessageUpdated(BoardMessage),
+    ReviewsUpdated(Vec<ReviewItem>),
     TrajectoryRecorded(TrajectoryEvent),
     ConfigUpdated(PineburstConfig),
     WorkerPoolUpdated(WorkerPoolSnapshot),

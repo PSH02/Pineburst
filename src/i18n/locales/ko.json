@@ -1,4 +1,17 @@
 {
+  "focus": {
+    "open": "이 작업에 집중",
+    "clear": "작업 집중 해제",
+    "label": "집중: {{worker}} · {{branch}}",
+    "workspace": "워크스페이스"
+  },
+  "review": {
+    "add": "리뷰",
+    "comment": "리뷰 코멘트 입력",
+    "open": "리뷰 · 미해결",
+    "count": "리뷰 ({{count}})",
+    "empty": "미해결 리뷰가 없습니다"
+  },
   "worktree": {
     "verifyFailed": "반영 후 검증 실패",
     "land": "반영",
@@ -123,6 +136,15 @@
     "emptyHint": "에이전트가 현재 맥락에 맞는 레버와 컨트롤을 여기에 표시합니다."
   },
   "board": {
+    "highlights": "하이라이트",
+    "allEvents": "전체",
+    "mentions": "멘션",
+    "viewLog": "로그 보기",
+    "showMore": "더 보기",
+    "showLess": "접기",
+    "showVerifyOutput": "검증 출력 보기",
+    "jobRunning": "실행 중",
+    "jobVerifying": "검증 중",
     "title": "Board",
     "placeholder": "메시지를 입력하거나 @워커ID로 작업을 지시하세요...",
     "attachFile": "현재 파일 첨부",
@@ -178,6 +200,11 @@
     "defaultHint": "코드, Diff, Stream 출력, Q&A 복사 시 @path:line과 구조화된 헤더를 자동 포함합니다."
   },
   "settings": {
+    "onDemandTitle": "온디맨드 스킬 (권장)",
+    "onDemandHint": "스킬을 설치하고 Pineburst를 사용할 때 직접 호출하세요.",
+    "alwaysOnTitle": "상시 모드 (--mode full)",
+    "alwaysOnHint": "MCP와 Pulse 훅을 등록해 작업을 실시간으로 관찰합니다.",
+    "onDemandExample": "/run-in-pine 마지막 변경을 검토해 줘",
     "title": "설정",
     "appearance": "화면 테마",
     "language": "언어",
@@ -188,7 +215,7 @@
     "agentInstallTitle": "에이전트 자연어 설치",
     "agentInstallHint": "이 프롬프트를 Claude Code, Codex, Cursor, OpenCode 또는 Antigravity에 붙여넣으면 pine 설치, MCP 등록, /pulse 훅 설정을 자동으로 수행합니다.",
     "agentInstallPromptLabel": "자연어 설치 프롬프트",
-    "agentInstallPrompt": "이 저장소에서 Pineburst를 설치해 줘(저장소가 없다면 먼저 Pineburst를 클론해 줘). skills/install-pineburst/SKILL.md를 읽거나 ./scripts/install.sh --agent auto를 실행해 내 코딩 에이전트에 MCP 서버와 /pulse 훅을 등록하고, pine doctor로 정상 동작을 검증해 줘.",
+    "agentInstallPrompt": "./scripts/install.sh --agent auto로 Pineburst를 설치하고 pine doctor로 온디맨드 스킬을 확인해 줘.",
     "agentInstallCliLabel": "원커맨드 CLI 설치",
     "agentInstallVerifyLabel": "검증 및 제거"
   },

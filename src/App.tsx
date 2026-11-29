@@ -12,6 +12,8 @@ import {
   Languages,
   Loader2,
   Moon,
+  MessageSquareText,
+  X,
   Pin,
   PinOff,
   RefreshCw,
@@ -74,6 +76,20 @@ export function App() {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
+  const reviewsMenuRef = useRef<HTMLDetailsElement | null>(null);
+  const openReviews = state.reviews.filter((review) => review.status === "open");
+  const focusedJob = state.workerPool.jobs.find((job) => job.job_id === state.focusedJobId);
+  const focusedWorker = focusedJob && state.workerPool.workers.find((worker) => worker.id === focusedJob.worker_id);
+
+  useEffect(() => {
+    const clearOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (reviewsMenuRef.current?.open) reviewsMenuRef.current.open = false;
+      else if (state.focusedJobId) hubActions.focusJob(null);
+    };
+    window.addEventListener("keydown", clearOnEscape);
+    return () => window.removeEventListener("keydown", clearOnEscape);
+  }, [state.focusedJobId]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -468,6 +484,39 @@ export function App() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {focusedJob && (
+            <button type="button" onClick={() => hubActions.focusJob(null)}
+              title={t("focus.clear")} aria-label={t("focus.clear")}
+              className="flex max-w-44 items-center gap-1 rounded-md bg-[var(--pb-accent-soft)] px-2 py-1 text-[11px] text-[var(--pb-accent)]">
+              <span className="truncate">
+                {t("focus.label", { worker: focusedWorker?.display_name ?? focusedJob.worker_id,
+                  branch: focusedJob.branch_name ?? t("focus.workspace") })}
+              </span>
+              <X className="h-3 w-3 shrink-0" />
+            </button>
+          )}
+          <details ref={reviewsMenuRef} className="relative">
+            <summary className="flex cursor-pointer list-none items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)]">
+              <MessageSquareText className="h-3.5 w-3.5" />
+              {t("review.count", { count: openReviews.length })}
+            </summary>
+            <div className="absolute top-full right-0 z-50 mt-2 max-h-72 w-72 overflow-y-auto rounded-xl border border-[var(--pb-border-strong)] bg-[var(--pb-elevated)] p-1.5 shadow-[var(--pb-shadow-lg)]">
+              {openReviews.length === 0 && (
+                <p className="p-2 text-xs text-[var(--pb-text-muted)]">{t("review.empty")}</p>
+              )}
+              {[...openReviews].reverse().map((review) => (
+                <button key={review.id} type="button" onClick={() => {
+                  if (reviewsMenuRef.current) reviewsMenuRef.current.open = false;
+                  if (state.focusedJobId !== review.job_id) hubActions.focusJob(null);
+                  hubActions.jumpToLocation({ path: review.path, start_line: review.start_line, end_line: review.end_line,
+                    branch_name: review.branch_name ?? undefined, worktree_path: review.worktree_path ?? undefined });
+                }} className="block w-full rounded-md p-2 text-left hover:bg-[var(--pb-hover)]">
+                  <span className="block truncate font-mono text-[10px] text-[var(--pb-accent)]">{review.path}:{review.start_line}</span>
+                  <span className="line-clamp-2 text-xs text-[var(--pb-text)]">{review.comment}</span>
+                </button>
+              ))}
+            </div>
+          </details>
           {/* Proactive Companion Quick Toggle + Snooze 1h */}
           <div className="hidden items-center gap-1 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)]/60 p-0.5 lg:inline-flex">
             <button
@@ -613,6 +662,12 @@ export function App() {
           history={state.history}
           activeLocation={state.activeLocation}
           board={state.board}
+          focusedJobId={state.focusedJobId}
+          onFocusJob={hubActions.focusJob}
+          onOpenStream={(runId) => {
+            hubActions.setActiveStreamId(runId);
+            hubActions.setStreamDrawerOpen(true);
+          }}
           trajectory={state.trajectory}
           worktreeDiffs={state.worktreeDiffs}
           activeFilePath={activeFilePath}
@@ -830,6 +885,9 @@ export function App() {
                   agents={state.agents}
                   theme={state.theme}
                   onQuickAsk={(ctx) => hubActions.openQuickAsk(ctx)}
+                  reviews={state.reviews}
+                  focusedJobId={state.focusedJobId}
+                  onCreateReview={hubActions.addReview}
                 />
               </div>
             )}

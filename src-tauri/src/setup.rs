@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -106,8 +106,21 @@ impl AgentSelection {
     }
 }
 
+pub const RUN_IN_PINE_SKILL_MD: &str = include_str!("../../skills/run-in-pine/SKILL.md");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum SetupMode {
+    SkillOnly,
+    Full,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct SetupArgs {
+    /// Installation mode (defaults to skill-only; --hooks selects full)
+    #[arg(long, value_enum)]
+    pub mode: Option<SetupMode>,
+
     /// Target client: auto | all | claude-code | codex | cursor | opencode | antigravity
     #[arg(long, default_value = "auto")]
     pub agent: String,
@@ -116,7 +129,7 @@ pub struct SetupArgs {
     #[arg(long, default_value = "user")]
     pub scope: String,
 
-    /// Install Pulse hooks for Claude Code (enabled by default)
+    /// Select full mode and install Claude Code Pulse hooks
     #[arg(long, overrides_with = "no_hooks")]
     pub hooks: bool,
 
@@ -151,7 +164,12 @@ pub struct SetupArgs {
 
 impl SetupArgs {
     pub fn hooks_enabled(&self) -> bool {
-        !self.no_hooks
+        self.mode.unwrap_or(if self.hooks {
+            SetupMode::Full
+        } else {
+            SetupMode::SkillOnly
+        }) == SetupMode::Full
+            && !self.no_hooks
     }
 }
 
@@ -256,6 +274,7 @@ pub struct FileActionReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupReport {
+    pub mode: SetupMode,
     pub ok: bool,
     pub dry_run: bool,
     pub scope: Scope,
@@ -295,6 +314,9 @@ pub struct HubHealthCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientDoctorStatus {
+    pub skill_path: String,
+    pub skill_installed: bool,
+    pub skill_up_to_date: bool,
     pub client: ClientKind,
     pub mcp_path: String,
     pub mcp_file_exists: bool,
@@ -487,6 +509,92 @@ fn mcp_config_path(client: ClientKind, scope: Scope, home: &Path, project_dir: &
     }
 }
 
+fn skill_path(client: ClientKind, scope: Scope, home: &Path, project_dir: &Path) -> PathBuf {
+    let root = match scope {
+        Scope::User => home,
+        Scope::Project => project_dir,
+    };
+    let relative = match (client, scope) {
+        (ClientKind::ClaudeCode, _) => ".claude",
+        (ClientKind::Codex, _) => ".codex",
+        (ClientKind::Cursor, _) => ".cursor",
+        (ClientKind::OpenCode, Scope::User) => ".config/opencode",
+        (ClientKind::OpenCode, Scope::Project) => ".opencode",
+        (ClientKind::Antigravity, _) => ".agents",
+    };
+    root.join(relative).join("skills/run-in-pine/SKILL.md")
+}
+
+fn skill_contents(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("Could not read {}: {err}", path.display())),
+    }
+}
+
+fn is_run_in_pine_skill(contents: &str) -> bool {
+    let mut lines = contents.lines();
+    if !lines.next().is_some_and(|line| line.trim() == "---") {
+        return false;
+    }
+    let mut has_name = false;
+    for line in lines {
+        if line.trim() == "---" {
+            return has_name;
+        }
+        if let Some(name) = line.strip_prefix("name:") {
+            has_name = name.trim().trim_matches(['"', '\'']) == "run-in-pine";
+        }
+    }
+    false
+}
+
+fn configure_skill(
+    client: ClientKind,
+    path: &Path,
+    dry_run: bool,
+    remove: bool,
+) -> Result<FileActionReport, String> {
+    let existing = skill_contents(path)?;
+    let owned = existing.as_deref().is_some_and(is_run_in_pine_skill);
+    let action = if remove {
+        if owned {
+            if !dry_run {
+                std::fs::remove_file(path)
+                    .map_err(|err| format!("Could not remove {}: {err}", path.display()))?;
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+            FileChangeKind::Removed
+        } else {
+            FileChangeKind::NotFound
+        }
+    } else {
+        if existing.is_some() && !owned {
+            return Err(format!(
+                "{} already contains a different skill",
+                path.display()
+            ));
+        }
+        commit_text_change(
+            path,
+            existing.is_some(),
+            existing.as_deref(),
+            RUN_IN_PINE_SKILL_MD.to_owned(),
+            dry_run,
+        )?
+    };
+    Ok(FileActionReport {
+        client,
+        kind: "skill".into(),
+        path: path.to_string_lossy().into_owned(),
+        action,
+        detail: "run-in-pine".into(),
+    })
+}
+
 fn claude_hooks_path(scope: Scope, home: &Path, project_dir: &Path) -> PathBuf {
     match scope {
         Scope::User => home.join(".claude").join("settings.json"),
@@ -514,7 +622,7 @@ fn read_json_object_or_empty(path: &Path) -> Result<(bool, Map<String, Value>, O
     Ok((true, obj, Some(raw)))
 }
 
-fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("invalid target path without parent: {}", path.display()))?;
@@ -1409,11 +1517,28 @@ pub fn run_setup(args: &SetupArgs) -> Result<SetupReport, String> {
     let project_dir = resolve_project_dir(args.project_dir.as_deref())?;
     let binary = resolve_pine_binary(args.binary.as_deref());
     let hooks = args.hooks_enabled();
+    if args.mode == Some(SetupMode::SkillOnly) && args.hooks {
+        return Err("--hooks requires --mode full".into());
+    }
+    let mode = args.mode.unwrap_or(if args.hooks {
+        SetupMode::Full
+    } else {
+        SetupMode::SkillOnly
+    });
 
     let clients = resolve_clients(selection, &home, Some(&project_dir), scope);
     let mut changes = Vec::new();
 
     for &client in &clients {
+        changes.push(configure_skill(
+            client,
+            &skill_path(client, scope, &home, &project_dir),
+            args.dry_run,
+            false,
+        )?);
+        if mode == SetupMode::SkillOnly {
+            continue;
+        }
         let mcp_path = mcp_config_path(client, scope, &home, &project_dir);
         let report = match client {
             ClientKind::ClaudeCode => {
@@ -1434,6 +1559,7 @@ pub fn run_setup(args: &SetupArgs) -> Result<SetupReport, String> {
     }
 
     Ok(SetupReport {
+        mode,
         ok: true,
         dry_run: args.dry_run,
         scope,
@@ -1456,6 +1582,12 @@ pub fn run_uninstall(args: &UninstallArgs) -> Result<UninstallReport, String> {
     let mut changes = Vec::new();
 
     for &client in &clients {
+        changes.push(configure_skill(
+            client,
+            &skill_path(client, scope, &home, &project_dir),
+            args.dry_run,
+            true,
+        )?);
         let mcp_path = mcp_config_path(client, scope, &home, &project_dir);
         let report = match client {
             ClientKind::ClaudeCode | ClientKind::Cursor | ClientKind::Antigravity => {
@@ -1552,7 +1684,11 @@ fn inspect_client_doctor(
 ) -> ClientDoctorStatus {
     let mcp_path = mcp_config_path(client, scope, home, project_dir);
     let mcp_path_str = mcp_path.to_string_lossy().into_owned();
+    let skill = skill_path(client, scope, home, project_dir);
     let mut status = ClientDoctorStatus {
+        skill_path: skill.to_string_lossy().into_owned(),
+        skill_installed: false,
+        skill_up_to_date: false,
         client,
         mcp_path: mcp_path_str,
         mcp_file_exists: mcp_path.exists(),
@@ -1667,6 +1803,16 @@ fn inspect_client_doctor(
         }
     }
 
+    match skill_contents(&skill) {
+        Ok(Some(contents)) => {
+            status.skill_installed = is_run_in_pine_skill(&contents);
+            status.skill_up_to_date = contents == RUN_IN_PINE_SKILL_MD;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            status.error.get_or_insert(error);
+        }
+    }
     status
 }
 
@@ -1687,9 +1833,11 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<DoctorReport, String> {
         .map(|client| inspect_client_doctor(client, scope, &home, &project_dir))
         .collect();
 
-    let any_mcp = clients.iter().any(|c| c.mcp_configured);
+    let any_configured = clients
+        .iter()
+        .any(|c| c.mcp_configured || c.skill_installed);
     let any_error = clients.iter().any(|c| c.error.is_some());
-    let ok = binary.found && hub.reachable && any_mcp && !any_error;
+    let ok = binary.found && any_configured && !any_error;
 
     Ok(DoctorReport {
         ok,
@@ -1787,11 +1935,7 @@ pub async fn execute_doctor(args: &DoctorArgs) -> Result<(), String> {
             report.hub.workspace.as_deref().unwrap_or("-")
         );
     } else {
-        println!(
-            "  [warn]    hub: {} not reachable ({}) — start `pine` or `pine --headless`",
-            report.hub.url,
-            report.hub.error.as_deref().unwrap_or("connection refused")
-        );
+        println!("  [info]    hub: standby (auto-launches on pine call)");
     }
 
     println!("  Clients:");
@@ -1814,6 +1958,17 @@ pub async fn execute_doctor(args: &DoctorArgs) -> Result<(), String> {
             c.client.as_str(),
             c.mcp_path,
             cmd_info
+        );
+        let skill_tag = if c.skill_up_to_date {
+            "ok"
+        } else if c.skill_installed {
+            "stale"
+        } else {
+            "missing"
+        };
+        println!(
+            "    [{skill_tag:<7}] {:<11} {}",
+            "run-in-pine", c.skill_path
         );
         if let Some(hooks_path) = &c.hooks_path {
             let pre = c.pre_tool_use_hook.unwrap_or(false);
@@ -1867,6 +2022,7 @@ mod tests {
 
     fn base_setup(home: &Path, project: &Path) -> SetupArgs {
         SetupArgs {
+            mode: Some(SetupMode::Full),
             agent: "all".to_string(),
             scope: "user".to_string(),
             hooks: false,
@@ -1907,7 +2063,7 @@ mod tests {
         }
 
         let default_args = TestParser::try_parse_from(["pine"]).unwrap();
-        assert!(default_args.setup.hooks_enabled());
+        assert!(!default_args.setup.hooks_enabled());
 
         let explicit_hooks = TestParser::try_parse_from(["pine", "--hooks"]).unwrap();
         assert!(explicit_hooks.setup.hooks_enabled());
@@ -2019,12 +2175,12 @@ approval_policy = "on-request"
         let first = run_setup(&args).unwrap();
         assert!(first.ok);
         assert_eq!(first.selected_clients.len(), 5);
-        assert!(
-            first
-                .changes
-                .iter()
-                .all(|c| c.action == FileChangeKind::Updated)
-        );
+        assert!(first.changes.iter().all(|c| c.action
+            == if c.kind == "skill" {
+                FileChangeKind::Created
+            } else {
+                FileChangeKind::Updated
+            }));
 
         // Claude MCP & existing keys preserved
         let claude_json: Value =
@@ -2223,12 +2379,12 @@ approval_policy = "on-request"
 
         // Second uninstall is Unchanged
         let second = run_uninstall(&real_uninstall).unwrap();
-        assert!(
-            second
-                .changes
-                .iter()
-                .all(|c| c.action == FileChangeKind::Unchanged)
-        );
+        assert!(second.changes.iter().all(|c| c.action
+            == if c.kind == "skill" {
+                FileChangeKind::NotFound
+            } else {
+                FileChangeKind::Unchanged
+            }));
     }
 
     #[tokio::test]

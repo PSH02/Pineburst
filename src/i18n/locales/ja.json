@@ -1,4 +1,17 @@
 {
+  "focus": {
+    "open": "このジョブにフォーカス",
+    "clear": "ジョブのフォーカスを解除",
+    "label": "フォーカス: {{worker}} · {{branch}}",
+    "workspace": "ワークスペース"
+  },
+  "review": {
+    "add": "レビュー",
+    "comment": "レビューコメントを入力",
+    "open": "レビュー · 未解決",
+    "count": "レビュー ({{count}})",
+    "empty": "未解決のレビューはありません"
+  },
   "worktree": {
     "verifyFailed": "反映後の検証に失敗",
     "land": "反映",
@@ -123,6 +136,15 @@
     "emptyHint": "エージェントが文脈に応じた操作レバーやフォームをここに表示します。"
   },
   "board": {
+    "highlights": "ハイライト",
+    "allEvents": "すべて",
+    "mentions": "メンション",
+    "viewLog": "ログを表示",
+    "showMore": "もっと見る",
+    "showLess": "折りたたむ",
+    "showVerifyOutput": "検証ログを表示",
+    "jobRunning": "実行中",
+    "jobVerifying": "検証中",
     "title": "Board",
     "placeholder": "メッセージを投稿、または @worker-id で指示...",
     "attachFile": "現在のファイルを添付",
@@ -178,6 +200,11 @@
     "defaultHint": "コード、Diff、Stream 出力、Q&A を @path:line と構造化ヘッダー付きでコピーします。"
   },
   "settings": {
+    "onDemandTitle": "オンデマンドスキル（推奨）",
+    "onDemandHint": "スキルをインストールし、Pineburst を使うときに明示的に呼び出します。",
+    "alwaysOnTitle": "常時接続モード (--mode full)",
+    "alwaysOnHint": "MCP と Pulse フックを登録し、作業をリアルタイムで監視します。",
+    "onDemandExample": "/run-in-pine 最新の変更をレビューして",
     "title": "設定",
     "appearance": "外観",
     "language": "言語",
@@ -188,7 +215,7 @@
     "agentInstallTitle": "エージェント自然言語インストール",
     "agentInstallHint": "このプロンプトを Claude Code、Codex、Cursor、OpenCode、または Antigravity に貼り付けると、pine のインストール、MCP 登録、/pulse フック設定を自動で実行します。",
     "agentInstallPromptLabel": "自然言語プロンプト",
-    "agentInstallPrompt": "このリポジトリで Pineburst をインストールしてください（未取得の場合は先に Pineburst をクローンしてください）。skills/install-pineburst/SKILL.md を読むか ./scripts/install.sh --agent auto を実行して、使用中のコーディングエージェントに MCP サーバーと /pulse フックを登録し、pine doctor で正常動作を検証してください。",
+    "agentInstallPrompt": "./scripts/install.sh --agent auto で Pineburst をインストールし、pine doctor でオンデマンドスキルを確認してください。",
     "agentInstallCliLabel": "ワンコマンド CLI セットアップ",
     "agentInstallVerifyLabel": "検証とアンインストール"
   },

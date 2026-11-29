@@ -50,12 +50,12 @@ Pineburst는 Claude Code, Codex, Cursor, OpenCode, Antigravity 같은 AI 코딩 
 
 ### 한국어 프롬프트
 ```text
-이 저장소에서 Pineburst를 설치해 줘(저장소가 없다면 먼저 Pineburst를 클론해 줘). skills/install-pineburst/SKILL.md를 읽거나 ./scripts/install.sh --agent auto를 실행해 내 코딩 에이전트에 MCP 서버와 /pulse 훅을 등록하고, pine doctor로 정상 동작을 검증해 줘.
+이 저장소에서 Pineburst를 설치해 줘(저장소가 없다면 먼저 Pineburst를 클론해 줘). skills/install-pineburst/SKILL.md를 읽거나 ./scripts/install.sh --agent auto를 실행해 내 코딩 에이전트에 run-in-pine 스킬을 설치하고, pine doctor로 정상 동작을 검증해 줘.
 ```
 
 ### English Prompt
 ```text
-Install Pineburst in this repository (or clone Pineburst first if needed): read skills/install-pineburst/SKILL.md or run ./scripts/install.sh --agent auto, register the MCP server and /pulse hooks for my coding agent, and verify everything passes with pine doctor.
+Install Pineburst in this repository (or clone Pineburst first if needed): read skills/install-pineburst/SKILL.md or run ./scripts/install.sh --agent auto, install the run-in-pine skill for my coding agent, and verify everything passes with pine doctor.
 ```
 
 > 앱 내 상단 **Presets & Hooks** 모달의 `Hooks & MCP` 탭에서도 이 자연어 프롬프트와 CLI 명령을 원클릭으로 복사할 수 있습니다.
@@ -69,7 +69,7 @@ Install Pineburst in this repository (or clone Pineburst first if needed): read 
 - Node.js & `pnpm`
 
 ### 1. 원커맨드 설치 스크립트 (`./scripts/install.sh`)
-프론트엔드 빌드(`pnpm build`), Rust 릴리스 바이너리(`pine`) 빌드·설치(`~/.local/bin/pine`), MCP 및 Pulse 훅 등록, `pine doctor` 검증까지 한 번에 수행합니다.
+프론트엔드 빌드(`pnpm build`), Rust 릴리스 바이너리(`pine`) 빌드·설치(`~/.local/bin/pine`), `run-in-pine` 스킬 설치와 `pine doctor` 진단을 수행합니다.
 
 ```bash
 ./scripts/install.sh
@@ -78,7 +78,8 @@ Install Pineburst in this repository (or clone Pineburst first if needed): read 
 주요 옵션:
 - `--agent <auto|all|claude-code|codex|cursor|opencode|antigravity>`: 설정 대상 에이전트 지정 (기본값: `auto`)
 - `--scope <user|project>`: 전역 사용자 설정(`user`, 기본값) 또는 현재 프로젝트 로컬 설정(`project`) 선택
-- `--no-hooks`: `/pulse` 훅 등록 생략 (MCP만 등록)
+- `--mode skill-only|full`: 온디맨드 스킬(기본값) 또는 상시 MCP와 Pulse 훅
+- `--no-hooks`: Full 모드에서 Pulse 훅 등록 생략
 - `--prefix <dir>`: 바이너리 설치 경로 지정 (기본값: `$HOME/.local/bin`)
 - `--debug`: 릴리스 대신 디버그 바이너리 빌드
 - `--skip-build`: 빌드 생략 후 기존 바이너리로 설치/설정 진행
@@ -89,8 +90,11 @@ Install Pineburst in this repository (or clone Pineburst first if needed): read 
 바이너리가 설치된 뒤 언제든 클라이언트별 설정을 안전하게 병합·진단·제거할 수 있습니다(기존 다른 MCP 서버나 훅·TOML 섹션은 보존됩니다).
 
 ```bash
-# 감지된 에이전트(또는 특정 에이전트)에 MCP + Pulse 훅 등록
-pine setup --agent auto --hooks
+# 기본 온디맨드 스킬 설치
+pine setup --agent auto
+
+# 상시 MCP + Pulse 훅 + 스킬 설치
+pine setup --agent auto --mode full
 
 # 변경 예정 파일 미리 보기 (JSON)
 pine setup --agent claude-code --scope project --dry-run --json
@@ -98,11 +102,13 @@ pine setup --agent claude-code --scope project --dry-run --json
 # 설치 상태, 바이너리 경로, 허브 헬스, 클라이언트 등록 현황 진단
 pine doctor
 
-# Pineburst MCP 및 /pulse 훅만 깔끔하게 제거
+# Pineburst 스킬, MCP 및 Pulse 훅 제거
 pine uninstall --agent auto
 ```
 
-지원 클라이언트(`--agent`):
+기존 Full 설치를 온디맨드로 전환하려면 같은 범위에서 먼저 `pine uninstall --agent auto`를 실행하고 `pine setup --agent auto`로 스킬을 다시 설치합니다. `pine doctor`의 Hub standby 표시는 정상입니다.
+
+Full 모드의 클라이언트별 등록 경로:
 | 에이전트 | User Scope 설정 경로 | Project Scope 설정 경로 | 등록 방식 |
 | :--- | :--- | :--- | :--- |
 | `claude-code` | `~/.claude.json`, `~/.claude/settings.json` | `.mcp.json`, `.claude/settings.local.json` | `mcpServers.pineburst` + `PreToolUse`/`PostToolUse` `/pulse` 훅 |
@@ -111,7 +117,20 @@ pine uninstall --agent auto
 | `opencode` | `~/.config/opencode/opencode.json` | `opencode.json` | `mcp.pineburst` (`type: "local"`) |
 | `antigravity` | `~/.gemini/antigravity/mcp_config.json` | `.gemini/antigravity/mcp_config.json` | `mcpServers.pineburst` |
 
-### 3. 실행 및 개발 모드
+### 3. 온디맨드 실행
+
+에이전트에게 `/run-in-pine` 또는 “pine에서 실행해 줘”라고 요청합니다. CLI도 같은 Hub를 필요할 때 시작합니다. 창 없이 실행하려면 각 명령에 `--headless`를 붙입니다.
+
+```bash
+pine protocol --goal "변경 영향 확인" --task-type feature
+pine tools --json
+pine call pine_brief '{"task":"변경 영향 확인"}'
+pine call pine_review_pull '{"status":"open"}'
+```
+
+긴 JSON 인자는 `pine call <tool> --stdin`으로 전달합니다. Board의 Highlights에는 의사결정과 작업 결과가, All에는 내부 이벤트까지 표시됩니다. 작업 카드에서 코드와 로그를 함께 열 수 있습니다.
+
+### 4. 실행 및 개발 모드
 ```bash
 # 데스크톱 워크벤치(Tauri GUI + 로컬 허브) 실행
 pine

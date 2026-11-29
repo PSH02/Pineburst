@@ -431,6 +431,7 @@ fn leases_conflict(existing: LeaseMode, requested: LeaseMode) -> bool {
 }
 
 pub fn claim_resource(state: &HubState, req: ClaimRequest) -> ClaimResponse {
+    let _claims = state.lease_claims.lock().unwrap();
     let now = Utc::now();
     reap_expired_leases(state);
 

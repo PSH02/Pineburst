@@ -33,6 +33,7 @@ import {
   GitBranch,
   GitCompare,
   MessageSquareText,
+  MessageSquarePlus,
   Radio,
   Sparkles,
 } from "lucide-react";
@@ -40,6 +41,8 @@ import { useTranslation } from "../i18n";
 import type {
   AgentSession,
   CodeLocation,
+  CreateReviewRequest,
+  ReviewItem,
   FilePayload,
   InlineNote,
   LineDiff,
@@ -70,6 +73,9 @@ interface CodeViewerProps {
   agents?: AgentSession[];
   theme?: ThemeMode;
   onQuickAsk?: (ctx: QaContext) => void;
+  reviews?: ReviewItem[];
+  focusedJobId?: string | null;
+  onCreateReview?: (request: CreateReviewRequest) => Promise<ReviewItem>;
 }
 
 interface OverlayPayload {
@@ -82,6 +88,8 @@ interface OverlayPayload {
   readingLabel: string;
   editingLabel: string;
   agentStatusById: Record<string, string>;
+  reviews: ReviewItem[];
+  reviewLabel: string;
 }
 
 interface SelectionOverlay {
@@ -90,6 +98,7 @@ interface SelectionOverlay {
   endLine: number;
   top: number;
   left: number;
+  below: number;
 }
 
 const widgetRoots = new WeakMap<HTMLElement, Root>();
@@ -356,12 +365,12 @@ class PulsePillWidget extends WidgetType {
 }
 
 class DeletedOldTextWidget extends WidgetType {
-  constructor(readonly oldText: string) {
+  constructor(readonly oldText: string, readonly line: number) {
     super();
   }
 
   eq(other: DeletedOldTextWidget): boolean {
-    return this.oldText === other.oldText;
+    return this.oldText === other.oldText && this.line === other.line;
   }
 
   toDOM(): HTMLElement {
@@ -374,12 +383,81 @@ class DeletedOldTextWidget extends WidgetType {
         ? `${this.oldText.slice(0, 48).replace(/\s+/g, " ")}…`
         : this.oldText.replace(/\s+/g, " ");
     badge.textContent = `- ${preview}`;
+    badge.dataset.reviewLine = String(this.line);
+    badge.classList.add("select-text");
     return badge;
   }
 
   ignoreEvent(): boolean {
     return true;
   }
+}
+
+class ReviewCommentWidget extends WidgetType {
+  constructor(readonly review: ReviewItem, readonly label: string) {
+    super();
+  }
+
+  eq(other: ReviewCommentWidget) {
+    return this.review.id === other.review.id && this.label === other.label
+      && this.review.comment === other.review.comment;
+  }
+
+  toDOM() {
+    const row = document.createElement("div");
+    row.className = "mx-2 my-1 flex items-baseline gap-2 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-2 py-1 text-[11px]";
+    const badge = document.createElement("span");
+    badge.className = "shrink-0 font-medium text-[var(--pb-accent)]";
+    badge.textContent = this.label;
+    const comment = document.createElement("span");
+    comment.className = "min-w-0 whitespace-pre-wrap break-words text-[var(--pb-text)]";
+    comment.textContent = this.review.comment;
+    row.append(badge, comment);
+    return row;
+  }
+}
+
+function ReviewPopover({ selection, onClose, onSubmit }: {
+  selection: SelectionOverlay;
+  onClose: () => void;
+  onSubmit: (comment: string) => Promise<ReviewItem>;
+}) {
+  const { t } = useTranslation();
+  const [comment, setComment] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  return (
+    <form className="absolute z-30 w-72 rounded-xl border border-[var(--pb-border-strong)] bg-[var(--pb-elevated)] p-2 shadow-[var(--pb-shadow-md)]"
+      style={{ top: selection.below, left: selection.left }}
+      onMouseDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          onClose();
+        }
+      }}
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (!comment.trim() || busy) return;
+        setBusy(true);
+        setError(null);
+        try { await onSubmit(comment.trim()); onClose(); }
+        catch (error) { setError(String(error)); }
+        finally { setBusy(false); }
+      }}>
+      <div className="flex items-center gap-1.5">
+        <input autoFocus value={comment} onChange={(event) => setComment(event.target.value)}
+          aria-label={t("review.comment")} placeholder={t("review.comment")}
+          className="min-w-0 flex-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface)] px-2 py-1 text-xs outline-none focus:border-[var(--pb-accent)]" />
+        <button type="submit" disabled={busy || !comment.trim()}
+          className="rounded-md bg-[var(--pb-accent-soft)] px-2 py-1 text-xs text-[var(--pb-accent)] disabled:opacity-50">
+          {t("common.save")}
+        </button>
+      </div>
+      {error && <p role="alert" className="mt-1 break-words text-xs text-[var(--pb-danger)]">{error}</p>}
+    </form>
+  );
 }
 
 class DiffGutterMarker extends GutterMarker {
@@ -424,6 +502,16 @@ function buildDecorations(state: EditorState, payload: OverlayPayload): Decorati
   const doc = state.doc;
   const maxLines = doc.lines;
   const items: Array<{ from: number; to: number; deco: Decoration }> = [];
+
+  for (const review of payload.reviews) {
+    const line = doc.line(clampLine(review.start_line, maxLines));
+    items.push({
+      from: line.from, to: line.from,
+      deco: Decoration.widget({
+        widget: new ReviewCommentWidget(review, payload.reviewLabel), block: true, side: -1,
+      }),
+    });
+  }
 
   // 1. Inline notes
   for (const note of payload.notes) {
@@ -485,7 +573,7 @@ function buildDecorations(state: EditorState, payload: OverlayPayload): Decorati
         from: line.to,
         to: line.to,
         deco: Decoration.widget({
-          widget: new DeletedOldTextWidget(diff.old_text),
+          widget: new DeletedOldTextWidget(diff.old_text, diff.line),
           side: 2,
         }),
       });
@@ -590,6 +678,9 @@ export function CodeViewer({
   agents = [],
   theme = "dark",
   onQuickAsk,
+  reviews,
+  focusedJobId,
+  onCreateReview,
 }: CodeViewerProps) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -603,8 +694,16 @@ export function CodeViewer({
 
   const [selectionOverlay, setSelectionOverlay] =
     useState<SelectionOverlay | null>(null);
+  const [reviewSelection, setReviewSelection] = useState<SelectionOverlay | null>(null);
 
   const activePath = file?.path ?? location?.path ?? "";
+  const worktreePath = file?.worktree_path ?? null;
+  const branchName = file?.branch_name ?? null;
+  const fileReviews = useMemo(() => (reviews ?? []).filter((review) =>
+    review.status === "open" && review.path === file?.path &&
+    (review.worktree_path ?? null) === worktreePath &&
+    (!review.branch_name || !branchName || review.branch_name === branchName)
+  ), [reviews, file?.path, worktreePath, branchName]);
   const isMac =
     typeof navigator !== "undefined" &&
     /Mac|iPhone|iPad/.test(navigator.platform);
@@ -694,14 +793,20 @@ export function CodeViewer({
         setSelectionOverlay(null);
         return;
       }
-      const info = getSelectionInfo(view);
-      if (!info) {
-        setSelectionOverlay(null);
-        return;
-      }
-      const coords = view.coordsAtPos(info.from);
+      const native = window.getSelection();
+      const deleted = native?.anchorNode?.parentElement?.closest<HTMLElement>("[data-review-line]");
+      const selectedDeletion = deleted && view.dom.contains(deleted) && native?.focusNode &&
+        deleted.contains(native.focusNode) && native.toString().trim() && native.rangeCount > 0
+        ? { text: native.toString(), line: Number(deleted.dataset.reviewLine), rect: native.getRangeAt(0).getBoundingClientRect() }
+        : null;
+      const code = getSelectionInfo(view);
+      const info = selectedDeletion
+        ? { text: selectedDeletion.text, startLine: selectedDeletion.line, endLine: selectedDeletion.line }
+        : code;
+      const coords = selectedDeletion?.rect ?? (code ? view.coordsAtPos(code.from) : null);
+      const endCoords = selectedDeletion?.rect ?? (code ? view.coordsAtPos(code.to, -1) : null);
       const wrapRect = editorWrapRef.current.getBoundingClientRect();
-      if (!coords || wrapRect.width === 0 || wrapRect.height === 0) {
+      if (!info || !coords || wrapRect.width === 0 || wrapRect.height === 0) {
         setSelectionOverlay(null);
         return;
       }
@@ -715,7 +820,7 @@ export function CodeViewer({
             );
       const left = Math.min(
         Math.max(10, coords.left - wrapRect.left),
-        Math.max(10, wrapRect.width - 310),
+        Math.max(10, wrapRect.width - 360),
       );
       setSelectionOverlay({
         text: info.text,
@@ -723,6 +828,7 @@ export function CodeViewer({
         endLine: info.endLine,
         top,
         left,
+        below: Math.max(8, Math.min(wrapRect.height - 46, (endCoords ?? coords).bottom - wrapRect.top + 8)),
       });
     },
     [getSelectionInfo],
@@ -908,7 +1014,8 @@ export function CodeViewer({
   // Clear floating selection pill when switching files
   useEffect(() => {
     setSelectionOverlay(null);
-  }, [activePath]);
+    setReviewSelection(null);
+  }, [activePath, worktreePath, branchName]);
 
   // Initialize CodeMirror 6 instance once when editor container mounts
   useEffect(() => {
@@ -1092,6 +1199,8 @@ export function CodeViewer({
       readingLabel: t("hub.statusReading"),
       editingLabel: t("hub.statusEditing"),
       agentStatusById,
+      reviews: fileReviews,
+      reviewLabel: t("review.open"),
     };
 
     view.dispatch({
@@ -1113,6 +1222,7 @@ export function CodeViewer({
     fileNotes,
     fileDiffs,
     agentStatusById,
+    fileReviews,
     t,
   ]);
 
@@ -1298,7 +1408,7 @@ export function CodeViewer({
         >
           <div ref={containerRef} className="pine-cm-wrapper h-full w-full" />
 
-          {selectionOverlay && (
+          {selectionOverlay && !reviewSelection && (
             <div
               role="toolbar"
               aria-label={t("code.title")}
@@ -1344,7 +1454,28 @@ export function CodeViewer({
                   {copyShortcutHint}
                 </kbd>
               </button>
+              {onCreateReview && (
+                <button type="button" onClick={() => setReviewSelection(selectionOverlay)}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--pb-accent)] hover:bg-[var(--pb-hover)]">
+                  <MessageSquarePlus className="h-3 w-3" /> {t("review.add")}
+                </button>
+              )}
             </div>
+          )}
+          {reviewSelection && onCreateReview && (
+            <ReviewPopover selection={reviewSelection}
+              onClose={() => { setReviewSelection(null); setSelectionOverlay(null); }}
+              onSubmit={(comment) => onCreateReview({
+                path: file.path,
+                start_line: reviewSelection.startLine,
+                end_line: reviewSelection.endLine,
+                snippet: reviewSelection.text,
+                comment,
+                branch_name: branchName,
+                worktree_path: worktreePath,
+                job_id: focusedJobId ?? null,
+              })}
+            />
           )}
         </div>
       ) : (

@@ -12,6 +12,7 @@ import {
   pinProject as apiPinProject,
   pinQaEntry as apiPinQaEntry,
   postBoardMessage,
+  createReview,
   releaseLease as apiReleaseLease,
   removeWorker,
   rerunWorkerVerify,
@@ -29,6 +30,8 @@ import type {
   ApprovalDecision,
   AskRequest,
   BoardMessage,
+  CreateReviewRequest,
+  ReviewItem,
   BoardPostRequest,
   BranchGraph,
   BurstWidget,
@@ -137,6 +140,8 @@ export interface HubStoreState {
   burstCollapsed: boolean;
   burstManuallyCollapsed: boolean;
   board: BoardMessage[];
+  reviews: ReviewItem[];
+  focusedJobId: string | null;
   trajectory: TrajectoryEvent[];
   replayEvent: TrajectoryEvent | null;
   workerPool: WorkerPoolSnapshot;
@@ -191,6 +196,8 @@ const initialState: HubStoreState = {
   burstCollapsed: true,
   burstManuallyCollapsed: false,
   board: [],
+  reviews: [],
+  focusedJobId: null,
   trajectory: [],
   replayEvent: null,
   workerPool: DEFAULT_WORKER_POOL,
@@ -349,6 +356,26 @@ function sortAndCapWorkerJobs(jobs: WorkerJob[]): WorkerJob[] {
     .slice(0, 100);
 }
 
+function jobStream(job: WorkerJob): string | null {
+  return (job.status === "failed"
+    ? job.verify_stream_id ?? job.stream_run_id
+    : job.stream_run_id ?? job.verify_stream_id) ?? null;
+}
+
+function jobPath(job: WorkerJob): string | null {
+  return job.changed_files[0] ?? job.related_path ?? null;
+}
+
+function openJobFile(job: WorkerJob) {
+  const path = jobPath(job);
+  if (path) hubActions.jumpToLocation({
+    path,
+    agent_id: job.worktree_path ? undefined : "hub",
+    worktree_path: job.land_status === "landed" || job.land_status === "discarded" ? undefined : job.worktree_path ?? undefined,
+    branch_name: job.branch_name ?? undefined,
+  });
+}
+
 function upsertWorkerJob(jobs: WorkerJob[], incoming: WorkerJob): WorkerJob[] {
   const idx = jobs.findIndex((j) => j.job_id === incoming.job_id);
   const next =
@@ -433,7 +460,9 @@ function applySnapshot(snap: HubStateSnapshot): void {
       activeStreamId: workspaceChanged
         ? (snap.streams[0]?.run_id ?? null)
         : (prev.activeStreamId ?? snap.streams[0]?.run_id ?? null),
-      board: (snap.board ?? []).slice(-500),
+      board: snap.board ?? [],
+      reviews: snap.reviews ?? [],
+      focusedJobId: workspaceChanged ? null : prev.focusedJobId,
       trajectory: (snap.trajectory ?? []).slice(-1000),
       workerPool: normalizeWorkerPool(snap.worker_pool),
       qaHistory: snap.qa_history ?? [],
@@ -484,7 +513,7 @@ function applyEvent(event: HubEvent): void {
 
       setStore((prev) => {
         shouldFollow =
-          prev.followMode === "follow" &&
+          prev.focusedJobId === null && prev.followMode === "follow" &&
           (prev.selectedAgentId === null ||
             prev.selectedAgentId === location.agent_id);
 
@@ -642,7 +671,7 @@ function applyEvent(event: HubEvent): void {
         connected: true,
         activeBranch: event.payload,
         centerMode:
-          prev.followMode === "follow" && prev.centerMode === "code"
+          prev.focusedJobId === null && prev.followMode === "follow" && prev.centerMode === "code"
             ? "branch"
             : prev.centerMode,
       }));
@@ -684,13 +713,18 @@ function applyEvent(event: HubEvent): void {
       break;
 
     case "stream_started":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        streams: upsertStreamRun(prev.streams, event.payload),
-        activeStreamId: event.payload.run_id,
-        streamDrawerOpen: true,
-      }));
+      setStore((prev) => {
+        const focused = prev.workerPool.jobs.find((job) => job.job_id === prev.focusedJobId);
+        const worker = focused && prev.workerPool.workers.find((worker) => worker.id === focused.worker_id);
+        const show = !focused || event.payload.label === `Land · ${worker?.display_name ?? focused.worker_id}`;
+        return {
+          ...prev,
+          connected: true,
+          streams: upsertStreamRun(prev.streams, event.payload),
+          activeStreamId: show ? event.payload.run_id : prev.activeStreamId,
+          streamDrawerOpen: show || prev.streamDrawerOpen,
+        };
+      });
       break;
 
     case "stream_chunk":
@@ -723,16 +757,18 @@ function applyEvent(event: HubEvent): void {
       break;
 
     case "board_posted":
+    case "board_message_updated":
       setStore((prev) => {
-        if (prev.board.some((m) => m.id === event.payload.id)) {
-          return { ...prev, connected: true };
-        }
-        return {
-          ...prev,
-          connected: true,
-          board: [...prev.board, event.payload].slice(-500),
-        };
+        const index = prev.board.findIndex((item) => item.id === event.payload.id);
+        const board = index < 0
+          ? [...prev.board, event.payload]
+          : prev.board.map((item, i) => i === index ? event.payload : item);
+        return { ...prev, connected: true, board };
       });
+      break;
+
+    case "reviews_updated":
+      setStore((prev) => ({ ...prev, reviews: event.payload }));
       break;
 
     case "trajectory_recorded":
@@ -764,16 +800,25 @@ function applyEvent(event: HubEvent): void {
       }));
       break;
 
-    case "worker_job_updated":
+    case "worker_job_updated": {
+      const job = event.payload;
+      const previous = storeState.workerPool.jobs.find((item) => item.job_id === job.job_id);
+      const focused = storeState.focusedJobId === job.job_id;
+      const streamChanged = !previous || jobStream(previous) !== jobStream(job);
       setStore((prev) => ({
         ...prev,
         connected: true,
+        activeStreamId: focused && streamChanged ? (jobStream(job) ?? prev.activeStreamId) : prev.activeStreamId,
         workerPool: {
           ...prev.workerPool,
-          jobs: upsertWorkerJob(prev.workerPool.jobs, event.payload),
+          jobs: upsertWorkerJob(prev.workerPool.jobs, job),
         },
       }));
+      if (focused && (jobPath(job) !== (previous && jobPath(previous)) || job.land_status !== previous?.land_status)) {
+        openJobFile(job);
+      }
       break;
+    }
 
     case "ask_started":
       setStore((prev) => ({
@@ -816,6 +861,8 @@ function applyEvent(event: HubEvent): void {
         ...prev,
         connected: true,
         workspaceRoot: event.payload.workspace_root,
+        focusedJobId: null,
+        reviews: [],
         activeFile:
           prev.workspaceRoot !== event.payload.workspace_root
             ? null
@@ -918,6 +965,33 @@ export const hubActions = {
     setStore((prev) => ({ ...prev, centerMode }));
   },
 
+  focusJob(jobId: string | null) {
+    if (jobId === null) {
+      setStore((prev) => ({ ...prev, focusedJobId: null }));
+      return;
+    }
+    const job = storeState.workerPool.jobs.find((item) => item.job_id === jobId);
+    if (!job) return;
+    const runId = jobStream(job);
+    setStore((prev) => ({
+      ...prev,
+      focusedJobId: jobId,
+      replayEvent: null,
+      activeStreamId: runId,
+      streamDrawerOpen: runId !== null || prev.streamDrawerOpen,
+    }));
+    openJobFile(job);
+  },
+
+  async addReview(request: CreateReviewRequest): Promise<ReviewItem> {
+    const workspace = storeState.workspaceRoot;
+    const item = await createReview(request);
+    setStore((prev) => prev.workspaceRoot === workspace && !prev.reviews.some((review) => review.id === item.id)
+      ? { ...prev, reviews: [...prev.reviews, item] }
+      : prev);
+    return item;
+  },
+
   setActiveStreamId(runId: string | null) {
     setStore((prev) => ({ ...prev, activeStreamId: runId }));
   },
@@ -993,7 +1067,7 @@ export const hubActions = {
       }
       return {
         ...prev,
-        board: [...prev.board, created].slice(-500),
+        board: [...prev.board, created],
       };
     });
     return created;

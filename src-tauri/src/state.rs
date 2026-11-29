@@ -64,6 +64,7 @@ pub struct HubState {
     pub active_branch: RwLock<Option<BranchGraph>>,
     pub board: RwLock<Vec<BoardMessage>>,
     pub board_seq: AtomicU64,
+    pub(crate) reviews: RwLock<Result<Vec<crate::models::ReviewItem>, String>>,
     pub trajectory: RwLock<Vec<TrajectoryEvent>>,
     pub trajectory_seq: AtomicU64,
     pub workers: DashMap<String, WorkerView>,
@@ -73,6 +74,7 @@ pub struct HubState {
     pub catalog: RwLock<Option<CatalogSnapshot>>,
     pub tidy_plans: DashMap<String, TidyPlan>,
     pub leases: DashMap<String, ResourceLease>,
+    pub(crate) lease_claims: std::sync::Mutex<()>,
     pub pending_approvals: DashMap<String, PendingApproval>,
     pub approved_once: DashMap<String, ()>,
     pub reconsider_history: DashMap<(String, String), DateTime<Utc>>,
@@ -143,6 +145,7 @@ impl HubState {
             }
         }
         let qa_history = crate::ask::load_qa_history(&workspace_root);
+        let reviews = crate::reviews::load(&workspace_root);
         let mut project_registry = if load_global_registry {
             crate::config::load_project_registry()
         } else {
@@ -209,9 +212,11 @@ impl HubState {
             worker_jobs: DashMap::new(),
             worker_pool_enabled: RwLock::new(pool_enabled),
             qa_history: RwLock::new(qa_history),
+            reviews: RwLock::new(reviews),
             catalog: RwLock::new(None),
             tidy_plans: DashMap::new(),
             leases: DashMap::new(),
+            lease_claims: std::sync::Mutex::new(()),
             pending_approvals: DashMap::new(),
             approved_once: DashMap::new(),
             reconsider_history: DashMap::new(),
@@ -805,6 +810,22 @@ impl HubState {
         msg
     }
 
+    pub fn update_board_message_by_id(
+        &self,
+        id: u64,
+        content: String,
+        metadata: serde_json::Value,
+    ) -> bool {
+        let mut board = self.board.write().expect("board lock poisoned");
+        let Some(message) = board.iter_mut().find(|message| message.id == id) else {
+            return false;
+        };
+        message.content = content;
+        message.metadata = Some(metadata);
+        self.emit(HubEvent::BoardMessageUpdated(message.clone()));
+        true
+    }
+
     pub fn read_board_messages(
         &self,
         reader_agent_id: Option<&str>,
@@ -877,6 +898,9 @@ impl HubState {
     pub fn finish_stream(&self, run_id: &str, status: StreamStatus, exit_code: Option<i32>) {
         let finished_at = Utc::now();
         if let Some(mut run) = self.streams.get_mut(run_id) {
+            if run.status == StreamStatus::Cancelled && status != StreamStatus::Cancelled {
+                return;
+            }
             run.status = status;
             run.exit_code = exit_code;
             run.finished_at = Some(finished_at);
@@ -1042,6 +1066,13 @@ impl HubState {
             widgets,
             streams,
             board,
+            reviews: self
+                .reviews
+                .read()
+                .unwrap()
+                .as_ref()
+                .cloned()
+                .unwrap_or_default(),
             trajectory,
             worker_pool,
             qa_history,
@@ -1110,6 +1141,7 @@ impl HubState {
             .write()
             .expect("active_playbook lock poisoned") = None;
 
+        *self.reviews.write().unwrap() = crate::reviews::load(&canon_new);
         let reloaded_qa = crate::ask::load_qa_history(&canon_new);
         *self.qa_history.write().expect("qa_history lock poisoned") = reloaded_qa;
 
@@ -1168,11 +1200,14 @@ impl HubState {
         let current_root = self.workspace_root();
         let current_canon = current_root.canonicalize().unwrap_or(current_root);
         let root_differs = current_canon != norm_root;
-        let zero_non_idle_agents = !self
-            .agents
-            .iter()
-            .any(|a| a.status != AgentStatus::Idle);
-        let should_auto_focus = root_differs && zero_non_idle_agents;
+        let zero_non_idle_agents = !self.agents.iter().any(|a| a.status != AgentStatus::Idle);
+        let has_active_jobs = self.worker_jobs.iter().any(|job| {
+            matches!(
+                job.status,
+                crate::models::WorkerJobStatus::Running | crate::models::WorkerJobStatus::Verifying
+            )
+        });
+        let should_auto_focus = root_differs && zero_non_idle_agents && !has_active_jobs;
 
         let now = Utc::now();
         let entry = {

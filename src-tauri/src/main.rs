@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use pineburst_lib::cli_bridge::{self, CallArgs, ProtocolArgs, ToolsArgs};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -38,6 +39,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Read the current project's Pineburst orchestration protocol
+    Protocol(ProtocolArgs),
+    /// List live MCP tools and argument schemas
+    Tools(ToolsArgs),
+    /// Call a Pineburst MCP tool once with JSON arguments
+    Call(CallArgs),
     /// Configure Pineburst MCP server and Pulse hooks for AI coding agents
     Setup(pineburst_lib::setup::SetupArgs),
     /// Check pine binary, Hub health, and agent MCP/hook configurations
@@ -74,6 +81,22 @@ fn main() {
         Some(Commands::Uninstall(args)) => {
             if let Err(err) = pineburst_lib::setup::execute_uninstall(&args) {
                 eprintln!("pine uninstall error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some(command) => {
+            let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+            let result = rt.block_on(async {
+                match command {
+                    Commands::Protocol(args) => cli_bridge::protocol(args).await,
+                    Commands::Tools(args) => cli_bridge::tools(args).await,
+                    Commands::Call(args) => cli_bridge::call(args).await,
+                    _ => unreachable!(),
+                }
+            });
+            if let Err(error) = result {
+                eprintln!("{error}");
                 std::process::exit(1);
             }
             return;

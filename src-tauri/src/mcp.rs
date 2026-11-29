@@ -20,6 +20,7 @@ use crate::models::{
     WorkerConfig, WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest, WorktreeLandRequest,
     WorktreePreflightRequest,
 };
+use crate::models::{ResolveReviewsRequest, ReviewQuery};
 use crate::state::HubState;
 use crate::worktree;
 
@@ -54,7 +55,7 @@ fn worktree_tool_result<T: serde::Serialize>(
 
 fn worktree_confirmation_required() -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(
-        "Worktree mutation requires explicit user approval and confirmed: true.",
+        "CONFIRMATION_REQUIRED: Worktree mutation requires explicit user approval and confirmed: true.",
     )])
 }
 
@@ -879,8 +880,43 @@ impl PineburstMcpServer {
     }
 
     #[tool(
+        name = "pine_review_pull",
+        description = "Pull open inline review comments for the current workspace, optionally filtered by path or job."
+    )]
+    async fn pine_review_pull(
+        &self,
+        Parameters(query): Parameters<ReviewQuery>,
+    ) -> Result<CallToolResult, McpError> {
+        match crate::reviews::list(&self.state, query) {
+            Ok(items) => Ok(CallToolResult::success(vec![ContentBlock::json(items)?])),
+            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(error)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_review_resolve",
+        description = "Resolve review comments by ID after applying the requested feedback."
+    )]
+    async fn pine_review_resolve(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(request): Parameters<ResolveReviewsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        match crate::reviews::resolve(
+            &self.state,
+            &request.ids,
+            &agent.id,
+            request.note.as_deref(),
+        ) {
+            Ok(items) => Ok(CallToolResult::success(vec![ContentBlock::json(items)?])),
+            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(error)])),
+        }
+    }
+
+    #[tool(
         name = "pine_board_post",
-        description = "Post a collaboration message to Pineburst's shared multi-agent message board, optionally targeting an agent and referencing a file path."
+        description = "Keep posts concise (1-3 lines: outcome, verification status, next action). Reference files via related_path or pine_open instead of pasting long logs or code blocks. Post a collaboration message to Pineburst's shared multi-agent message board, optionally targeting an agent and referencing a file path."
     )]
     async fn pine_board_post(
         &self,
@@ -1652,6 +1688,27 @@ impl ServerHandler for PineburstMcpServer {
         self.ensure_agent_session(&context, Some(&request.client_info));
         self.maybe_register_project_from_context(&context, None)
             .await;
+        if request.client_info.name == "pine-cli" {
+            let (_, cwd) = Self::extract_headers(&context);
+            let allow_tmp = std::env::var("PINEBURST_ALLOW_TMP_PROJECTS")
+                .is_ok_and(|value| value.trim() == "1");
+            let requested_root = cwd.as_deref().and_then(|path| {
+                crate::worktree::normalize_project_root_with_opts(Path::new(path), allow_tmp)
+            });
+            let active_root = self.state.workspace_root();
+            if let Some(root) = requested_root
+                .filter(|root| *root != active_root.canonicalize().unwrap_or(active_root.clone()))
+            {
+                return Err(McpError::invalid_request(
+                    format!(
+                        "Pineburst is active in {}. Select the project {} before using the CLI.",
+                        active_root.display(),
+                        root.display()
+                    ),
+                    None,
+                ));
+            }
+        }
         self.negotiate_initialize(&request)
     }
 

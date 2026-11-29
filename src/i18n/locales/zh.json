@@ -1,4 +1,17 @@
 {
+  "focus": {
+    "open": "聚焦此任务",
+    "clear": "取消任务聚焦",
+    "label": "聚焦: {{worker}} · {{branch}}",
+    "workspace": "工作区"
+  },
+  "review": {
+    "add": "审查",
+    "comment": "输入审查意见",
+    "open": "审查 · 未解决",
+    "count": "审查 ({{count}})",
+    "empty": "没有未解决的审查意见"
+  },
   "worktree": {
     "verifyFailed": "合入后验证失败",
     "land": "合入",
@@ -123,6 +136,15 @@
     "emptyHint": "智能体可在此呈现上下文相关的验证按钮与表单。"
   },
   "board": {
+    "highlights": "重点",
+    "allEvents": "全部",
+    "mentions": "提及",
+    "viewLog": "查看日志",
+    "showMore": "展开",
+    "showLess": "收起",
+    "showVerifyOutput": "查看验证输出",
+    "jobRunning": "运行中",
+    "jobVerifying": "验证中",
     "title": "Board",
     "placeholder": "发送消息或使用 @worker-id 派发任务...",
     "attachFile": "附加当前文件",
@@ -178,6 +200,11 @@
     "defaultHint": "复制代码、Diff、Stream 输出与问答时自动附加 @path:line 与结构化头部。"
   },
   "settings": {
+    "onDemandTitle": "按需技能（推荐）",
+    "onDemandHint": "安装技能，并在需要 Pineburst 时显式调用。",
+    "alwaysOnTitle": "常驻模式 (--mode full)",
+    "alwaysOnHint": "注册 MCP 和 Pulse 钩子以持续观测。",
+    "onDemandExample": "/run-in-pine 审查最近的更改",
     "title": "设置",
     "appearance": "外观主题",
     "language": "界面语言",
@@ -188,7 +215,7 @@
     "agentInstallTitle": "通过智能体自然语言安装",
     "agentInstallHint": "将此提示词粘贴到 Claude Code、Codex、Cursor、OpenCode 或 Antigravity 中，即可自动安装 pine、注册 MCP 并启用 /pulse 钩子。",
     "agentInstallPromptLabel": "自然语言提示词",
-    "agentInstallPrompt": "请在此仓库中安装 Pineburst（如尚未克隆请先克隆 Pineburst 仓库）：阅读 skills/install-pineburst/SKILL.md 或运行 ./scripts/install.sh --agent auto，为当前编程智能体注册 MCP 服务器与 /pulse 钩子，并使用 pine doctor 验证安装状态。",
+    "agentInstallPrompt": "使用 ./scripts/install.sh --agent auto 安装 Pineburst，再用 pine doctor 验证按需技能。",
     "agentInstallCliLabel": "一键 CLI 安装",
     "agentInstallVerifyLabel": "验证与卸载"
   },

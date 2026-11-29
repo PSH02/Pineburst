@@ -11,7 +11,6 @@ import {
 import {
   AlertTriangle,
   ArrowRight,
-  AtSign,
   BellOff,
   BookOpen,
   Check,
@@ -70,6 +69,9 @@ interface BoardFeedProps {
   pendingApprovals?: PendingApproval[];
   proactiveStatus?: ProactiveStatus | null;
   activeFilePath: string | null;
+  focusedJobId?: string | null;
+  onOpenStream?: (runId: string) => void;
+  onFocusJob?: (jobId: string) => void;
   onPostBoard: (req: BoardPostRequest) => Promise<unknown> | void;
   onOpenRelatedPath: (path: string, agentId?: string) => void;
   onResetWorker?: (id: string) => Promise<unknown> | void;
@@ -134,6 +136,9 @@ interface WorkerEvidenceMetadata {
   verifyExitCode: number | null;
   verifyAttempts: number;
   verifyOutput: string | null;
+  status: string | null;
+  streamRunId: string | null;
+  verifyStreamId: string | null;
   worktreePath: string | null;
   branchName: string | null;
   diffStat: DiffStat | null;
@@ -297,6 +302,9 @@ function parseWorkerEvidenceMetadata(
     verifyExitCode: finiteNumber(metadata.verify_exit_code),
     verifyAttempts: finiteNumber(metadata.verify_attempts) ?? 0,
     verifyOutput: nonEmptyString(metadata.verify_output),
+    status: nonEmptyString(metadata.status),
+    streamRunId: nonEmptyString(metadata.stream_run_id),
+    verifyStreamId: nonEmptyString(metadata.verify_stream_id),
     worktreePath: nonEmptyString(metadata.worktree_path),
     branchName: nonEmptyString(metadata.branch_name),
     diffStat: parseDiffStat(metadata.diff_stat),
@@ -626,6 +634,41 @@ function proactiveTriggerLabel(
   }
 }
 
+const HIGHLIGHT_KINDS = new Set([
+  "worker_evidence", "approval_request", "tidy_plan", "worker_exhausted",
+  "worker_disabled", "worktree_landed", "worktree_discarded", "proactive_prompt",
+]);
+
+function isHighlight(message: BoardMessage): boolean {
+  const kind = message.metadata?.kind;
+  return typeof kind !== "string" || HIGHLIGHT_KINDS.has(kind);
+}
+
+function BoardMessageBody({ content, render }: {
+  content: string;
+  render: (text: string) => React.ReactNode;
+}) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
+  const lines = content.split("\n");
+  const chars = Array.from(content);
+  const collapsible = lines.length > 6 || chars.length > 400;
+  const preview = Array.from(lines.slice(0, 6).join("\n")).slice(0, 400).join("");
+  return (
+    <div className="mt-1 pl-[24px]">
+      <p className={`whitespace-pre-wrap break-words text-[12px] leading-relaxed text-[var(--pb-text)] ${collapsible && !expanded ? "line-clamp-6" : ""}`}>
+        {render(collapsible && !expanded ? `${preview}…` : content)}
+      </p>
+      {collapsible && (
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+          className="text-[11px] text-[var(--pb-accent)] hover:underline">
+          {t(expanded ? "board.showLess" : "board.showMore")}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function WorkerEvidenceCard({
   msg,
   evidence,
@@ -634,8 +677,10 @@ function WorkerEvidenceCard({
   onOpenRelatedPath,
   onViewDiff,
   onRerunVerify,
+  onOpenStream,
 }: {
   msg: BoardMessage;
+  onOpenStream?: (runId: string) => void;
   evidence: WorkerEvidenceMetadata;
   busyActionKey: string | null;
   onRunAction: (
@@ -658,7 +703,13 @@ function WorkerEvidenceCard({
   const tierMeta = evidence.tier ? tierBadgeMeta(evidence.tier, t) : null;
   const targetPath = evidence.changedFiles[0] ?? msg.related_path ?? null;
   const canViewDiff = Boolean(targetPath);
-  const canRerunVerify = Boolean(onRerunVerify) && Boolean(evidence.workerId);
+  const inProgress = evidence.status === "running" || evidence.status === "verifying";
+  const canRerunVerify = !inProgress && Boolean(onRerunVerify && evidence.workerId && evidence.verifyCmd);
+  const failed = evidence.status === "failed" || (evidence.verifyRan && !evidence.verified);
+  const logId = failed
+    ? evidence.verifyStreamId ?? evidence.streamRunId
+    : evidence.streamRunId ?? evidence.verifyStreamId;
+  const verifyPreview = Array.from((evidence.verifyOutput ?? "").split("\n").slice(-5).join("\n")).slice(-400).join("");
   const rerunKey = `verify:${msg.id}:${evidence.workerId ?? ""}`;
   const isRerunning = busyActionKey === rerunKey;
 
@@ -678,7 +729,12 @@ function WorkerEvidenceCard({
     <div className="mt-2 ml-[24px] space-y-2 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-elevated)]/75 p-2.5 shadow-[var(--pb-shadow-sm)]">
       {/* Header Badges */}
       <div className="flex flex-wrap items-center gap-1.5">
-        {evidence.verifyRan &&
+        {inProgress && (
+          <span className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5 text-[10px]">
+            {t(evidence.status === "running" ? "board.jobRunning" : "board.jobVerifying")}
+          </span>
+        )}
+        {!inProgress && (evidence.verifyRan || failed) &&
           (evidence.verified ? (
             <span
               title={
@@ -779,9 +835,24 @@ function WorkerEvidenceCard({
             </div>
           )}
           {evidence.verifyOutput && (
-            <pre className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words bg-[var(--pb-subtle)] px-2 py-1.5 font-mono text-[10.5px] leading-relaxed text-[var(--pb-text)]">
-              {evidence.verifyOutput}
-            </pre>
+            <>
+              {failed && (
+                <pre className="whitespace-pre-wrap break-words px-2 py-1.5 font-mono text-[10.5px]">
+                  {verifyPreview}
+                </pre>
+              )}
+              {(!failed || verifyPreview !== evidence.verifyOutput) && (
+                <details className="group/verify px-2 py-1 text-[11px] text-[var(--pb-text-muted)]">
+                  <summary className="cursor-pointer text-[var(--pb-accent)]">
+                    <span className="group-open/verify:hidden">{t(failed ? "board.showMore" : "board.showVerifyOutput")}</span>
+                    <span className="hidden group-open/verify:inline">{t("board.showLess")}</span>
+                  </summary>
+                  <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words text-[var(--pb-text)]">
+                    {evidence.verifyOutput}
+                  </pre>
+                </details>
+              )}
+            </>
           )}
         </div>
       )}
@@ -814,6 +885,13 @@ function WorkerEvidenceCard({
             jobId={evidence.jobId}
             verified={evidence.verifyRan && evidence.verified}
           />
+        )}
+        {logId && onOpenStream && (
+          <button type="button" onClick={() => onOpenStream(logId)}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--pb-border)] px-2 py-0.5 text-[11px] hover:bg-[var(--pb-hover)]">
+            <Terminal className="h-3 w-3" />
+            {t("board.viewLog")}
+          </button>
         )}
         {canViewDiff && targetPath && (
           <button
@@ -879,6 +957,9 @@ export function BoardFeed({
   pendingApprovals = [],
   proactiveStatus = null,
   activeFilePath,
+  focusedJobId,
+  onOpenStream,
+  onFocusJob,
   onPostBoard,
   onOpenRelatedPath,
   onResetWorker,
@@ -891,7 +972,7 @@ export function BoardFeed({
   onDispatchWorker,
 }: BoardFeedProps) {
   const { t } = useTranslation();
-  const [mentionsOnly, setMentionsOnly] = useState(false);
+  const [view, setView] = useState<"highlights" | "mentions" | "all">("highlights");
   const [targetFilter, setTargetFilter] = useState<string>("all");
   const [toAgent, setToAgent] = useState<string>("");
   const [relatedPath, setRelatedPath] = useState<string>("");
@@ -987,28 +1068,21 @@ export function BoardFeed({
     }
   };
 
-  const filteredMessages = useMemo(() => {
-    return messages.filter((msg) => {
-      if (dismissedPromptIds.has(msg.id)) return false;
-      if (targetFilter !== "all") {
-        if (mentionsOnly) {
-          if (!messageHasMention(msg, targetFilter)) return false;
-        } else {
-          const targetLower = targetFilter.toLowerCase();
-          const matchesParty =
-            msg.from_agent.toLowerCase() === targetLower ||
-            msg.to_agent?.toLowerCase() === targetLower ||
-            msg.to_agent?.toLowerCase() === "all" ||
-            msg.content.toLowerCase().includes(`@${targetLower}`) ||
-            /(^|\s)@all\b/i.test(msg.content);
-          if (!matchesParty) return false;
-        }
-      } else if (mentionsOnly) {
-        if (!messageHasMention(msg)) return false;
-      }
-      return true;
-    });
-  }, [messages, mentionsOnly, targetFilter, dismissedPromptIds]);
+  const visibleMessages = useMemo(() => messages.filter((msg) => {
+    if (dismissedPromptIds.has(msg.id)) return false;
+    if (view === "mentions") {
+      return messageHasMention(msg, targetFilter === "all" ? undefined : targetFilter);
+    }
+    return targetFilter === "all" ||
+      msg.from_agent.toLowerCase() === targetFilter.toLowerCase() ||
+      messageHasMention(msg, targetFilter);
+  }), [messages, view, targetFilter, dismissedPromptIds]);
+
+  const highlights = visibleMessages.filter(isHighlight);
+  const hiddenEvents = view === "mentions"
+    ? messages.filter((msg) => !dismissedPromptIds.has(msg.id) && !isHighlight(msg)).length
+    : visibleMessages.length - highlights.length;
+  const filteredMessages = view === "highlights" ? highlights : visibleMessages;
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -1056,29 +1130,18 @@ export function BoardFeed({
           role="group"
           aria-label="Board Filter"
         >
-          <button
-            type="button"
-            onClick={() => setMentionsOnly(false)}
-            className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
-              !mentionsOnly
+          {(["highlights", "mentions", "all"] as const).map((mode) => (
+            <button key={mode} type="button" aria-pressed={view === mode} onClick={() => setView(mode)}
+              className={`rounded-md px-1.5 py-0.5 font-medium ${view === mode
                 ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
-                : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
-            }`}
-          >
-            {t("board.allAgents").replace("@", "")}
-          </button>
-          <button
-            type="button"
-            onClick={() => setMentionsOnly(true)}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors ${
-              mentionsOnly
-                ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
-                : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
-            }`}
-          >
-            <AtSign className="h-2.5 w-2.5" />
-            Mentions
-          </button>
+                : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"}`}>
+              {t(mode === "all" ? "board.allEvents" : mode === "mentions" ? "board.mentions" : "board.highlights")}
+              {mode === "all" && hiddenEvents > 0 && (
+                <span className="ml-1 rounded bg-[var(--pb-hover)] px-1 tabular-nums">+{hiddenEvents}</span>
+              )}
+            </button>
+          ))}
+
         </div>
 
         <select
@@ -1209,10 +1272,15 @@ export function BoardFeed({
                 ) ?? false
               : false;
 
+            const jobId = workerEvidence?.jobId;
+            const focused = Boolean(jobId && focusedJobId === jobId);
             return (
               <article
                 key={msg.id}
-                className="group px-3 py-2.5 transition-colors hover:bg-[var(--pb-hover)]/45"
+                onClick={jobId && onFocusJob ? (event) => {
+                  if (!(event.target as HTMLElement).closest("button, a, input, summary")) onFocusJob(jobId);
+                } : undefined}
+                className={`group px-3 py-2.5 transition-colors hover:bg-[var(--pb-hover)]/45 ${jobId ? "cursor-pointer" : ""} ${focused ? "ring-1 ring-inset ring-[var(--pb-accent)]" : ""}`}
               >
                 <div className="flex items-center justify-between gap-1.5">
                   <div className="flex min-w-0 items-center gap-1.5">
@@ -1223,9 +1291,14 @@ export function BoardFeed({
                       size={18}
                       className="shrink-0"
                     />
-                    <span className="truncate text-[12px] font-semibold text-[var(--pb-text)]">
-                      {senderName}
-                    </span>
+                    {jobId && onFocusJob ? (
+                      <button type="button" aria-pressed={focused} onClick={() => onFocusJob(jobId)}
+                        title={t("focus.open")} className="truncate text-[12px] font-semibold text-[var(--pb-text)] hover:underline">
+                        {senderName}
+                      </button>
+                    ) : (
+                      <span className="truncate text-[12px] font-semibold text-[var(--pb-text)]">{senderName}</span>
+                    )}
                     {msg.to_agent && (
                       <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)]">
                         <ArrowRight className="h-2.5 w-2.5 text-[var(--pb-text-faint)]" />
@@ -1284,9 +1357,7 @@ export function BoardFeed({
                 )}
 
                 {msg.content.trim().length > 0 && !proactiveCard && (
-                  <p className="mt-1 whitespace-pre-wrap break-words pl-[24px] text-[12px] leading-relaxed text-[var(--pb-text)]">
-                    {renderHighlightedContent(msg.content, agentByIdOrName)}
-                  </p>
+                  <BoardMessageBody content={msg.content} render={(text) => renderHighlightedContent(text, agentByIdOrName)} />
                 )}
 
                 {showRelatedPathChip && msg.related_path && (
@@ -1314,6 +1385,7 @@ export function BoardFeed({
                     onOpenRelatedPath={onOpenRelatedPath}
                     onViewDiff={onViewDiff}
                     onRerunVerify={onRerunVerify}
+                    onOpenStream={onOpenStream}
                   />
                 )}
 

@@ -4,6 +4,7 @@ set -euo pipefail
 PREFIX="${HOME}/.local/bin"
 AGENT="auto"
 SCOPE="user"
+MODE="skill-only"
 NO_HOOKS=0
 DEBUG_BUILD=0
 SKIP_BUILD=0
@@ -21,6 +22,7 @@ Options:
   --prefix <dir>     Install directory for `pine` (default: $HOME/.local/bin)
   --agent <name>     auto | all | claude-code | codex | cursor | opencode | antigravity (default: auto)
   --scope <scope>    user | project (default: user)
+  --mode <mode>      skill-only | full (default: skill-only)
   --no-hooks         Disable Claude Code Pulse hook installation
   --debug            Build debug binary instead of release
   --skip-build       Skip frontend and Rust builds (install existing target binary)
@@ -54,6 +56,11 @@ while [[ $# -gt 0 ]]; do
     --scope)
       require_arg "$1" "$#"
       SCOPE="$2"
+      shift 2
+      ;;
+    --mode)
+      require_arg "$1" "$#"
+      MODE="$2"
       shift 2
       ;;
     --no-hooks)
@@ -104,6 +111,14 @@ case "$SCOPE" in
     ;;
 esac
 
+case "$MODE" in
+  skill-only|full) ;;
+  *)
+    echo "Error: invalid mode '$MODE' (expected skill-only|full)" >&2
+    exit 1
+    ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -119,7 +134,7 @@ fi
 
 TARGET_BIN="$PREFIX/pine"
 
-SETUP_ARGS=(setup --agent "$AGENT" --scope "$SCOPE")
+SETUP_ARGS=(setup --agent "$AGENT" --scope "$SCOPE" --mode "$MODE")
 if [[ "$SCOPE" == "project" ]]; then
   SETUP_ARGS+=(--project-dir "$REPO_ROOT")
 fi
@@ -148,8 +163,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  profile:      $BUILD_PROFILE"
   echo "  agent:        $AGENT"
   echo "  scope:        $SCOPE"
-  if [[ "$NO_HOOKS" -eq 1 ]]; then
-    echo "  hooks:        disabled (--no-hooks)"
+  echo "  mode:         $MODE"
+  if [[ "$NO_HOOKS" -eq 1 || "$MODE" == "skill-only" ]]; then
+    echo "  hooks:        disabled"
   else
     echo "  hooks:        enabled"
   fi

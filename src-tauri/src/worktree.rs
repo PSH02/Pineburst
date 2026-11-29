@@ -292,6 +292,17 @@ fn git_path(cwd: &Path, flag: &str) -> LandingResult<PathBuf> {
         .map_err(invalid)
 }
 
+pub(crate) fn shares_repository(root: &Path, worktree: &Path) -> bool {
+    let (Ok(root_common), Ok(tree_common), Ok(tree_root)) = (
+        git_path(root, "--git-common-dir"),
+        git_path(worktree, "--git-common-dir"),
+        git_path(worktree, "--show-toplevel"),
+    ) else {
+        return false;
+    };
+    root_common == tree_common && tree_root == worktree
+}
+
 pub fn validate_managed_worktree(root: &Path, path: &str) -> LandingResult<PathBuf> {
     let root = root.canonicalize().map_err(invalid)?;
     let path = root.join(path).canonicalize().map_err(invalid)?;
@@ -384,12 +395,13 @@ fn status_paths(root: &Path, target: bool) -> LandingResult<Vec<String>> {
     ];
     if target {
         // Skip Pineburst's runtime files during untracked traversal. Tracked changes
-        // in these directories still block squash.
+        // to these paths still block squash.
         args.extend([
             "--",
             ".",
             ":(exclude,top).pineburst-worktrees",
             ":(exclude,top).pineburst/cache",
+            ":(exclude,top).pineburst/reviews.json",
         ]);
     }
     let mut bytes = git_bytes(root, &args)?;
@@ -405,6 +417,7 @@ fn status_paths(root: &Path, target: bool) -> LandingResult<Vec<String>> {
                 "--",
                 ":(top).pineburst-worktrees",
                 ":(top).pineburst/cache",
+                ":(top).pineburst/reviews.json",
             ],
         )?);
     }
@@ -1235,10 +1248,13 @@ pub async fn land_worktree(
         } else {
             state.finish_stream(&response.stream_run_id, StreamStatus::Success, Some(0));
         }
-        state.post_board_message_with_meta("system", None, response.message.clone(), None, Some(json!({
+        let metadata = json!({
             "kind": "worktree_landed", "worktree_path": target.path, "worker_id": target.worker_id,
             "job_id": target.job_id, "result": response, "post_verify_passed": response.post_verify_passed,
-        })));
+        });
+        if !crate::worker_pool::update_landing_card(&state, target.job_id.as_deref(), &response.message, metadata.clone()) {
+            state.post_board_message_with_meta("system", None, response.message.clone(), None, Some(metadata));
+        }
         Ok(response)
     }).await.map_err(invalid)?
 }
@@ -1260,10 +1276,13 @@ pub async fn discard_worktree(
             message.push_str(&format!(" Cleanup incomplete. {err}"));
         }
         target.record(&state, WorktreeLandStatus::Discarded);
-        state.post_board_message_with_meta("system", None, message, None, Some(json!({
+        let metadata = json!({
             "kind": "worktree_discarded", "worktree_path": target.path, "worker_id": target.worker_id,
             "job_id": target.job_id,
-        })));
+        });
+        if !crate::worker_pool::update_landing_card(&state, target.job_id.as_deref(), &message, metadata.clone()) {
+            state.post_board_message_with_meta("system", None, message, None, Some(metadata));
+        }
         Ok(WorktreeLandStatus::Discarded)
     }).await.map_err(invalid)?
 }
@@ -1407,6 +1426,7 @@ mod tests {
         git(root, &["commit", "-am", "main commit"]);
         std::fs::create_dir_all(root.join(".pineburst/cache")).unwrap();
         fixture.edit(root, ".pineburst/cache/index.json", "{}");
+        fixture.edit(root, ".pineburst/reviews.json", "[]");
         state.config.write().unwrap().gatekeeper.protected_paths = vec!["tracked.txt".into()];
         state.config.write().unwrap().worker_pool.default_verify_cmd =
             Some("test -f 'new file.txt' && exit 7".into());

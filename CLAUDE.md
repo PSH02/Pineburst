@@ -6,16 +6,15 @@ Repository guide for Claude Code (and compatible coding agents) working in or in
 
 If the user asks in natural language to install Pineburst or connect Claude Code (MCP + `/pulse` hooks), follow [`skills/install-pineburst/SKILL.md`](skills/install-pineburst/SKILL.md).
 
-Quick summary for Claude Code:
-- Full install + user-scope registration: `./scripts/install.sh --agent claude-code`
-- Or if `pine` is already installed: `pine setup --agent claude-code --hooks --json && pine doctor --json`
-- User-scope files merged non-destructively: `~/.claude.json` (`mcpServers.pineburst`) and `~/.claude/settings.json` (`hooks.PreToolUse`, `hooks.PostToolUse`)
-- Project-scope option (`--scope project`): `.mcp.json` and `.claude/settings.local.json`
+- Default install: `./scripts/install.sh --agent claude-code` or `pine setup --agent claude-code`. This installs `run-in-pine` in `~/.claude/skills/`. Use `--scope project` for `.claude/skills/`.
+- Always-on observation: `pine setup --agent claude-code --mode full` merges the MCP server and Pulse hooks into the Claude Code configuration.
+- Run `pine doctor --json` to verify registration. A stopped Hub is normal in on-demand mode.
 
-## Exact CLI Commands
+## Explicit Pineburst Runs
 
-- `./scripts/install.sh` (`--agent`, `--scope`, `--no-hooks`, `--prefix`, `--debug`, `--skip-build`, `--skip-setup`, `--dry-run`)
-- `pine setup --agent <auto|all|claude-code|codex|cursor|opencode|antigravity> [--scope user|project] [--hooks|--no-hooks] [--port 47831] [--dry-run] [--json]`
+Use [run-in-pine](skills/run-in-pine/SKILL.md) when the user invokes `/run-in-pine` or explicitly requests Pineburst. Use `pine protocol --goal "<task>"` to start the Hub and read the protocol, `pine tools --json` to discover the schemas, and `pine call <tool> [json]` to run a tool. Use `--stdin` for large JSON and `--headless` when no window is wanted.
+
+- `pine setup --agent <client> [--scope user|project] [--mode skill-only|full]`
 - `pine doctor [--port 47831] [--json]`
 - `pine uninstall --agent <client> [--scope user|project] [--dry-run] [--json]`
 - `pine --headless [--workspace <dir>] [--port 47831]`

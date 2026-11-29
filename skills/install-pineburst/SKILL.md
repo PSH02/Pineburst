@@ -1,6 +1,6 @@
 ---
 name: install-pineburst
-description: Install the Pineburst (pine) binary and register its MCP server and Pulse hooks for AI coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity) from a natural-language user request.
+description: Install the Pineburst binary and on-demand run-in-pine skill, with optional MCP and Pulse hooks for AI coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity) from a natural-language user request.
 ---
 
 # Install Pineburst (`pine`)
@@ -53,60 +53,29 @@ PINE_BIN="$(command -v pine || echo "$HOME/.local/bin/pine")"
 "$PINE_BIN" --help
 ```
 
-## 3. Configure MCP Server & Pulse Hooks Safely
+## 3. Install the Agent Skill
 
-Determine which agent(s) the user wants configured:
-- Supported `--agent` values: `auto`, `all`, `claude-code`, `codex`, `cursor`, `opencode`, `antigravity`
-- Supported `--scope` values: `user` (default, global user config) or `project` (current repository only)
-- Hooks flag: `--hooks` (default enabled; pass `--no-hooks` if the user explicitly wants MCP only without `/pulse` hooks)
+Select the requested client and scope (`--agent auto|all|claude-code|codex|cursor|opencode|antigravity`, `--scope user|project`). The default mode installs only the `run-in-pine` skill.
 
-1. **Preview changes first** with `--dry-run --json` when modifying existing user configs:
-   ```bash
-   "$PINE_BIN" setup --agent auto --hooks --dry-run --json
-   ```
-   (Use `--scope project` if the user asked for project-local registration, or `--agent <client>` for a specific client.)
+```bash
+"$PINE_BIN" setup --agent auto --dry-run --json
+"$PINE_BIN" setup --agent auto --json
+```
 
-2. **Apply idempotent merge**:
-   ```bash
-   "$PINE_BIN" setup --agent auto --hooks --json
-   ```
-   `pine setup` performs atomic writes and preserves all existing unrelated MCP servers, hooks, and TOML sections:
-   - `claude-code`:
-     - User scope: `~/.claude.json` (`mcpServers.pineburst`) + `~/.claude/settings.json` (`hooks.PreToolUse` / `hooks.PostToolUse` -> `http://127.0.0.1:47831/pulse`)
-     - Project scope: `.mcp.json` + `.claude/settings.local.json`
-   - `codex`:
-     - User scope: `~/.codex/config.toml` (`[mcp_servers.pineburst]`)
-     - Project scope: `.codex/config.toml`
-   - `cursor`:
-     - User scope: `~/.cursor/mcp.json` (`mcpServers.pineburst`)
-     - Project scope: `.cursor/mcp.json`
-   - `opencode`:
-     - User scope: `~/.config/opencode/opencode.json` (`mcp.pineburst`)
-     - Project scope: `opencode.json`
-   - `antigravity`:
-     - User scope: `~/.gemini/antigravity/mcp_config.json` (`mcpServers.pineburst`)
-     - Project scope: `.gemini/antigravity/mcp_config.json`
+For explicitly requested always-on MCP and Pulse hooks, pass `--mode full` to both commands. `--no-hooks` skips the Pulse hooks in Full mode. The one-command install script also accepts `--mode skill-only|full`.
 
-   If `--agent auto` is used and none of the client directories exist yet, `pine setup` defaults to configuring `claude-code` and `codex`.
+To migrate a previous Full installation to on-demand, use `pine uninstall` for the same clients and scope, then run the default setup command. Uninstall removes Pineburst's registration entries and skill, preserving other clients' settings and skills.
 
-## 4. Verify Installation (`pine doctor`)
-
-Run the diagnostic check and inspect the JSON output:
+## 4. Verify and Use
 
 ```bash
 "$PINE_BIN" doctor --json
+"$PINE_BIN" protocol --goal "Review my changes"
+"$PINE_BIN" tools --json
+"$PINE_BIN" call pine_brief '{"task":"Review my changes"}'
 ```
 
-Confirm:
-1. `pine` binary is resolved and executable.
-2. Target client config files show `pineburst` MCP registered (and Pulse hooks present for Claude Code when `--hooks` was enabled).
-3. Check Hub health if already running (`http://127.0.0.1:47831/health`). Note that `pine --mcp-stdio` automatically starts the GUI Hub on demand if it is not yet running, or the user can launch `pine` / `pine --headless` directly.
-
-In your final response to the user, report:
-- Installed binary path (`~/.local/bin/pine` or custom `--prefix`)
-- Exact config file paths modified
-- `pine doctor` status summary
-- Next step: restart/reload their AI coding agent if needed, or run `pine` (GUI) / `pine --headless` (daemon-only) to open the workbench.
+Only run the protocol and tool commands when explicitly requested. The Hub may be on standby after installation. Report the binary path, changed files, and doctor results. Users invoke the skill with `/run-in-pine` or an explicit request to run in Pineburst.
 
 ## 5. Troubleshooting & Clean Removal
 

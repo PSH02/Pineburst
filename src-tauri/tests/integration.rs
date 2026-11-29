@@ -2438,12 +2438,13 @@ async fn worker_pool_mcp_tools_persistence_hot_reload_and_dispatch() {
     assert!(board.iter().any(|m| {
         m["from_agent"] == "oai-helper"
             && m["content"].as_str().unwrap().contains("[done]")
-            && m["content"].as_str().unwrap().contains("OpenAI echo:")
+            && m["content"].as_str().unwrap().chars().count() <= 280
+            && m["metadata"]["stream_run_id"] == sync_dispatch["stream_run_id"]
     }));
     assert!(board.iter().any(|m| {
         m["from_agent"] == "cli-echo"
             && m["content"].as_str().unwrap().contains("[done]")
-            && m["content"].as_str().unwrap().contains("cli-ok:Run async echo")
+            && m["metadata"]["stream_run_id"] == cli_stream_id
     }));
 
     let workers_after = snap["worker_pool"]["workers"].as_array().unwrap();
@@ -2541,7 +2542,7 @@ async fn standby_worker_board_mention_auto_dispatch_no_loop() {
             .iter()
             .any(|e| e["type"] == "stream_finished" && e["payload"]["status"] == "success");
         let has_worker_reply = evs.iter().any(|e| {
-            e["type"] == "board_posted"
+            e["type"] == "board_message_updated"
                 && e["payload"]["from_agent"] == "echo-worker"
                 && e["payload"]["content"]
                     .as_str()
@@ -2562,7 +2563,7 @@ async fn standby_worker_board_mention_auto_dispatch_no_loop() {
     );
     assert!(
         events.iter().any(|e| {
-            e["type"] == "board_posted"
+            e["type"] == "board_message_updated"
                 && e["payload"]["from_agent"] == "echo-worker"
                 && e["payload"]["to_agent"] == "claude-code"
                 && e["payload"]["content"]
@@ -4948,17 +4949,11 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
 
     // 3. Re-run `pine setup --agent all --hooks ...` -> verify idempotency
     let setup2 = run_pine(&[
-        "setup",
-        "--agent",
-        "all",
-        "--hooks",
-        "--home",
-        home_str,
-        "--binary",
-        binary_arg,
+        "setup", "--agent", "all", "--mode", "full", "--home", home_str, "--binary", binary_arg,
         "--json",
     ]);
     assert_eq!(setup2["ok"], true);
+    assert_eq!(setup2["mode"], "full");
     assert!(setup2["changes"]
         .as_array()
         .unwrap()
@@ -4991,6 +4986,7 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
             .iter()
             .find(|c| c["client"] == expected_client)
             .unwrap_or_else(|| panic!("missing {expected_client} in doctor output"));
+        assert_eq!(entry["skill_up_to_date"], true);
         assert_eq!(entry["mcp_file_exists"], true);
         assert_eq!(entry["mcp_configured"], true);
         assert_eq!(entry["mcp_command"], binary_arg);
@@ -5305,4 +5301,415 @@ async fn worktree_landing_http_and_mcp_require_authorized_mutations() {
         .collect();
     assert!(kinds.contains(&"worktree_landed"));
     assert!(kinds.contains(&"worktree_discarded"));
+}
+
+#[tokio::test]
+async fn on_demand_cli_discovers_tools_calls_and_forwards_project_identity() {
+    let env = TestEnv::new("on-demand");
+    env.write_file("src/example.txt", "example\n");
+    let projects = env.root.join(".projects-test.json");
+    let (_hub, port, client) = spawn_headless_hub_isolated(&env, &env.root, &projects, true).await;
+
+    let invoke = |args: &[&str]| {
+        let mut command = Command::new(pine_bin());
+        command
+            .args(args)
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--cwd")
+            .arg(&env.root)
+            .arg("--agent")
+            .arg("on-demand-test")
+            .env("PINEBURST_NO_AUTOLAUNCH", "1");
+        command
+    };
+    let protocol = invoke(&[
+        "protocol",
+        "--goal",
+        "Check this project",
+        "--task-type",
+        "feature",
+    ])
+    .output()
+    .unwrap();
+    assert!(
+        protocol.status.success(),
+        "{}",
+        String::from_utf8_lossy(&protocol.stderr)
+    );
+    assert!(String::from_utf8_lossy(&protocol.stdout).contains("Check this project"));
+
+    let tools = invoke(&["tools", "--json"]).output().unwrap();
+    assert!(
+        tools.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tools.stderr)
+    );
+    let schemas: Vec<Value> = serde_json::from_slice(&tools.stdout).unwrap();
+    assert!(schemas
+        .iter()
+        .any(|tool| tool["name"] == "pine_catalog" && tool["inputSchema"].is_object()));
+
+    let catalog = invoke(&["call", "pine_catalog", "{}", "--raw"])
+        .output()
+        .unwrap();
+    assert!(
+        catalog.status.success(),
+        "{}",
+        String::from_utf8_lossy(&catalog.stderr)
+    );
+    assert!(serde_json::from_slice::<Value>(&catalog.stdout).unwrap()["content"].is_array());
+
+    let error = invoke(&[
+        "call",
+        "pine_worktree_discard",
+        r#"{"worktree_path":"unapproved"}"#,
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(error.status.code(), Some(1));
+    assert!(!error.stderr.is_empty());
+
+    use std::io::Write;
+    let mut post = invoke(&["call", "pine_board_post", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    post.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"content":"Test from standard input"}"#)
+        .unwrap();
+    let post = post.wait_with_output().unwrap();
+    assert!(
+        post.status.success(),
+        "{}",
+        String::from_utf8_lossy(&post.stderr)
+    );
+
+    let snapshot: Value = client
+        .get(format!("http://127.0.0.1:{port}/api/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent = snapshot["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "on-demand-test")
+        .unwrap();
+    assert_eq!(
+        Path::new(agent["cwd"].as_str().unwrap()),
+        env.root.canonicalize().unwrap()
+    );
+    assert!(snapshot["board"].as_array().unwrap().iter().any(|message| {
+        message["from_agent"] == "on-demand-test"
+            && message["content"] == "Test from standard input"
+    }));
+}
+
+#[tokio::test]
+async fn inline_reviews_persist_across_restart_and_resolve_via_cli() {
+    let env = TestEnv::new("review-queue");
+    env.write_file("sample.txt", "first line\nsecond line\n");
+    let (hub, port, client) = spawn_headless_hub(&env).await;
+    let review: Value = client
+        .post(format!("http://127.0.0.1:{port}/api/reviews"))
+        .json(&json!({
+            "path": "sample.txt", "start_line": 2, "end_line": 2,
+            "snippet": "second line", "comment": "Clarify this line."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(review["status"], "open");
+    let id = review["id"].as_str().unwrap();
+    assert!(env.root.join(".pineburst/reviews.json").is_file());
+    drop(hub);
+
+    let (_hub, port, client) = spawn_headless_hub(&env).await;
+    let invoke = |name: &str, args: Value| {
+        let output = Command::new(pine_bin())
+            .args(["call", name, &args.to_string()])
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--cwd")
+            .arg(&env.root)
+            .args(["--agent", "review-agent"])
+            .env("PINEBURST_NO_AUTOLAUNCH", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let pulled = invoke("pine_review_pull", json!({"path":"sample.txt"}));
+    assert_eq!(pulled[0]["id"], id);
+    assert_eq!(pulled[0]["snippet"], "second line");
+    let resolved = invoke(
+        "pine_review_resolve",
+        json!({"ids":[id], "note":"Clarified"}),
+    );
+    assert_eq!(resolved[0]["resolved_by"], "review-agent");
+    assert_eq!(invoke("pine_review_pull", json!({})), json!([]));
+
+    let base = format!("http://127.0.0.1:{port}/api/reviews");
+    let all: Value = client
+        .get(format!("{base}?status=all"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all[0]["resolution_note"], "Clarified");
+    assert!(client
+        .delete(format!("{base}/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json::<bool>()
+        .await
+        .unwrap());
+}
+
+#[test]
+fn default_setup_installs_only_skills_and_doctor_is_healthy_on_standby() {
+    let env = TestEnv::new("skill-only");
+    let home = env.root.join("home");
+    let unrelated = env.write_file(
+        "home/.codex/skills/other/SKILL.md",
+        "---\nname: other\n---\n",
+    );
+    let existing = env.write_file("home/.claude/settings.json", r#"{"model":"existing"}"#);
+    let invoke = |args: &[&str]| {
+        let output = Command::new(pine_bin())
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let setup = invoke(&["setup", "--agent", "all"]);
+    assert_eq!(setup["mode"], "skill-only");
+    let changes = setup["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 5);
+    assert!(changes
+        .iter()
+        .all(|change| change["kind"] == "skill" && change["action"] == "created"));
+    for directory in [
+        ".claude",
+        ".codex",
+        ".cursor",
+        ".config/opencode",
+        ".agents",
+    ] {
+        assert!(home
+            .join(directory)
+            .join("skills/run-in-pine/SKILL.md")
+            .is_file());
+    }
+    for config in [
+        ".claude.json",
+        ".codex/config.toml",
+        ".cursor/mcp.json",
+        ".config/opencode/opencode.json",
+        ".gemini/antigravity/mcp_config.json",
+    ] {
+        assert!(!home.join(config).exists());
+    }
+    assert_eq!(
+        fs::read_to_string(&existing).unwrap(),
+        r#"{"model":"existing"}"#
+    );
+    let report = invoke(&["doctor", "--port", &free_port().to_string()]);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["hub"]["reachable"], false);
+    assert!(report["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|client| client["skill_up_to_date"] == true));
+
+    let _ = invoke(&["uninstall", "--agent", "all"]);
+    assert!(unrelated.is_file());
+    assert!(!home.join(".codex/skills/run-in-pine").exists());
+    assert_eq!(
+        fs::read_to_string(existing).unwrap(),
+        r#"{"model":"existing"}"#
+    );
+}
+
+#[tokio::test]
+async fn worker_card_updates_in_place_and_releases_auto_claim_even_on_cancel() {
+    let env = TestEnv::new("worker-card");
+    env.write_file("sample.txt", "base\n");
+    let (_hub, port, client) = spawn_headless_hub(&env).await;
+    let base = format!("http://127.0.0.1:{port}");
+    let create_worker = |id, script| {
+        client.post(format!("{base}/api/workers")).json(&json!({
+            "id": id, "display_name": id, "role": "test",
+            "runner": { "type": "cli", "command": "sh", "args": ["-c", script] }
+        }))
+    };
+    create_worker(
+        "evidence",
+        "printf '%02000d\\n\\nShort conclusion\\nSecond line\\nThird line\\nFourth line\\n' 0",
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let mut events = open_sse_stream(&client, &base).await;
+    let job: Value = client
+        .post(format!("{base}/api/workers/dispatch"))
+        .json(&json!({
+            "worker_id": "evidence", "task": "Run report", "related_path": "sample.txt",
+            "verify_cmd": "printf verified", "wait_for_result": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(job["status"], "verified");
+    assert!(job["summary"].as_str().unwrap().chars().count() >= 1500);
+    let board: Vec<Value> = client
+        .get(format!("{base}/api/board"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        board
+            .iter()
+            .filter(|message| message["metadata"]["kind"] == "worker_evidence")
+            .count(),
+        1
+    );
+    let card = board
+        .iter()
+        .find(|message| message["metadata"]["job_id"] == job["job_id"])
+        .unwrap();
+    assert_eq!(card["metadata"]["stream_run_id"], job["stream_run_id"]);
+    let updates = collect_sse_until(&mut events, Duration::from_secs(4), |events| {
+        events.iter().any(|event| {
+            event["type"] == "board_message_updated"
+                && event["payload"]["id"] == card["id"]
+                && event["payload"]["metadata"]["status"] == "verified"
+        })
+    }).await;
+    for phase in ["running", "verifying", "verified"] {
+        assert!(updates.iter().any(|event| {
+            event["payload"]["id"] == card["id"]
+                && event["payload"]["metadata"]["status"] == phase
+        }), "Missing Board phase {phase}");
+    }
+
+    let summary = card["content"].as_str().unwrap();
+    assert!(summary.contains("Short conclusion"));
+    assert!(summary.chars().count() <= 280 && summary.lines().count() <= 3);
+    let snapshot: Value = client
+        .get(format!("{base}/api/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["leases"], json!([]));
+    assert_eq!(
+        snapshot["worker_pool"]["jobs"][0]["board_message_id"],
+        card["id"]
+    );
+
+    create_worker("cancellable", "sleep 40")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let job: Value = client
+        .post(format!("{base}/api/workers/dispatch"))
+        .json(&json!({
+            "worker_id": "cancellable", "task": "Wait for cancellation",
+            "related_path": "sample.txt", "wait_for_result": false,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snapshot: Value = client
+        .get(format!("{base}/api/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(snapshot["leases"].as_array().unwrap().iter().any(|lease| {
+        lease["resource"] == "file:sample.txt" && lease["agent_id"] == "cancellable"
+    }));
+    let run_id = job["stream_run_id"].as_str().unwrap();
+    client
+        .post(format!("{base}/api/stream/{run_id}/cancel"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let snapshot: Value = client
+            .get(format!("{base}/api/snapshot"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if snapshot["leases"] == json!([]) {
+            assert!(snapshot["worker_pool"]["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["job_id"] == job["job_id"] && entry["status"] == "failed"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancelled worker leaked its file lease"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
 }

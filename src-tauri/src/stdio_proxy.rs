@@ -12,12 +12,12 @@ use tokio::task::JoinHandle;
 use crate::config;
 use crate::hub::DEFAULT_HUB_PORT;
 
-const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
+pub(crate) const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 const HEADER_AGENT: &str = "x-pineburst-agent";
 const HEADER_CWD: &str = "X-Pineburst-Cwd";
 const AUTOLAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn resolve_effective_cwd(cwd: Option<PathBuf>) -> Option<PathBuf> {
+pub(crate) fn resolve_effective_cwd(cwd: Option<PathBuf>) -> Option<PathBuf> {
     let raw = match cwd {
         Some(p) if p.is_relative() => std::env::current_dir()
             .map(|cur| cur.join(&p))
@@ -64,7 +64,7 @@ fn autolaunch_disabled() -> bool {
     )
 }
 
-async fn resolve_hub_port(client: &reqwest::Client, explicit_port: Option<u16>) -> u16 {
+pub(crate) async fn resolve_hub_port(client: &reqwest::Client, explicit_port: Option<u16>) -> u16 {
     if let Some(port) = explicit_port {
         return port;
     }
@@ -76,10 +76,11 @@ async fn resolve_hub_port(client: &reqwest::Client, explicit_port: Option<u16>) 
     DEFAULT_HUB_PORT
 }
 
-async fn ensure_hub_running(
+pub(crate) async fn ensure_hub_running(
     client: &reqwest::Client,
     port: u16,
     cwd: Option<&PathBuf>,
+    headless: bool,
 ) -> Result<(), String> {
     if check_health(client, port).await {
         return Ok(());
@@ -94,10 +95,13 @@ async fn ensure_hub_running(
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed to locate current executable for autolaunch: {e}"))?;
 
-    tracing::info!(port, exe = %exe.display(), "Pineburst hub not running; launching GUI");
+    tracing::info!(port, headless, exe = %exe.display(), "Starting Pineburst Hub");
 
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("--port").arg(port.to_string());
+    if headless {
+        cmd.arg("--headless");
+    }
     if let Some(dir) = cwd {
         cmd.arg("--workspace").arg(dir);
     }
@@ -106,7 +110,7 @@ async fn ensure_hub_running(
         .stderr(Stdio::null());
 
     cmd.spawn()
-        .map_err(|e| format!("failed to autolaunch Pineburst GUI ({}): {e}", exe.display()))?;
+        .map_err(|e| format!("failed to autolaunch Pineburst ({}): {e}", exe.display()))?;
 
     let deadline = Instant::now() + AUTOLAUNCH_TIMEOUT;
     while Instant::now() < deadline {
@@ -227,7 +231,11 @@ async fn forward_sse_response(
     }
 }
 
-fn build_base_headers(agent_id: &str, cwd: Option<&str>, session_id: Option<&str>) -> HeaderMap {
+pub(crate) fn build_base_headers(
+    agent_id: &str,
+    cwd: Option<&str>,
+    session_id: Option<&str>,
+) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(agent_id) {
         headers.insert(HEADER_AGENT, v);
@@ -386,7 +394,7 @@ pub async fn run_stdio_proxy(
 
     let effective_cwd = resolve_effective_cwd(cwd);
     let port = resolve_hub_port(&client, explicit_port).await;
-    ensure_hub_running(&client, port, effective_cwd.as_ref()).await?;
+    ensure_hub_running(&client, port, effective_cwd.as_ref(), false).await?;
 
     let cwd_str = effective_cwd.map(|p| p.to_string_lossy().to_string());
     let mcp_url = format!("http://127.0.0.1:{port}/mcp");

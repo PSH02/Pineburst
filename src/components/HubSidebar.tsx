@@ -61,6 +61,9 @@ interface HubSidebarProps {
   history: CodeLocation[];
   activeLocation: CodeLocation | null;
   board?: BoardMessage[];
+  focusedJobId?: string | null;
+  onFocusJob?: (jobId: string) => void;
+  onOpenStream?: (runId: string) => void;
   trajectory?: TrajectoryEvent[];
   worktreeDiffs?: Record<string, Record<string, LineDiff[]>>;
   activeFilePath?: string | null;
@@ -353,6 +356,9 @@ export function HubSidebar({
   history,
   activeLocation,
   board = [],
+  focusedJobId,
+  onFocusJob,
+  onOpenStream,
   trajectory = [],
   worktreeDiffs = {},
   activeFilePath = null,
@@ -622,6 +628,9 @@ export function HubSidebar({
       {activeTab === "board" ? (
         <BoardFeed
           messages={board}
+          focusedJobId={focusedJobId}
+          onFocusJob={onFocusJob}
+          onOpenStream={onOpenStream}
           agents={agents}
           workers={workerPool.workers}
           pendingApprovals={pendingApprovals}

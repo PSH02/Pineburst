@@ -14,12 +14,17 @@ use uuid::Uuid;
 
 use crate::config;
 use crate::models::{
-    AvailableWorkerInfo, BoardMessage, BurstComponent, DiffStat, DispatchWorkerRequest,
-    DispatchWorkerResponse, HubEvent, RerunVerifyRequest, RunLeverRequest, RunLeverResponse,
-    StreamChunk, StreamRun, StreamSource, StreamStatus, WorkerConfig, WorkerJob, WorkerJobStatus,
-    WorkerPoolSnapshot, WorkerRunnerConfig, WorkerStatus, WorkerTestResult, WorkerView,
+    AvailableWorkerInfo, BoardMessage, BurstComponent, ClaimRequest, ClaimStatus, DiffStat,
+    DispatchWorkerRequest, DispatchWorkerResponse, HubEvent, LeaseMode, RerunVerifyRequest,
+    RunLeverRequest, RunLeverResponse, StreamChunk, StreamRun, StreamSource, StreamStatus,
+    WorkerConfig, WorkerJob, WorkerJobStatus, WorkerPoolSnapshot, WorkerRunnerConfig, WorkerStatus,
+    WorkerTestResult, WorkerView,
 };
 use crate::state::HubState;
+
+const WORKER_CANCELLED: &str = "Worker command cancelled by user.";
+const MAX_BOARD_SUMMARY_CHARS: usize = 280;
+const MAX_BOARD_SUMMARY_LINES: usize = 3;
 
 const QUOTA_PATTERNS: &[&str] = &[
     "insufficient_quota",
@@ -781,6 +786,46 @@ struct RunnerOutcome {
     quota_reason: Option<String>,
 }
 
+// Each worker command owns a process group, so cancelling it also stops its children.
+struct WorkerProcessGroup(Option<u32>);
+
+impl Drop for WorkerProcessGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .output();
+        }
+    }
+}
+
+async fn wait_for_cancellation(state: &HubState, run_id: &str) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut events = state.subscribe();
+    loop {
+        if state
+            .streams
+            .get(run_id)
+            .is_some_and(|run| run.status == StreamStatus::Cancelled)
+        {
+            return;
+        }
+        loop {
+            match events.recv().await {
+                Ok(HubEvent::StreamFinished {
+                    run_id: finished_id,
+                    status: StreamStatus::Cancelled,
+                    ..
+                }) if finished_id == run_id => return,
+                Err(RecvError::Lagged(_)) => break,
+                Err(RecvError::Closed) => std::future::pending::<()>().await,
+                _ => {}
+            }
+        }
+    }
+}
+
 async fn execute_cli_runner(
     state: &HubState,
     run_id: &str,
@@ -804,6 +849,8 @@ async fn execute_cli_runner(
         cmd.env("PINEBURST_BRIEF", b);
     }
 
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -826,6 +873,7 @@ async fn execute_cli_runner(
         }
     };
 
+    let mut group = WorkerProcessGroup(child.id());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -897,7 +945,11 @@ async fn execute_cli_runner(
         }
     }
 
-    match child.wait().await {
+    let status = child.wait().await;
+    if status.is_ok() {
+        group.0 = None;
+    }
+    match status {
         Ok(status) => {
             let exit_code = status.code();
             let stdout_joined = stdout_lines.join("\n");
@@ -1441,6 +1493,22 @@ pub(crate) async fn run_shell_in_stream(
     command: String,
     cwd: &Path,
 ) -> Result<ShellRunResult, String> {
+    tokio::select! {
+        biased;
+        _ = wait_for_cancellation(state, &run_id) => Ok(ShellRunResult {
+            run_id, exit_code: None, passed: false, stdout: String::new(),
+            stderr: WORKER_CANCELLED.into(), duration_ms: 0,
+        }),
+        result = run_shell_process(state, run_id.clone(), command, cwd) => result,
+    }
+}
+
+async fn run_shell_process(
+    state: &HubState,
+    run_id: String,
+    command: String,
+    cwd: &Path,
+) -> Result<ShellRunResult, String> {
     let started = Instant::now();
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
@@ -1450,6 +1518,8 @@ pub(crate) async fn run_shell_in_stream(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -1465,6 +1535,7 @@ pub(crate) async fn run_shell_in_stream(
         }
     };
 
+    let mut group = WorkerProcessGroup(child.id());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut stdout_lines = Vec::new();
@@ -1535,7 +1606,11 @@ pub(crate) async fn run_shell_in_stream(
     }
 
     let duration_ms = started.elapsed().as_millis() as u64;
-    match child.wait().await {
+    let status = child.wait().await;
+    if status.is_ok() {
+        group.0 = None;
+    }
+    match status {
         Ok(status) => {
             let exit_code = status.code();
             let passed = status.success();
@@ -1585,7 +1660,13 @@ async fn execute_worker_attempt(
     related_path: Option<&str>,
     brief: Option<&str>,
 ) -> RunnerOutcome {
-    match &worker.runner {
+    tokio::select! {
+        biased;
+        _ = wait_for_cancellation(state, stream_id) => RunnerOutcome {
+            success: false, exit_code: None, output: String::new(),
+            error: Some(WORKER_CANCELLED.into()), quota_hit: false, quota_reason: None,
+        },
+        outcome = async { match &worker.runner {
         WorkerRunnerConfig::Cli { command, args, .. } => {
             execute_cli_runner(
                 state,
@@ -1618,6 +1699,7 @@ async fn execute_worker_attempt(
             )
             .await
         }
+        }} => outcome,
     }
 }
 
@@ -1671,6 +1753,9 @@ fn build_evidence_metadata(
         "kind": "worker_evidence",
         "worker_id": worker.id,
         "job_id": job.job_id,
+        "status": job.status,
+        "land_status": job.land_status,
+        "stream_run_id": job.stream_run_id,
         "tier": worker.tier,
         "verified": job.verified,
         "verify_ran": verify_ran,
@@ -1705,18 +1790,183 @@ fn summarize_output(output: &str, error: Option<&str>, success: bool) -> String 
     }
 }
 
+fn truncate_board_summary(summary: &str) -> String {
+    let mut chars = summary.chars();
+    let mut clipped: String = chars.by_ref().take(MAX_BOARD_SUMMARY_CHARS).collect();
+    if chars.next().is_some() {
+        clipped.pop();
+        clipped.push('…');
+    }
+    clipped
+}
+
+fn strip_terminal_controls(text: &str) -> String {
+    let mut clean = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            if !ch.is_control() || ch == '\n' || ch == '\t' {
+                clean.push(ch);
+            }
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                chars.by_ref().find(|ch| ('@'..='~').contains(ch));
+            }
+            Some(']') => {
+                while let Some(ch) = chars.next() {
+                    if ch == '\x07' || (ch == '\x1b' && chars.next() == Some('\\')) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    clean
+}
+
+fn summarize_for_board(output: &str, error: Option<&str>, success: bool) -> String {
+    let text = strip_terminal_controls(if success {
+        output
+    } else {
+        error.filter(|s| !s.trim().is_empty()).unwrap_or(output)
+    });
+    let mut paragraphs = Vec::new();
+    let mut paragraph = Vec::new();
+    let mut fenced = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        if line.is_empty() {
+            if !paragraph.is_empty() {
+                paragraphs.push(std::mem::take(&mut paragraph));
+            }
+        } else {
+            paragraph.push(line);
+        }
+    }
+    if !paragraph.is_empty() {
+        paragraphs.push(paragraph);
+    }
+    let lines = if !success && error.is_none() {
+        paragraphs
+            .last()
+            .and_then(|p| p.last())
+            .map_or_else(Vec::new, |&last| {
+                let last_error = paragraphs.iter().flat_map(|p| p.iter()).rev().find(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    ["error", "fatal", "failed", "panic"]
+                        .iter()
+                        .any(|word| lower.contains(word))
+                });
+                vec![last_error.copied().unwrap_or(last)]
+            })
+    } else {
+        paragraphs.pop().unwrap_or_default()
+    };
+    if lines.is_empty() {
+        return if success {
+            "Task completed."
+        } else {
+            "Task failed."
+        }
+        .into();
+    }
+    truncate_board_summary(
+        &lines
+            .into_iter()
+            .take(MAX_BOARD_SUMMARY_LINES)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn update_worker_card(
+    state: &HubState,
+    worker: &WorkerView,
+    job: &mut WorkerJob,
+    content: &str,
+    verify_ran: bool,
+    exit_code: Option<i32>,
+) {
+    let prefix = job
+        .requested_by
+        .as_deref()
+        .filter(|id| !id.trim().is_empty() && *id != "user")
+        .map_or_else(String::new, |id| format!("@{id} "));
+    let body = truncate_board_summary(&format!("{prefix}{content}"));
+    let metadata = build_evidence_metadata(worker, job, verify_ran, exit_code);
+    if job
+        .board_message_id
+        .is_some_and(|id| state.update_board_message_by_id(id, body.clone(), metadata.clone()))
+    {
+        return;
+    }
+    let path = job
+        .related_path
+        .clone()
+        .or_else(|| job.changed_files.first().cloned());
+    let message = state.post_board_message_with_meta(
+        &worker.id,
+        job.requested_by.clone(),
+        body,
+        path,
+        Some(metadata),
+    );
+    job.board_message_id = Some(message.id);
+}
+
+pub(crate) fn update_landing_card(
+    state: &HubState,
+    id: Option<&str>,
+    message: &str,
+    landing: serde_json::Value,
+) -> bool {
+    let Some(job) = id
+        .and_then(|id| state.worker_jobs.get(id))
+        .map(|entry| entry.value().clone())
+    else {
+        return false;
+    };
+    let Some(card_id) = job.board_message_id else {
+        return false;
+    };
+    let Some(card) = state
+        .board
+        .read()
+        .unwrap()
+        .iter()
+        .find(|card| card.id == card_id)
+        .cloned()
+    else {
+        return false;
+    };
+    let mut metadata = card
+        .metadata
+        .unwrap_or_else(|| json!({"kind": "worker_evidence"}));
+    metadata["land_status"] = json!(job.land_status);
+    metadata["landing"] = landing;
+    state.update_board_message_by_id(card_id, truncate_board_summary(message), metadata)
+}
+
 fn start_worker_job(
     state: &HubState,
     worker: &WorkerView,
     req: &DispatchWorkerRequest,
     delegated_from: Option<String>,
+    job_id: String,
 ) -> (WorkerJob, String, PathBuf) {
-    let _operations = state.worktree_operations.lock().unwrap();
     let (effective_cwd, worktree_path, branch_name) = prepare_worker_worktree(state, worker);
     if let Some(path) = &worktree_path {
         state.worktree_land_status.remove(Path::new(path));
     }
-    let job_id = Uuid::new_v4().to_string();
     let stream_run_id = create_worker_stream_run(state, worker, &effective_cwd, None);
     let effective_verify_cmd = resolve_effective_verify_cmd(
         state,
@@ -1725,7 +1975,8 @@ fn start_worker_job(
     );
 
     let now = Utc::now();
-    let job = WorkerJob {
+    let mut job = WorkerJob {
+        board_message_id: None,
         land_status: None,
         job_id: job_id.clone(),
         worker_id: worker.id.clone(),
@@ -1750,6 +2001,15 @@ fn start_worker_job(
         started_at: now,
         finished_at: None,
     };
+    let summary = summarize_for_board(&job.task, None, true);
+    update_worker_card(
+        state,
+        worker,
+        &mut job,
+        &format!("Running · {summary}"),
+        false,
+        None,
+    );
     state.worker_jobs.insert(job_id.clone(), job.clone());
 
     if let Some(mut entry) = state.workers.get_mut(&worker.id) {
@@ -1821,6 +2081,7 @@ async fn run_verify_and_retry_loop(
         }
         job.status = WorkerJobStatus::Verifying;
         job.verify_cmd = Some(verify_cmd.to_string());
+        update_worker_card(state, worker, job, "Verifying…", false, None);
         state.worker_jobs.insert(job.job_id.clone(), job.clone());
         state.emit(HubEvent::WorkerJobUpdated(job.clone()));
         state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
@@ -1878,7 +2139,11 @@ async fn run_verify_and_retry_loop(
         )
         .await;
 
-        if retry_count >= worker.max_verify_retries {
+        let cancelled = state
+            .streams
+            .get(&verify_stream_id)
+            .is_some_and(|stream| stream.status == StreamStatus::Cancelled);
+        if cancelled || retry_count >= worker.max_verify_retries {
             return VerifyLoopResult::Finished {
                 outcome: latest_outcome,
                 stream_id,
@@ -1905,8 +2170,6 @@ async fn run_verify_and_retry_loop(
             cwd,
             Some(&format!("Retry #{retry_count}")),
         );
-        job.status = WorkerJobStatus::Running;
-        job.stream_run_id = Some(stream_id.clone());
         state.worker_jobs.insert(job.job_id.clone(), job.clone());
 
         if let Some(mut entry) = state.workers.get_mut(&worker.id) {
@@ -2059,10 +2322,106 @@ fn acquire_worker_semaphores(
     Ok(acquired_ids)
 }
 
-fn release_worker_semaphores(state: &HubState, lease_ids: &[String]) {
-    for lid in lease_ids {
-        crate::gatekeeper::release_resource(state, Some(lid), None, None);
+struct WorkerLeases {
+    state: Arc<HubState>,
+    ids: Vec<String>,
+    renewal: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for WorkerLeases {
+    fn drop(&mut self) {
+        if let Some(renewal) = self.renewal.take() {
+            renewal.abort();
+        }
+        for id in &self.ids {
+            crate::gatekeeper::release_resource(&self.state, Some(id), None, None);
+        }
     }
+}
+
+type StartedWorker = (WorkerJob, String, PathBuf);
+
+fn start_worker_with_leases(
+    state: &Arc<HubState>,
+    worker: &WorkerView,
+    request: &DispatchWorkerRequest,
+    delegated_from: Option<String>,
+) -> Result<(StartedWorker, WorkerLeases), String> {
+    let _operations = state.worktree_operations.lock().unwrap();
+    if state.workers.get(&worker.id).is_some_and(|worker| {
+        matches!(
+            worker.status,
+            WorkerStatus::Running | WorkerStatus::Verifying
+        )
+    }) {
+        return Err(format!("Worker '{}' is already running", worker.id));
+    }
+    let id = Uuid::new_v4().to_string();
+    let verify = resolve_effective_verify_cmd(
+        state,
+        request.verify_cmd.as_deref(),
+        worker.verify_cmd.as_deref(),
+    );
+    let mut leases = WorkerLeases {
+        state: state.clone(),
+        ids: acquire_worker_semaphores(state, worker, verify.as_deref(), &id)?,
+        renewal: None,
+    };
+    let gatekeeper = state.config.read().unwrap().gatekeeper.clone();
+    if let Some(path) = request
+        .related_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && gatekeeper.enabled)
+    {
+        let claim = crate::gatekeeper::claim_resource(
+            state,
+            ClaimRequest {
+                agent_id: Some(worker.id.clone()),
+                resource: format!("file:{path}"),
+                mode: LeaseMode::Write,
+                ttl_sec: None,
+                reason: Some("Worker dispatch".into()),
+                justification: None,
+            },
+        );
+        let Some(lease) = claim.lease else {
+            let reason = claim
+                .reason
+                .unwrap_or_else(|| format!("File claim {:?}", claim.status));
+            return Err(if claim.status == ClaimStatus::PendingApproval {
+                format!(
+                    "CONFIRMATION_REQUIRED: approval_request {}: {reason}",
+                    claim.approval_id.unwrap_or_default()
+                )
+            } else if claim.status == ClaimStatus::Reconsider {
+                format!("RECONSIDER: {reason}")
+            } else {
+                reason
+            });
+        };
+        let ttl = (lease.expires_at - lease.acquired_at).num_seconds().max(1);
+        let lease_id = lease.lease_id;
+        leases.ids.push(lease_id.clone());
+        let renew_state = state.clone();
+        leases.renewal = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis((ttl as u64).saturating_mul(500))).await;
+                let Some(mut lease) = renew_state.leases.get_mut(&lease_id) else {
+                    break;
+                };
+                lease.expires_at = Utc::now() + chrono::Duration::seconds(ttl);
+                drop(lease);
+                renew_state.emit(HubEvent::LeasesUpdated(crate::gatekeeper::list_resources(
+                    &renew_state,
+                )));
+            }
+        }));
+    }
+    Ok((
+        start_worker_job(state, worker, request, delegated_from, id),
+        leases,
+    ))
 }
 
 pub async fn dispatch_worker(
@@ -2217,27 +2576,12 @@ async fn dispatch_worker_inner(
     };
 
     let wait_for_result = req.wait_for_result.unwrap_or(false);
-    let preview_job_id = Uuid::new_v4().to_string();
-    let preview_verify = resolve_effective_verify_cmd(
-        &state,
-        req.verify_cmd.as_deref(),
-        active_worker.verify_cmd.as_deref(),
-    );
-    let initial_semaphores = acquire_worker_semaphores(
-        &state,
-        &active_worker,
-        preview_verify.as_deref(),
-        &preview_job_id,
-    )?;
-
-    let (first_job, first_stream_id, first_cwd) = start_worker_job(
+    let ((first_job, first_stream_id, first_cwd), initial_leases) = start_worker_with_leases(
         &state,
         &active_worker,
         &req,
-        initial_delegated_to
-            .as_ref()
-            .map(|_| req.worker_id.clone()),
-    );
+        initial_delegated_to.as_ref().map(|_| req.worker_id.clone()),
+    )?;
     let first_job_id = first_job.job_id.clone();
     let first_stream_id_ret = first_stream_id.clone();
 
@@ -2252,7 +2596,7 @@ async fn dispatch_worker_inner(
         let mut current_stream_id = first_stream_id;
         let mut current_cwd = first_cwd;
         let mut current_delegated_to = bg_delegated_to;
-        let mut active_semaphores = initial_semaphores;
+        let mut active_leases = Some(initial_leases);
 
         let base_prompt =
             build_worker_task_prompt(&bg_req.task, bg_req.acceptance_criteria.as_deref());
@@ -2443,48 +2787,56 @@ async fn dispatch_worker_inner(
                 current_job.status = WorkerJobStatus::Failed;
                 current_job.error = Some(reason.clone());
                 current_job.finished_at = Some(Utc::now());
+                let message = summarize_for_board("", Some(&reason), false);
+                update_worker_card(
+                    &bg_state,
+                    &current_worker,
+                    &mut current_job,
+                    &format!("[failed] {message}"),
+                    false,
+                    q_outcome.exit_code,
+                );
                 bg_state
                     .worker_jobs
                     .insert(current_job.job_id.clone(), current_job.clone());
                 bg_state.emit(HubEvent::WorkerJobUpdated(current_job.clone()));
                 bg_state.emit(HubEvent::WorkerPoolUpdated(bg_state.worker_pool_snapshot()));
 
-                release_worker_semaphores(&bg_state, &active_semaphores);
-                active_semaphores.clear();
+                drop(active_leases.take());
 
                 if let Some(fb) =
                     find_fallback_worker(&bg_state, &current_worker.id, &mut tried_workers)
                 {
                     let prev_id = current_worker.id.clone();
-                    let fb_verify = resolve_effective_verify_cmd(
-                        &bg_state,
-                        bg_req.verify_cmd.as_deref(),
-                        fb.verify_cmd.as_deref(),
-                    );
-                    let fb_sem_id = Uuid::new_v4().to_string();
-                    match acquire_worker_semaphores(&bg_state, &fb, fb_verify.as_deref(), &fb_sem_id)
-                    {
-                        Ok(sems) => active_semaphores = sems,
-                        Err(sem_err) => {
-                            let avail = list_available_workers(&bg_state);
-                            break DispatchWorkerResponse {
-                                status: "exhausted".to_string(),
-                                worker_id: bg_req.worker_id.clone(),
-                                job_id: Some(current_job.job_id.clone()),
-                                stream_run_id: Some(current_stream_id.clone()),
-                                delegated_to: current_delegated_to.clone(),
-                                summary: None,
-                                reason: Some(format!("{reason} (fallback blocked: {sem_err})")),
-                                changed_files: Vec::new(),
-                                available_workers: avail,
-                                verified: None,
-                                diff_stat: None,
-                                verify_cmd: current_job.verify_cmd.clone(),
-                                verify_output: current_job.verify_output.clone(),
-                                verify_attempts: Some(current_job.verify_attempts),
-                            };
-                        }
-                    }
+                    let ((next_job, next_stream_id, next_cwd), next_leases) =
+                        match start_worker_with_leases(
+                            &bg_state,
+                            &fb,
+                            &bg_req,
+                            Some(prev_id.clone()),
+                        ) {
+                            Ok(started) => started,
+                            Err(sem_err) => {
+                                let avail = list_available_workers(&bg_state);
+                                break DispatchWorkerResponse {
+                                    status: "exhausted".to_string(),
+                                    worker_id: bg_req.worker_id.clone(),
+                                    job_id: Some(current_job.job_id.clone()),
+                                    stream_run_id: Some(current_stream_id.clone()),
+                                    delegated_to: current_delegated_to.clone(),
+                                    summary: None,
+                                    reason: Some(format!("{reason} (fallback blocked: {sem_err})")),
+                                    changed_files: Vec::new(),
+                                    available_workers: avail,
+                                    verified: None,
+                                    diff_stat: None,
+                                    verify_cmd: current_job.verify_cmd.clone(),
+                                    verify_output: current_job.verify_output.clone(),
+                                    verify_attempts: Some(current_job.verify_attempts),
+                                };
+                            }
+                        };
+                    active_leases = Some(next_leases);
                     current_delegated_to = Some(fb.id.clone());
                     bg_state.post_board_message_with_meta(
                         "system",
@@ -2503,8 +2855,6 @@ async fn dispatch_worker_inner(
                             "related_path": bg_req.related_path,
                         })),
                     );
-                    let (next_job, next_stream_id, next_cwd) =
-                        start_worker_job(&bg_state, &fb, &bg_req, Some(prev_id));
                     current_worker = fb;
                     current_job = next_job;
                     current_stream_id = next_stream_id;
@@ -2588,15 +2938,6 @@ async fn dispatch_worker_inner(
             current_job.error = job_error.clone();
             current_job.changed_files = changed_files.clone();
             current_job.finished_at = Some(Utc::now());
-            bg_state
-                .worker_jobs
-                .insert(current_job.job_id.clone(), current_job.clone());
-
-            set_worker_finished_status(&bg_state, &current_worker.id, job_error.clone());
-
-            bg_state.emit(HubEvent::WorkerJobUpdated(current_job.clone()));
-            bg_state.emit(HubEvent::WorkerPoolUpdated(bg_state.worker_pool_snapshot()));
-
             let status_tag = if verify_ran {
                 if verify_passed {
                     "verified"
@@ -2619,25 +2960,25 @@ async fn dispatch_worker_inner(
             } else {
                 "[failed]"
             };
-            let board_content = match bg_req.requested_by.as_deref() {
-                Some(req_by) if !req_by.trim().is_empty() && req_by != "user" => {
-                    format!("@{req_by} {board_marker} {summary}")
-                }
-                _ => format!("{board_marker} {summary}"),
-            };
-            let board_related = bg_req
-                .related_path
-                .clone()
-                .or_else(|| changed_files.first().cloned());
-            let evidence_meta =
-                build_evidence_metadata(&current_worker, &current_job, verify_ran, verify_exit_code);
-            bg_state.post_board_message_with_meta(
-                &current_worker.id,
-                bg_req.requested_by.clone(),
-                board_content,
-                board_related,
-                Some(evidence_meta),
+            let brief_summary =
+                summarize_for_board(&final_outcome.output, job_error.as_deref(), overall_success);
+            update_worker_card(
+                &bg_state,
+                &current_worker,
+                &mut current_job,
+                &format!("{board_marker} {brief_summary}"),
+                verify_ran,
+                verify_exit_code,
             );
+            bg_state
+                .worker_jobs
+                .insert(current_job.job_id.clone(), current_job.clone());
+
+            drop(active_leases.take());
+            set_worker_finished_status(&bg_state, &current_worker.id, job_error.clone());
+
+            bg_state.emit(HubEvent::WorkerJobUpdated(current_job.clone()));
+            bg_state.emit(HubEvent::WorkerPoolUpdated(bg_state.worker_pool_snapshot()));
 
             if !final_outcome.success && (!verify_ran || verify_passed) {
                 let err_tail = job_error.as_deref().unwrap_or(&summary);
@@ -2648,8 +2989,6 @@ async fn dispatch_worker_inner(
                 )
                 .await;
             }
-
-            release_worker_semaphores(&bg_state, &active_semaphores);
 
             break DispatchWorkerResponse {
                 status: status_tag.to_string(),
@@ -2669,6 +3008,7 @@ async fn dispatch_worker_inner(
             };
         };
 
+        drop(active_leases);
         let _ = result_tx.send(final_response);
     });
 
@@ -2709,6 +3049,12 @@ pub async fn rerun_worker_verify(
             .map(|e| e.value().clone())
             .ok_or_else(|| format!("unknown worker: {worker_id}"))?;
 
+        if matches!(
+            worker.status,
+            WorkerStatus::Running | WorkerStatus::Verifying
+        ) {
+            return Err(format!("Worker '{worker_id}' is already running"));
+        }
         let existing_job = if let Some(ref jid) = non_empty_trimmed(req.job_id.as_deref()) {
             Some(
                 state
@@ -2728,6 +3074,12 @@ pub async fn rerun_worker_verify(
             jobs.into_iter().next()
         };
 
+        if existing_job
+            .as_ref()
+            .is_some_and(|job| job.worker_id != worker_id)
+        {
+            return Err(format!("The job does not belong to worker '{worker_id}'"));
+        }
         if existing_job.as_ref().is_some_and(|job| {
             job.land_status
                 .is_some_and(|status| status != crate::models::WorktreeLandStatus::Ready)
@@ -2757,6 +3109,7 @@ pub async fn rerun_worker_verify(
         };
 
         let mut job = existing_job.unwrap_or_else(|| WorkerJob {
+            board_message_id: None,
             land_status: None,
             job_id: Uuid::new_v4().to_string(),
             worker_id: worker.id.clone(),
@@ -2794,6 +3147,7 @@ pub async fn rerun_worker_verify(
         }
         job.status = WorkerJobStatus::Verifying;
         job.verify_cmd = Some(effective_verify_cmd.clone());
+        update_worker_card(&state, &worker, &mut job, "Verifying…", false, None);
         state.worker_jobs.insert(job.job_id.clone(), job.clone());
         state.emit(HubEvent::WorkerJobUpdated(job.clone()));
         state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
@@ -2842,6 +3196,30 @@ pub async fn rerun_worker_verify(
             .or_else(|| Some("Verification failed".to_string()))
     };
 
+    let summary_text = if verify_passed {
+        let cmd = strip_terminal_controls(&effective_verify_cmd)
+            .lines()
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("Verified: {cmd}")
+    } else {
+        let code = verify_exit_code.map_or_else(|| "unknown".into(), |code| code.to_string());
+        let error = strip_terminal_controls(verify_output.as_deref().unwrap_or_default());
+        let last = error
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("Verification failed");
+        format!("Verify failed (exit {code}): {last}")
+    };
+    update_worker_card(
+        &state,
+        &worker,
+        &mut job,
+        &summary_text,
+        true,
+        verify_exit_code,
+    );
     state.worker_jobs.insert(job.job_id.clone(), job.clone());
     if let Some(mut entry) = state.workers.get_mut(&worker.id) {
         entry.last_stream_id = Some(verify_stream_id);
@@ -2850,33 +3228,6 @@ pub async fn rerun_worker_verify(
 
     state.emit(HubEvent::WorkerJobUpdated(job.clone()));
     state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
-
-    let board_marker = if verify_passed {
-        "[done] Verified ✓"
-    } else {
-        "[failed] Failed ✗"
-    };
-    let summary_text = verify_output
-        .clone()
-        .unwrap_or_else(|| format!("Verify `{effective_verify_cmd}`"));
-    let board_content = match job.requested_by.as_deref() {
-        Some(req_by) if !req_by.trim().is_empty() && req_by != "user" => {
-            format!("@{req_by} {board_marker} {summary_text}")
-        }
-        _ => format!("{board_marker} {summary_text}"),
-    };
-    let board_related = job
-        .related_path
-        .clone()
-        .or_else(|| changed_files.first().cloned());
-    let evidence_meta = build_evidence_metadata(&worker, &job, true, verify_exit_code);
-    state.post_board_message_with_meta(
-        &worker.id,
-        job.requested_by.clone(),
-        board_content,
-        board_related,
-        Some(evidence_meta),
-    );
 
     if !verify_passed {
         let err_tail = verify_output.as_deref().unwrap_or("Verification failed");
@@ -3231,6 +3582,23 @@ mod tests {
                 cwd: None,
             },
         }
+    }
+
+    #[test]
+    fn board_summary_keeps_the_conclusion_and_strips_terminal_noise() {
+        let output = format!("{}\n\n\x1b[32mConclusion\x1b[0m\nDetails\nNext action\nFourth line\n```rust\nignored\n```", "x".repeat(2000));
+        assert_eq!(
+            summarize_for_board(&output, None, true),
+            "Conclusion\nDetails\nNext action"
+        );
+        assert!(summarize_output(&output, None, true).starts_with(&"x".repeat(1500)));
+        assert_eq!(
+            summarize_for_board("setup\nerror: broken\ntrailer", None, false),
+            "error: broken"
+        );
+        let clipped = summarize_for_board(&"한".repeat(300), None, true);
+        assert_eq!(clipped.chars().count(), 280);
+        assert!(clipped.ends_with('…'));
     }
 
     #[test]

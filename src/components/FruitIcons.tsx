@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 
 export const FRUIT_KINDS = [
   "orange",
@@ -115,12 +115,20 @@ export function getFruitPastelColor(fruit: FruitKind): string {
 }
 
 export const PINEAPPLE_SVG_INNER = [
-  '<path d="M7.2 4.3C7.4 6.7 9.1 8.1 11.2 8.4C10.6 6.3 9.2 4.8 7.2 4.3Z" fill="#10B981" stroke="#059669" stroke-width="1.25" stroke-linejoin="round"/>',
-  '<path d="M16.8 4.3C16.6 6.7 14.9 8.1 12.8 8.4C13.4 6.3 14.8 4.8 16.8 4.3Z" fill="#10B981" stroke="#059669" stroke-width="1.25" stroke-linejoin="round"/>',
-  '<path d="M12 2.2C10.3 4.4 10.3 7.1 12 8.4C13.7 7.1 13.7 4.4 12 2.2Z" fill="#34D399" stroke="#059669" stroke-width="1.25" stroke-linejoin="round"/>',
-  '<rect x="6.5" y="7.8" width="11" height="13.8" rx="5.5" fill="#FCD34D" stroke="#D97706" stroke-width="1.4"/>',
-  '<path d="M9.2 10.8L14.8 16.4M14.8 10.8L9.2 16.4M8.4 14.4L12.2 18.2M15.6 14.4L11.8 18.2" stroke="#F59E0B" stroke-width="1.15" stroke-linecap="round" opacity="0.72"/>',
-  '<path d="M8.8 11.2A3.2 3.2 0 0 1 11.1 9.3" stroke="#FEF3C7" stroke-width="1.25" stroke-linecap="round"/>',
+  '<path d="M11.1 8.9C8.8 8.2 6.4 6.6 5.2 4.6C7.5 4.7 9.9 6.0 11.4 8.3Z" fill="#059669" stroke="#047857" stroke-width="0.9" stroke-linejoin="round"/>',
+  '<path d="M12.9 8.9C15.2 8.2 17.6 6.6 18.8 4.6C16.5 4.7 14.1 6.0 12.6 8.3Z" fill="#059669" stroke="#047857" stroke-width="0.9" stroke-linejoin="round"/>',
+  '<path d="M11.5 8.8C9.4 7.4 8.0 5.2 7.7 2.8C9.8 3.6 11.3 5.6 11.9 8.3Z" fill="#10B981" stroke="#047857" stroke-width="0.95" stroke-linejoin="round"/>',
+  '<path d="M12.5 8.8C14.6 7.4 16.0 5.2 16.3 2.8C14.2 3.6 12.7 5.6 12.1 8.3Z" fill="#10B981" stroke="#047857" stroke-width="0.95" stroke-linejoin="round"/>',
+  '<path d="M12 1.6C10.2 3.9 10.3 6.9 12 9.0C13.7 6.9 13.8 3.9 12 1.6Z" fill="#34D399" stroke="#047857" stroke-width="1.0" stroke-linejoin="round"/>',
+  '<path d="M12 8.2C16.0 8.2 18.5 11.1 18.5 15.2C18.5 19.6 15.9 22.4 12 22.4C8.1 22.4 5.5 19.6 5.5 15.2C5.5 11.1 8.0 8.2 12 8.2Z" fill="#FDE047" stroke="#B45309" stroke-width="1.25" stroke-linejoin="round"/>',
+  '<path d="M7.6 11.7C8.2 10.3 9.4 9.5 10.9 9.2" stroke="#FEF9C3" stroke-width="1.2" stroke-linecap="round"/>',
+  '<ellipse cx="8.7" cy="16.4" rx="1.1" ry="0.65" fill="#FB7185" opacity="0.38"/>',
+  '<ellipse cx="15.3" cy="16.4" rx="1.1" ry="0.65" fill="#FB7185" opacity="0.38"/>',
+  '<circle cx="9.9" cy="15.0" r="1.05" fill="#2A211C"/>',
+  '<circle cx="9.55" cy="14.65" r="0.35" fill="#FFFFFF"/>',
+  '<circle cx="14.1" cy="15.0" r="1.05" fill="#2A211C"/>',
+  '<circle cx="13.75" cy="14.65" r="0.35" fill="#FFFFFF"/>',
+  '<path d="M11.35 16.2Q12 16.95 12.65 16.2" stroke="#2A211C" stroke-width="1.0" stroke-linecap="round" fill="none"/>',
 ].join("");
 
 export const PINEAPPLE_FAVICON_DATA_URI = `data:image/svg+xml,${encodeURIComponent(
@@ -553,6 +561,11 @@ export interface PineappleLogoProps {
 }
 
 export function PineappleLogo({ size = 20, className }: PineappleLogoProps) {
+  const uid = useId();
+  const bodyGradId = `${uid}-body`;
+  const leafGradId = `${uid}-leaf`;
+  const clipId = `${uid}-clip`;
+
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -563,36 +576,108 @@ export function PineappleLogo({ size = 20, className }: PineappleLogoProps) {
       className={className}
       aria-label="Pineburst Pineapple Logo"
     >
+      <defs>
+        <radialGradient id={bodyGradId} cx="38%" cy="28%" r="72%">
+          <stop offset="0%" stopColor="#FEF08A" />
+          <stop offset="38%" stopColor="#FDE047" />
+          <stop offset="78%" stopColor="#FBBF24" />
+          <stop offset="100%" stopColor="#E58E12" />
+        </radialGradient>
+        <linearGradient id={leafGradId} x1="12" y1="1.6" x2="12" y2="9.2" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#6EE7B7" />
+          <stop offset="50%" stopColor="#34D399" />
+          <stop offset="100%" stopColor="#059669" />
+        </linearGradient>
+        <clipPath id={clipId}>
+          <path d="M12 8.2C16.0 8.2 18.5 11.1 18.5 15.2C18.5 19.6 15.9 22.4 12 22.4C8.1 22.4 5.5 19.6 5.5 15.2C5.5 11.1 8.0 8.2 12 8.2Z" />
+        </clipPath>
+      </defs>
+      {/* Subtle Pineburst sparkle */}
       <path
-        d="M7.2 4.3C7.4 6.7 9.1 8.1 11.2 8.4C10.6 6.3 9.2 4.8 7.2 4.3Z"
+        d="M20.4 3.4L20.8 4.4L21.8 4.8L20.8 5.2L20.4 6.2L20.0 5.2L19.0 4.8L20.0 4.4Z"
+        fill="#FDE047"
+        opacity={0.95}
+      />
+      {/* Back outer leaves */}
+      <path
+        d="M11.1 8.9C8.8 8.2 6.4 6.6 5.2 4.6C7.5 4.7 9.9 6.0 11.4 8.3Z"
+        fill="#059669"
+        stroke="#047857"
+        strokeWidth={0.85}
+        strokeLinejoin="round"
+      />
+      <path
+        d="M12.9 8.9C15.2 8.2 17.6 6.6 18.8 4.6C16.5 4.7 14.1 6.0 12.6 8.3Z"
+        fill="#059669"
+        stroke="#047857"
+        strokeWidth={0.85}
+        strokeLinejoin="round"
+      />
+      {/* Mid leaves */}
+      <path
+        d="M11.5 8.8C9.4 7.4 8.0 5.2 7.7 2.8C9.8 3.6 11.3 5.6 11.9 8.3Z"
         fill="#10B981"
-        stroke="#059669"
-        strokeWidth={1.25}
+        stroke="#047857"
+        strokeWidth={0.9}
         strokeLinejoin="round"
       />
       <path
-        d="M16.8 4.3C16.6 6.7 14.9 8.1 12.8 8.4C13.4 6.3 14.8 4.8 16.8 4.3Z"
+        d="M12.5 8.8C14.6 7.4 16.0 5.2 16.3 2.8C14.2 3.6 12.7 5.6 12.1 8.3Z"
         fill="#10B981"
-        stroke="#059669"
-        strokeWidth={1.25}
+        stroke="#047857"
+        strokeWidth={0.9}
         strokeLinejoin="round"
       />
+      {/* Center hero leaf */}
       <path
-        d="M12 2.2C10.3 4.4 10.3 7.1 12 8.4C13.7 7.1 13.7 4.4 12 2.2Z"
-        fill="#34D399"
-        stroke="#059669"
-        strokeWidth={1.25}
+        d="M12 1.6C10.2 3.9 10.3 6.9 12 9.0C13.7 6.9 13.8 3.9 12 1.6Z"
+        fill={`url(#${leafGradId})`}
+        stroke="#047857"
+        strokeWidth={0.95}
         strokeLinejoin="round"
       />
-      <rect x={6.5} y={7.8} width={11} height={13.8} rx={5.5} fill="#FCD34D" stroke="#D97706" strokeWidth={1.4} />
+      {/* Plump golden pineapple body */}
       <path
-        d="M9.2 10.8L14.8 16.4M14.8 10.8L9.2 16.4M8.4 14.4L12.2 18.2M15.6 14.4L11.8 18.2"
-        stroke="#F59E0B"
+        d="M12 8.2C16.0 8.2 18.5 11.1 18.5 15.2C18.5 19.6 15.9 22.4 12 22.4C8.1 22.4 5.5 19.6 5.5 15.2C5.5 11.1 8.0 8.2 12 8.2Z"
+        fill={`url(#${bodyGradId})`}
+      />
+      <g clipPath={`url(#${clipId})`}>
+        <path
+          d="M5.5 12.2L15.8 22.5M8.2 9.8L18.8 20.4M18.5 12.2L8.2 22.5M15.8 9.8L5.2 20.4"
+          stroke="#D97706"
+          strokeWidth={0.7}
+          strokeLinecap="round"
+          opacity={0.28}
+        />
+        <ellipse cx={12} cy={15.2} rx={4.2} ry={3.2} fill="#FDE047" opacity={0.85} />
+        <path
+          d="M7.6 11.7C8.2 10.3 9.4 9.5 10.9 9.2"
+          stroke="#FEF9C3"
+          strokeWidth={1.15}
+          strokeLinecap="round"
+          opacity={0.9}
+        />
+      </g>
+      <path
+        d="M12 8.2C16.0 8.2 18.5 11.1 18.5 15.2C18.5 19.6 15.9 22.4 12 22.4C8.1 22.4 5.5 19.6 5.5 15.2C5.5 11.1 8.0 8.2 12 8.2Z"
+        stroke="#B45309"
         strokeWidth={1.15}
-        strokeLinecap="round"
-        opacity={0.72}
+        strokeLinejoin="round"
       />
-      <path d="M8.8 11.2A3.2 3.2 0 0 1 11.1 9.3" stroke="#FEF3C7" strokeWidth={1.25} strokeLinecap="round" />
+      {/* Cute rosy cheeks, glossy eyes & friendly smile */}
+      <ellipse cx={8.7} cy={16.4} rx={1.05} ry={0.62} fill="#FB7185" opacity={0.38} />
+      <ellipse cx={15.3} cy={16.4} rx={1.05} ry={0.62} fill="#FB7185" opacity={0.38} />
+      <circle cx={9.9} cy={15.0} r={1.0} fill={EYE_INK} />
+      <circle cx={9.58} cy={14.68} r={0.34} fill="#FFFFFF" />
+      <circle cx={14.1} cy={15.0} r={1.0} fill={EYE_INK} />
+      <circle cx={13.78} cy={14.68} r={0.34} fill="#FFFFFF" />
+      <path
+        d="M11.35 16.2Q12 16.95 12.65 16.2"
+        stroke={EYE_INK}
+        strokeWidth={0.95}
+        strokeLinecap="round"
+        fill="none"
+      />
     </svg>
   );
 }
@@ -604,12 +689,12 @@ export interface PineappleMascotProps {
 }
 
 const PINEAPPLE_FACE_ANCHOR: FaceAnchor = {
-  lx: 9.8,
-  ly: 14.2,
-  rx: 14.2,
-  ry: 14.2,
-  sweatX: 17.6,
-  sweatY: 10.2,
+  lx: 9.9,
+  ly: 15.0,
+  rx: 14.1,
+  ry: 15.0,
+  sweatX: 17.8,
+  sweatY: 11.0,
 };
 
 /**
@@ -620,13 +705,19 @@ export function PineappleMascot({
   size = 48,
   className,
 }: PineappleMascotProps) {
+  const uid = useId();
+  const bodyGradId = `${uid}-mbody`;
+  const leafGradId = `${uid}-mleaf`;
+  const clipId = `${uid}-mclip`;
   const animClass =
     expression === "running"
       ? "pine-avatar-bounce"
       : expression === "standby"
-        ? "opacity-80"
+        ? "opacity-85"
         : "";
   const mergedClassName = [animClass, className].filter(Boolean).join(" ") || undefined;
+  const showSmile =
+    expression === "neutral" || expression === "running" || expression === "verified";
 
   return (
     <svg
@@ -639,10 +730,26 @@ export function PineappleMascot({
       style={{ overflow: "visible" }}
       aria-label={`Pineburst mascot (${expression})`}
     >
+      <defs>
+        <radialGradient id={bodyGradId} cx="38%" cy="28%" r="72%">
+          <stop offset="0%" stopColor="#FEF08A" />
+          <stop offset="38%" stopColor="#FDE047" />
+          <stop offset="78%" stopColor="#FBBF24" />
+          <stop offset="100%" stopColor="#E58E12" />
+        </radialGradient>
+        <linearGradient id={leafGradId} x1="12" y1="1.6" x2="12" y2="9.2" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#6EE7B7" />
+          <stop offset="50%" stopColor="#34D399" />
+          <stop offset="100%" stopColor="#059669" />
+        </linearGradient>
+        <clipPath id={clipId}>
+          <path d="M12 8.2C16.0 8.2 18.5 11.1 18.5 15.2C18.5 19.6 15.9 22.4 12 22.4C8.1 22.4 5.5 19.6 5.5 15.2C5.5 11.1 8.0 8.2 12 8.2Z" />
+        </clipPath>
+      </defs>
       {expression === "verifying" && (
         <circle
           cx={12}
-          cy={14.5}
+          cy={15.0}
           r={10.2}
           stroke="#FBBF24"
           strokeWidth={1.2}
@@ -650,50 +757,79 @@ export function PineappleMascot({
         />
       )}
       <path
-        d="M7.2 4.3C7.4 6.7 9.1 8.1 11.2 8.4C10.6 6.3 9.2 4.8 7.2 4.3Z"
+        d="M11.1 8.9C8.8 8.2 6.4 6.6 5.2 4.6C7.5 4.7 9.9 6.0 11.4 8.3Z"
+        fill="#059669"
+        stroke="#047857"
+        strokeWidth={0.85}
+        strokeLinejoin="round"
+      />
+      <path
+        d="M12.9 8.9C15.2 8.2 17.6 6.6 18.8 4.6C16.5 4.7 14.1 6.0 12.6 8.3Z"
+        fill="#059669"
+        stroke="#047857"
+        strokeWidth={0.85}
+        strokeLinejoin="round"
+      />
+      <path
+        d="M11.5 8.8C9.4 7.4 8.0 5.2 7.7 2.8C9.8 3.6 11.3 5.6 11.9 8.3Z"
         fill="#10B981"
-        stroke="#059669"
-        strokeWidth={1.25}
+        stroke="#047857"
+        strokeWidth={0.9}
         strokeLinejoin="round"
       />
       <path
-        d="M16.8 4.3C16.6 6.7 14.9 8.1 12.8 8.4C13.4 6.3 14.8 4.8 16.8 4.3Z"
+        d="M12.5 8.8C14.6 7.4 16.0 5.2 16.3 2.8C14.2 3.6 12.7 5.6 12.1 8.3Z"
         fill="#10B981"
-        stroke="#059669"
-        strokeWidth={1.25}
+        stroke="#047857"
+        strokeWidth={0.9}
         strokeLinejoin="round"
       />
       <path
-        d="M12 2.2C10.3 4.4 10.3 7.1 12 8.4C13.7 7.1 13.7 4.4 12 2.2Z"
-        fill="#34D399"
-        stroke="#059669"
-        strokeWidth={1.25}
-        strokeLinejoin="round"
-      />
-      <rect
-        x={6.5}
-        y={7.8}
-        width={11}
-        height={13.8}
-        rx={5.5}
-        fill="#FCD34D"
-        stroke="#D97706"
-        strokeWidth={1.4}
-      />
-      <path
-        d="M8.6 17.5L15.4 17.5M9.2 19.3L14.8 19.3M9.5 11.1L14.5 11.1"
-        stroke="#F59E0B"
+        d="M12 1.6C10.2 3.9 10.3 6.9 12 9.0C13.7 6.9 13.8 3.9 12 1.6Z"
+        fill={`url(#${leafGradId})`}
+        stroke="#047857"
         strokeWidth={0.95}
-        strokeLinecap="round"
-        opacity={0.42}
+        strokeLinejoin="round"
       />
       <path
-        d="M8.8 11.2A3.2 3.2 0 0 1 11.1 9.3"
-        stroke="#FEF3C7"
-        strokeWidth={1.25}
-        strokeLinecap="round"
+        d="M12 8.2C16.0 8.2 18.5 11.1 18.5 15.2C18.5 19.6 15.9 22.4 12 22.4C8.1 22.4 5.5 19.6 5.5 15.2C5.5 11.1 8.0 8.2 12 8.2Z"
+        fill={`url(#${bodyGradId})`}
       />
+      <g clipPath={`url(#${clipId})`}>
+        <path
+          d="M5.5 12.2L15.8 22.5M8.2 9.8L18.8 20.4M18.5 12.2L8.2 22.5M15.8 9.8L5.2 20.4"
+          stroke="#D97706"
+          strokeWidth={0.65}
+          strokeLinecap="round"
+          opacity={0.25}
+        />
+        <ellipse cx={12} cy={15.2} rx={4.4} ry={3.3} fill="#FDE047" opacity={0.88} />
+        <path
+          d="M7.6 11.7C8.2 10.3 9.4 9.5 10.9 9.2"
+          stroke="#FEF9C3"
+          strokeWidth={1.15}
+          strokeLinecap="round"
+          opacity={0.9}
+        />
+      </g>
+      <path
+        d="M12 8.2C16.0 8.2 18.5 11.1 18.5 15.2C18.5 19.6 15.9 22.4 12 22.4C8.1 22.4 5.5 19.6 5.5 15.2C5.5 11.1 8.0 8.2 12 8.2Z"
+        stroke="#B45309"
+        strokeWidth={1.15}
+        strokeLinejoin="round"
+      />
+      <ellipse cx={8.7} cy={16.5} rx={1.05} ry={0.62} fill="#FB7185" opacity={0.36} />
+      <ellipse cx={15.3} cy={16.5} rx={1.05} ry={0.62} fill="#FB7185" opacity={0.36} />
       {renderMinimalEyes(PINEAPPLE_FACE_ANCHOR, expression, true)}
+      {showSmile && (
+        <path
+          d="M11.35 16.4Q12 17.15 12.65 16.4"
+          stroke={EYE_INK}
+          strokeWidth={0.95}
+          strokeLinecap="round"
+          fill="none"
+        />
+      )}
     </svg>
   );
 }

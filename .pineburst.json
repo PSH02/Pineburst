@@ -1,0 +1,128 @@
+{
+  "presets": [],
+  "lsp": {},
+  "hooks": {
+    "enabled": false,
+    "auto_follow": false,
+    "destructive_patterns": []
+  },
+  "worker_pool": {
+    "enabled": true,
+    "default_verify_cmd": null,
+    "workers": [
+      {
+        "id": "worktree-landing",
+        "display_name": "Codex · Worktree Landing",
+        "role": "Rust and React implementation",
+        "fruit_icon": null,
+        "enabled": false,
+        "auto_worktree": true,
+        "fallback_worker_id": null,
+        "tier": "heavy",
+        "verify_cmd": null,
+        "max_verify_retries": 0,
+        "max_diff_lines": null,
+        "runner": {
+          "type": "cli",
+          "command": "/var/folders/fs/706603d102n_bzm_3lg5_mx80000gn/T/pine-worktree-landing-i4wp9ewt/runner",
+          "args": [
+            "{{prompt}}"
+          ],
+          "cwd": null
+        }
+      }
+    ]
+  },
+  "librarian": {
+    "enabled": true,
+    "worker_id": "librarian",
+    "doc_roots": [
+      "docs",
+      "README.md",
+      "ARCHITECTURE.md"
+    ],
+    "ignore_patterns": [
+      ".git",
+      "node_modules",
+      "target",
+      "dist",
+      ".pineburst-worktrees"
+    ],
+    "default_brief_max_tokens": 2400,
+    "always_include_excluded_candidates": true,
+    "auto_inject_worker_brief": true,
+    "tidy_rules": {
+      "max_moves_per_plan": 20,
+      "require_worktree": true,
+      "require_verify_pass": true
+    }
+  },
+  "research": {
+    "root": "docs/research",
+    "default_expires_after_days": 90,
+    "check_related_deps_staleness": true,
+    "include_in_brief": true
+  },
+  "architecture_guard": {
+    "enabled": true,
+    "ratchet_diff_only": true,
+    "reconsider_max_diff_lines": 40,
+    "canonical": [],
+    "do_not_mimic": [],
+    "frozen_paths": [],
+    "forbidden_imports": [],
+    "max_file_lines_on_growth": 500
+  },
+  "gatekeeper": {
+    "enabled": true,
+    "default_lease_ttl_sec": 300,
+    "soft_lock_warning": true,
+    "protected_paths": [
+      ".pineburst.json",
+      "src-tauri/Cargo.toml",
+      "package.json"
+    ],
+    "require_approval_for": [
+      "protected_paths",
+      "folder_tidy",
+      "git_push"
+    ],
+    "resource_limits": {}
+  },
+  "orchestration": {
+    "enabled": true,
+    "auto_inject_hint_in_brief": true,
+    "default_escalation_policy": "retry_then_escalate",
+    "external_skill_path": null,
+    "custom_rules": [],
+    "playbooks": {}
+  },
+  "proactive": {
+    "enabled": true,
+    "worker_id": "librarian",
+    "prompt_language": "ko",
+    "focus_guard_sec": 45,
+    "max_per_hour": 3,
+    "topic_cooldown_min": 60,
+    "max_prompt_chars": 350,
+    "triggers": {
+      "thrashing": {
+        "enabled": true,
+        "failure_threshold": 3,
+        "window_min": 10
+      },
+      "post_milestone": {
+        "enabled": true,
+        "min_diff_lines": 40,
+        "idle_after_sec": 120
+      },
+      "hygiene_alert": {
+        "enabled": true
+      },
+      "welcome_back": {
+        "enabled": true,
+        "away_threshold_hours": 4
+      }
+    }
+  }
+}

@@ -186,7 +186,8 @@ export function PresetModal({
 
   const agentInstallPrompt = t("settings.agentInstallPrompt");
   const installScriptCommand = "./scripts/install.sh --agent auto";
-  const cliSetupVerifyCommand = "pine setup --agent auto --hooks && pine doctor";
+  const onDemandSetupCommand = "pine setup --agent auto";
+  const cliSetupVerifyCommand = "pine setup --agent auto --mode full && pine doctor";
   const cliUninstallCommand = "pine uninstall --agent auto";
 
   if (!open) return null;
@@ -406,63 +407,28 @@ export function PresetModal({
             </div>
           ) : (
             <div className="space-y-3.5">
-              {/* Install via Agent (Natural Language & CLI) */}
-              <section className="rounded-2xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-4 shadow-[var(--pb-shadow-sm)]">
-                <div className="mb-3">
-                  <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[var(--pb-text)]">
-                    <Sparkles className="h-3.5 w-3.5 text-[var(--pb-accent)]" />
-                    <span>{t("settings.agentInstallTitle")}</span>
-                  </h3>
-                  <p className="mt-1 text-[11px] leading-relaxed text-[var(--pb-text-muted)]">
-                    {t("settings.agentInstallHint")}
-                  </p>
-                </div>
-
-                <div className="space-y-2.5">
-                  <div>
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-[var(--pb-text-muted)]">
-                        {t("settings.agentInstallPromptLabel")}
-                      </span>
-                      <CopyButton text={agentInstallPrompt} />
-                    </div>
-                    <p className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] p-2.5 text-[11px] leading-relaxed text-[var(--pb-text)]">
-                      {agentInstallPrompt}
-                    </p>
+              <section className="space-y-2 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-3.5">
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold">
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--pb-accent)]" />
+                  {t("settings.onDemandTitle")}
+                </h3>
+                <p className="text-[11px] text-[var(--pb-text-muted)]">{t("settings.onDemandHint")}</p>
+                {[onDemandSetupCommand, t("settings.onDemandExample"), installScriptCommand, agentInstallPrompt].map((value, index) => (
+                  <div key={value} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--pb-subtle)] px-2 py-1.5">
+                    <span className={`min-w-0 break-words text-[11px] ${index < 3 ? "font-mono" : ""}`}>{value}</span>
+                    <CopyButton text={value} />
                   </div>
-
-                  <div>
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-[var(--pb-text-muted)]">
-                        {t("settings.agentInstallCliLabel")}
-                      </span>
-                      <CopyButton text={installScriptCommand} />
-                    </div>
-                    <pre className="overflow-x-auto rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-3 py-2 font-mono text-[11px] text-[var(--pb-text)]">
-                      {installScriptCommand}
-                    </pre>
+                ))}
+              </section>
+              <section className="space-y-2 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-3.5">
+                <h3 className="text-xs font-semibold">{t("settings.alwaysOnTitle")}</h3>
+                <p className="text-[11px] text-[var(--pb-text-muted)]">{t("settings.alwaysOnHint")}</p>
+                {[cliSetupVerifyCommand, cliUninstallCommand].map((value) => (
+                  <div key={value} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--pb-subtle)] px-2 py-1.5">
+                    <code className="min-w-0 break-words text-[11px]">{value}</code>
+                    <CopyButton text={value} />
                   </div>
-
-                  <div>
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-[var(--pb-text-muted)]">
-                        {t("settings.agentInstallVerifyLabel")}
-                      </span>
-                      <CopyButton text={cliSetupVerifyCommand} />
-                    </div>
-                    <div className="space-y-1.5">
-                      <pre className="overflow-x-auto rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-3 py-2 font-mono text-[11px] text-[var(--pb-text)]">
-                        {cliSetupVerifyCommand}
-                      </pre>
-                      <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-3 py-1.5">
-                        <code className="overflow-x-auto font-mono text-[11px] text-[var(--pb-text-muted)]">
-                          {cliUninstallCommand}
-                        </code>
-                        <CopyButton text={cliUninstallCommand} />
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                ))}
               </section>
 
               {/* 1. MCP stdio */}

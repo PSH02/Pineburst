@@ -1,5 +1,6 @@
 pub mod ask;
 pub mod branch;
+pub mod cli_bridge;
 pub mod config;
 pub mod gatekeeper;
 pub mod hub;
@@ -8,6 +9,7 @@ pub mod mcp;
 pub mod models;
 pub mod orchestration;
 pub mod proactive;
+pub mod reviews;
 pub mod setup;
 pub mod state;
 pub mod stdio_proxy;
@@ -34,6 +36,7 @@ use crate::models::{
     WorktreeAvailability, WorktreeDiscardRequest, WorktreeLandRequest, WorktreeLandResponse,
     WorktreeLandStatus, WorktreePreflightRequest, WorktreePreflightResponse,
 };
+use crate::models::{CreateReviewRequest, ResolveReviewRequest, ReviewItem, ReviewQuery};
 use crate::state::HubState;
 
 const PULSE_IDLE_TIMEOUT_SECS: i64 = 15;
@@ -512,6 +515,42 @@ fn get_orchestration_skill(state: tauri::State<'_, Arc<HubState>>) -> serde_json
     })
 }
 
+#[tauri::command]
+fn list_reviews(
+    state: tauri::State<'_, Arc<HubState>>,
+    query: ReviewQuery,
+) -> Result<Vec<ReviewItem>, String> {
+    reviews::list(&state, query)
+}
+
+#[tauri::command]
+fn create_review(
+    state: tauri::State<'_, Arc<HubState>>,
+    request: CreateReviewRequest,
+) -> Result<ReviewItem, String> {
+    reviews::create(&state, request)
+}
+
+#[tauri::command]
+fn resolve_review(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: String,
+    request: ResolveReviewRequest,
+) -> Result<ReviewItem, String> {
+    reviews::resolve(
+        &state,
+        &[id],
+        request.resolved_by.as_deref().unwrap_or("user"),
+        request.resolution_note.as_deref(),
+    )
+    .map(|mut items| items.remove(0))
+}
+
+#[tauri::command]
+fn delete_review(state: tauri::State<'_, Arc<HubState>>, id: String) -> Result<bool, String> {
+    reviews::delete(&state, &id)
+}
+
 pub async fn pulse_idle_decay_loop(state: Arc<HubState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
@@ -602,6 +641,10 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             update_config,
             get_hooks_config,
             get_board_messages,
+            list_reviews,
+            create_review,
+            resolve_review,
+            delete_review,
             post_board_message,
             get_trajectory,
             list_workers,

@@ -33,6 +33,7 @@ use crate::models::{
     WorktreeAvailability, WorktreeDiscardRequest, WorktreeLandRequest, WorktreeLandResponse,
     WorktreeLandStatus, WorktreePreflightRequest, WorktreePreflightResponse,
 };
+use crate::models::{CreateReviewRequest, ResolveReviewRequest, ReviewItem, ReviewQuery};
 use crate::state::HubState;
 use crate::worktree::{self, LandingError};
 
@@ -267,6 +268,12 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/open", post(handle_open))
         .route("/api/branch", post(handle_branch))
         .route("/api/board", get(handle_get_board).post(handle_post_board))
+        .route(
+            "/api/reviews",
+            get(handle_list_reviews).post(handle_create_review),
+        )
+        .route("/api/reviews/{id}/resolve", post(handle_resolve_review))
+        .route("/api/reviews/{id}", delete(handle_delete_review))
         .route("/api/trajectory", get(handle_get_trajectory))
         .route("/api/run", post(handle_run))
         .route("/api/levers/run", post(handle_run_lever))
@@ -676,6 +683,52 @@ async fn handle_post_board(
     let msg = state.post_board_message(from, req.to_agent, req.content, req.related_path);
     crate::worker_pool::dispatch_board_mentions(state, &msg);
     Json(msg)
+}
+
+fn review_api_error(error: String) -> ApiError {
+    api_error(StatusCode::BAD_REQUEST, error, false)
+}
+
+async fn handle_list_reviews(
+    State(state): State<Arc<HubState>>,
+    Query(query): Query<ReviewQuery>,
+) -> Result<Json<Vec<ReviewItem>>, ApiError> {
+    crate::reviews::list(&state, query)
+        .map(Json)
+        .map_err(review_api_error)
+}
+
+async fn handle_create_review(
+    State(state): State<Arc<HubState>>,
+    Json(request): Json<CreateReviewRequest>,
+) -> Result<Json<ReviewItem>, ApiError> {
+    crate::reviews::create(&state, request)
+        .map(Json)
+        .map_err(review_api_error)
+}
+
+async fn handle_resolve_review(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<ResolveReviewRequest>,
+) -> Result<Json<ReviewItem>, ApiError> {
+    crate::reviews::resolve(
+        &state,
+        &[id],
+        request.resolved_by.as_deref().unwrap_or("user"),
+        request.resolution_note.as_deref(),
+    )
+    .map(|mut items| Json(items.remove(0)))
+    .map_err(review_api_error)
+}
+
+async fn handle_delete_review(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<bool>, ApiError> {
+    crate::reviews::delete(&state, &id)
+        .map(Json)
+        .map_err(review_api_error)
 }
 
 async fn handle_list_workers(
