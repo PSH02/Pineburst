@@ -27,16 +27,16 @@ When a user asks to install Pineburst, build `pine`, or register its MCP server 
 - `src-tauri/src/` — Rust backend & Tauri v2 Hub:
   - `main.rs`, `lib.rs`, `setup.rs` (CLI & client config installer/doctor/uninstaller)
   - `hub.rs` (Axum HTTP/SSE/WebSocket server, `/mcp`, `/pulse`, `/health`, REST API)
-  - `mcp.rs` (23 MCP tools, `pine://` & `ui://` resources, `pine_orchestrate` prompt)
+  - `mcp.rs` (27 MCP tools (20 default), `pine://` resources, `pine_orchestrate` prompt)
   - `stdio_proxy.rs` (MCP stdio-to-HTTP proxy)
   - `models.rs`, `state.rs`, `config.rs` (`.pineburst.json` & `~/.pineburst/projects.json`)
   - `watcher.rs`, `worktree.rs`, `stream.rs`, `branch/` (LSP & Tree-sitter call/reference graph)
   - `worker_pool.rs`, `ask.rs` (Standby Worker Pool, Poteto Mode verification levers, read-only Ask)
-  - `librarian.rs`, `orchestration.rs`, `gatekeeper.rs`, `proactive.rs` (Phase 6 back-office, leases, approvals, proactive companion)
+  - `librarian.rs`, `orchestration.rs`, `gatekeeper.rs`, `retry.rs`, `decision.rs` (research, orchestration, automatic safety, rollback, verification proofs)
 - `src/` — React + TypeScript + Vite frontend (`App.tsx`, `store/useHubStore.ts`, `components/`, `i18n/`, `lib/api.ts`, `types/pineburst.ts`, `utils/agentCopy.ts`)
 - `scripts/install.sh` — Portable installer script
 - `skills/install-pineburst/SKILL.md` — Deterministic agent installation skill
-- `pineburst-spec.md` — Full Korean architectural & feature specification
+- `docs/pineburst-integrated-spec.md` — Full Korean architectural & feature specification
 - `README.md` — Korean developer documentation
 
 ## Verification Commands

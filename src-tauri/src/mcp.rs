@@ -1,27 +1,24 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::{
-    ErrorData as McpError, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::*,
     service::{NotificationContext, Peer, RequestContext},
-    tool, tool_handler, tool_router,
+    tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::librarian::SaveResearchRequest;
 use crate::models::{
-    AdversarialVerifyRequest, AgentSession, AgentStatus, BurstComponent, BurstScope, BurstWidget,
-    BurstWidgetKind, ClaimRequest, DecisionCardRequest, DispatchWorkerRequest, LeaseMode,
-    PineburstConfig, RaceDispatchRequest, ResearchStatus, RunLeverRequest, TrajectoryKind,
-    WorkerConfig, WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest, WorktreeLandRequest,
-    WorktreePreflightRequest,
+    AdversarialVerifyRequest, AgentSession, AgentStatus, DecisionCardRequest,
+    DispatchWorkerRequest, PineburstConfig, RaceDispatchRequest, ResearchStatus, RunLeverRequest,
+    TrajectoryKind, WorkerConfig, WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest,
+    WorktreeLandRequest, WorktreePreflightRequest,
 };
-use crate::models::{ResolveReviewsRequest, ReviewQuery};
 use crate::state::HubState;
 use crate::worktree;
 
@@ -65,28 +62,19 @@ fn orchestration_next_hint(run: &crate::models::OrchestrationRun) -> String {
     match run.phase {
         P::ReadyToLand => "Show the decision summary to the user. Land only after explicit approval via pine_worktree_land(confirmed: true).".to_string(),
         P::AwaitingApproval if run.agent_handoff.is_some() => "No worker could execute this run: follow agent_handoff yourself, then verify with pine_run_lever.".to_string(),
-        P::AwaitingApproval => "Ask the user: pine_orchestrate_resume action=approve | retry | escalate | cancel.".to_string(),
+        P::AwaitingApproval => "Ask the user: pine_orchestrate_resume action=approve | retry | escalate | steer | cancel.".to_string(),
         P::Failed => "Report the failure; offer pine_orchestrate_resume action=retry or escalate.".to_string(),
-        P::Cancelled => "Run cancelled; leases released.".to_string(),
+        P::Cancelled => "Run cancelled; workers stopped.".to_string(),
         _ => "Run is executing; poll pine_orchestrate_status.".to_string(),
     }
 }
 
-const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
-
 pub fn opt_in_tool_disabled_module(tool_name: &str, cfg: &PineburstConfig) -> Option<&'static str> {
     match tool_name {
         "pine_graph" => (!cfg.hooks.enabled && !cfg.librarian.enabled).then_some("hooks"),
-        "pine_catalog"
-        | "pine_brief"
-        | "pine_librarian_audit"
-        | "pine_librarian_tidy"
-        | "pine_research_save"
-        | "pine_research_list" => (!cfg.librarian.enabled).then_some("librarian"),
-        "pine_claim" | "pine_release" | "pine_resources" => {
-            (!cfg.gatekeeper.enabled).then_some("gatekeeper")
+        "pine_catalog" | "pine_brief" | "pine_research_save" | "pine_research_list" => {
+            (!cfg.librarian.enabled).then_some("librarian")
         }
-        "pine_proactive_status" => (!cfg.proactive.enabled).then_some("proactive"),
         "pine_semantic_graph" | "pine_semantic_graph_save_labels" => {
             (!cfg.semantic_graph.enabled).then_some("semantic_graph")
         }
@@ -175,34 +163,6 @@ pub struct PineSemanticSaveLabelsParams {
     /// Optional roll-up edge labels describing the caller's intent
     #[serde(default)]
     pub edge_labels: Vec<crate::branch::semantic::ExternalEdgeLabel>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PineBurstParams {
-    /// Unique identifier for this Burst widget
-    pub widget_id: String,
-    /// Scope: "agent" (isolated per agent session) or "global" (shared)
-    pub scope: BurstScope,
-    /// Display title for the Burst widget
-    pub title: String,
-    /// Declarative Burst components (buttons, checkboxes, inputs, selects, text, badges, dividers, ui_resource)
-    #[serde(default)]
-    pub components: Vec<BurstComponent>,
-    /// Optional MCP Apps resource URI (e.g. "ui://pineburst/my-widget")
-    #[serde(default)]
-    pub ui_uri: Option<String>,
-    /// Optional inline HTML content served for ui_uri
-    #[serde(default)]
-    pub ui_html: Option<String>,
-    /// Widget kind: "action" (ephemeral action card) or "lever" (persisted verification lever)
-    #[serde(default)]
-    pub kind: Option<BurstWidgetKind>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PineClearBurstParams {
-    /// Widget ID to remove
-    pub widget_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -323,7 +283,7 @@ pub struct PineOrchestrateRunParams {
     /// Optional explicit subtasks [{task, related_path?}] executed in parallel (max_parallel_tasks)
     #[serde(default)]
     pub subtasks: Vec<crate::models::OrchestrationSubtaskInput>,
-    /// Files/directories to orient on and lease while the run executes
+    /// Files/directories to orient on while the run executes
     #[serde(default)]
     pub focus_paths: Vec<String>,
     /// Verification command run after each worker attempt
@@ -346,9 +306,13 @@ pub struct PineOrchestrateStatusParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PineOrchestrateResumeParams {
+    #[serde(default)]
+    pub target_subtask_id: Option<String>,
+    #[serde(default)]
+    pub instruction: Option<String>,
     /// Run ID returned by pine_orchestrate_run
     pub run_id: String,
-    /// approve | retry | escalate | cancel. `approve` never lands; landing stays pine_worktree_land(confirmed: true).
+    /// approve | retry | escalate | steer | cancel. `approve` never lands; landing stays pine_worktree_land(confirmed: true).
     pub action: crate::models::OrchestrationAction,
     /// Optional note recorded in the phase history
     #[serde(default)]
@@ -356,13 +320,6 @@ pub struct PineOrchestrateResumeParams {
     /// Wait for retry/escalate to finish (defaults to true)
     #[serde(default)]
     pub wait_for_result: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PineTasteCompileParams {
-    /// Minimum signal occurrences required to propose a rule (defaults to 1)
-    #[serde(default)]
-    pub min_occurrences: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -417,24 +374,6 @@ pub struct PineBriefParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct PineLibrarianAuditParams {
-    /// Audit target path or category ("docs", "folders", "research", "debt", "all")
-    pub target: String,
-    /// Optional audit scope ("docs" | "folders" | "research" | "debt" | "all")
-    #[serde(default)]
-    pub scope: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PineLibrarianTidyParams {
-    /// Tidy plan ID produced by pine_librarian_audit
-    pub plan_id: String,
-    /// If true, preview the plan without executing moves
-    #[serde(default)]
-    pub dry_run: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 pub struct PineResearchSaveParams {
     /// Research topic title
     pub topic: String,
@@ -474,37 +413,6 @@ pub struct PineResearchListParams {
     /// Whether to include stale docs in results (defaults to true)
     #[serde(default)]
     pub include_stale: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PineClaimParams {
-    /// Resource identifier (e.g. "file:src/main.rs", "dir:src", "port:3000", "build:cargo", "action:git_push")
-    pub resource: String,
-    /// Lease mode: "read", "write", or "exclusive"
-    pub mode: LeaseMode,
-    /// Optional lease TTL in seconds
-    #[serde(default)]
-    pub ttl_sec: Option<u64>,
-    /// Optional reason for claiming the resource
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PineReleaseParams {
-    /// Specific lease ID to release
-    #[serde(default)]
-    pub lease_id: Option<String>,
-    /// Resource identifier to release for the calling agent
-    #[serde(default)]
-    pub resource: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PineResourcesParams {
-    /// Optional resource prefix filter (e.g. "file:", "build:", "gpu:")
-    #[serde(default)]
-    pub prefix: Option<String>,
 }
 
 #[derive(Clone)]
@@ -652,10 +560,7 @@ impl PineburstMcpServer {
             else {
                 return;
             };
-            let decoded = res
-                .roots
-                .iter()
-                .find_map(|r| decode_file_uri(&r.uri));
+            let decoded = res.roots.iter().find_map(|r| decode_file_uri(&r.uri));
             if let Some(ref root_path) = decoded {
                 *server.roots_cwd.write().await = Some(root_path.clone());
                 server
@@ -675,9 +580,7 @@ impl PineburstMcpServer {
         client_info_override: Option<&Implementation>,
     ) -> String {
         let (header_agent, _) = Self::extract_headers(ctx);
-        let peer_client_info = client_info_override
-            .cloned()
-            .or_else(|| ctx.client_info());
+        let peer_client_info = client_info_override.cloned().or_else(|| ctx.client_info());
         let client_name = peer_client_info
             .as_ref()
             .map(|c| c.name.trim().to_string())
@@ -701,9 +604,7 @@ impl PineburstMcpServer {
         client_info_override: Option<&Implementation>,
     ) -> AgentSession {
         let (header_agent, header_cwd) = Self::extract_headers(ctx);
-        let peer_client_info = client_info_override
-            .cloned()
-            .or_else(|| ctx.client_info());
+        let peer_client_info = client_info_override.cloned().or_else(|| ctx.client_info());
         let client_name = peer_client_info
             .as_ref()
             .map(|c| c.name.trim().to_string())
@@ -728,7 +629,8 @@ impl PineburstMcpServer {
             .get(&agent_id)
             .map(|a| a.status)
             .unwrap_or(AgentStatus::Idle);
-        let next_status = if client_info_override.is_none() && existing_status == AgentStatus::Idle {
+        let next_status = if client_info_override.is_none() && existing_status == AgentStatus::Idle
+        {
             AgentStatus::Reading
         } else {
             existing_status
@@ -824,109 +726,6 @@ impl PineburstMcpServer {
             }
         }
     }
-
-    fn collect_ui_resources(&self) -> Vec<Resource> {
-        let mut seen = HashSet::new();
-        let mut resources = Vec::new();
-
-        let mut push_resource = |uri: String, title: String, desc: String| {
-            if seen.insert(uri.clone()) {
-                resources.push(
-                    Resource::new(uri, title)
-                        .with_description(desc)
-                        .with_mime_type(MCP_APP_MIME_TYPE),
-                );
-            }
-        };
-
-        for entry in self.state.widgets.iter() {
-            let widget = entry.value();
-            if let Some(uri) = &widget.ui_uri {
-                push_resource(
-                    uri.clone(),
-                    widget.title.clone(),
-                    format!("Pineburst MCP App UI for widget {}", widget.widget_id),
-                );
-            }
-            for comp in &widget.components {
-                if let BurstComponent::UiResource { uri, .. } = comp {
-                    push_resource(
-                        uri.clone(),
-                        widget.title.clone(),
-                        format!("Pineburst MCP App UI component in widget {}", widget.widget_id),
-                    );
-                }
-            }
-        }
-
-        let cfg = self.state.config.read().expect("config lock poisoned");
-        for preset in &cfg.presets {
-            if let Some(uri) = &preset.ui_uri {
-                push_resource(
-                    uri.clone(),
-                    preset.title.clone(),
-                    format!("Pineburst preset UI for {}", preset.name),
-                );
-            }
-            for comp in &preset.components {
-                if let BurstComponent::UiResource { uri, .. } = comp {
-                    push_resource(
-                        uri.clone(),
-                        preset.title.clone(),
-                        format!("Pineburst preset UI component for {}", preset.name),
-                    );
-                }
-            }
-        }
-
-        resources
-    }
-
-    fn find_ui_resource_html(&self, target_uri: &str) -> Option<String> {
-        for entry in self.state.widgets.iter() {
-            let widget = entry.value();
-            if widget.ui_uri.as_deref() == Some(target_uri) {
-                if let Some(html) = &widget.ui_html {
-                    return Some(html.clone());
-                }
-            }
-            for comp in &widget.components {
-                if let BurstComponent::UiResource { uri, html, .. } = comp {
-                    if uri == target_uri {
-                        if let Some(html) = html {
-                            return Some(html.clone());
-                        }
-                        if let Some(html) = &widget.ui_html {
-                            return Some(html.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        let cfg = self.state.config.read().expect("config lock poisoned");
-        for preset in &cfg.presets {
-            if preset.ui_uri.as_deref() == Some(target_uri) {
-                if let Some(html) = &preset.ui_html {
-                    return Some(html.clone());
-                }
-            }
-            for comp in &preset.components {
-                if let BurstComponent::UiResource { uri, html, .. } = comp {
-                    if uri == target_uri {
-                        if let Some(html) = html {
-                            return Some(html.clone());
-                        }
-                        if let Some(html) = &preset.ui_html {
-                            return Some(html.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        None
-    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -970,7 +769,12 @@ impl PineburstMcpServer {
         if let Some(note_text) = loc.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let dedupe_key = format!("code_note:{}:{}:{}", agent.id, loc.path, loc.start_line);
             if self.state.should_auto_post_board(Some(&dedupe_key), 30) {
-                let header = match loc.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let header = match loc
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(title) => format!("{title}: {note_text}"),
                     None => note_text.to_string(),
                 };
@@ -1091,12 +895,18 @@ impl PineburstMcpServer {
                     summarize: Some(summarize),
                     ..Default::default()
                 };
-                if let Err(err) = crate::branch::semantic::build_semantic_graph(self.state.clone(), req).await {
+                if let Err(err) =
+                    crate::branch::semantic::build_semantic_graph(self.state.clone(), req).await
+                {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
                 }
                 match crate::branch::semantic::get_view(&self.state, &query, true) {
                     Ok(Some(g)) => g,
-                    Ok(None) => return Ok(CallToolResult::error(vec![ContentBlock::text("Semantic graph build produced no cache")])),
+                    Ok(None) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                            "Semantic graph build produced no cache",
+                        )]))
+                    }
                     Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
                 }
             }
@@ -1169,195 +979,6 @@ impl PineburstMcpServer {
                 Ok(CallToolResult::success(vec![content]))
             }
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
-        }
-    }
-
-    #[tool(
-        name = "pine_burst",
-        description = "Create or update a contextual Burst UI widget (declarative buttons/inputs/selects or MCP Apps ui:// HTML) in Pineburst's right panel."
-    )]
-    async fn pine_burst(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(params): Parameters<PineBurstParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let agent = self.ensure_agent_session(&ctx, None);
-
-        let mut ui_uri = params.ui_uri;
-        let mut ui_html = params.ui_html;
-        for comp in &params.components {
-            if let BurstComponent::UiResource { uri, html, .. } = comp {
-                if ui_uri.is_none() {
-                    ui_uri = Some(uri.clone());
-                }
-                if ui_html.is_none() {
-                    if let Some(h) = html {
-                        ui_html = Some(h.clone());
-                    }
-                }
-            }
-        }
-
-        let (stored_widget_id, agent_id, agent_name) = match params.scope {
-            BurstScope::Agent => {
-                let prefix = format!("{}::", agent.id);
-                let wid = if params.widget_id.starts_with(&prefix) {
-                    params.widget_id
-                } else {
-                    format!("{prefix}{}", params.widget_id)
-                };
-                (wid, Some(agent.id.clone()), Some(agent.name.clone()))
-            }
-            BurstScope::Global => (params.widget_id, None, None),
-        };
-
-        let kind = params.kind.unwrap_or_default();
-        let widget = BurstWidget {
-            widget_id: stored_widget_id,
-            scope: params.scope,
-            agent_id,
-            agent_name,
-            title: params.title,
-            components: params.components,
-            ui_uri,
-            ui_html,
-            kind,
-            updated_at: chrono::Utc::now(),
-        };
-
-        self.state.upsert_burst(widget.clone());
-        if kind == BurstWidgetKind::Lever {
-            if let Err(err) = crate::config::upsert_lever_preset(&self.state, &widget) {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "failed to persist lever widget: {err}"
-                ))]));
-            }
-        }
-
-        let content = ContentBlock::json(serde_json::json!({
-            "ok": true,
-            "widget_id": widget.widget_id,
-            "scope": widget.scope,
-            "agent_id": widget.agent_id,
-            "title": widget.title,
-            "kind": widget.kind,
-            "component_count": widget.components.len(),
-            "ui_uri": widget.ui_uri,
-        }))?;
-        Ok(CallToolResult::success(vec![content]))
-    }
-
-    #[tool(
-        name = "pine_clear_burst",
-        description = "Remove an active Burst widget by its widget_id."
-    )]
-    async fn pine_clear_burst(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(params): Parameters<PineClearBurstParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let agent = self.ensure_agent_session(&ctx, None);
-        let namespaced = format!("{}::{}", agent.id, params.widget_id);
-
-        let (cleared_id, removed) = if self.state.clear_burst(&namespaced) {
-            (namespaced, true)
-        } else {
-            let removed = self.state.clear_burst(&params.widget_id);
-            (params.widget_id, removed)
-        };
-
-        let content = ContentBlock::json(serde_json::json!({
-            "ok": true,
-            "widget_id": cleared_id,
-            "removed": removed,
-        }))?;
-        Ok(CallToolResult::success(vec![content]))
-    }
-
-    #[tool(
-        name = "pine_review_pull",
-        description = "Pull open inline review comments for the current workspace, optionally filtered by path or job."
-    )]
-    async fn pine_review_pull(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(query): Parameters<ReviewQuery>,
-    ) -> Result<CallToolResult, McpError> {
-        let agent = self.ensure_agent_session(&ctx, None);
-        if let Some(ref p) = query.path {
-            self.state.record_agent_activity(
-                &agent.id,
-                AgentStatus::Reading,
-                TrajectoryKind::Read,
-                p,
-                1,
-                1,
-                Some("Review pull".to_string()),
-                None,
-            );
-        }
-        match crate::reviews::list(&self.state, query) {
-            Ok(items) => Ok(CallToolResult::success(vec![ContentBlock::json(items)?])),
-            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(error)])),
-        }
-    }
-
-    #[tool(
-        name = "pine_review_resolve",
-        description = "Resolve review comments by ID after applying the requested feedback."
-    )]
-    async fn pine_review_resolve(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(request): Parameters<ResolveReviewsRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        let agent = self.ensure_agent_session(&ctx, None);
-        match crate::reviews::resolve(
-            &self.state,
-            &request.ids,
-            &agent.id,
-            request.note.as_deref(),
-        ) {
-            Ok(items) => {
-                if !items.is_empty() && self.state.should_auto_post_board(None, 0) {
-                    let mut paths: Vec<String> = Vec::new();
-                    for item in &items {
-                        if !paths.contains(&item.path) {
-                            paths.push(item.path.clone());
-                        }
-                    }
-                    let note_summary = request
-                        .note
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|n| {
-                            let s: String = n.chars().take(120).collect();
-                            format!(" — {s}")
-                        })
-                        .unwrap_or_default();
-                    let content = format!(
-                        "Resolved {} review comment(s) ({}){}",
-                        items.len(),
-                        paths.join(", "),
-                        note_summary
-                    );
-                    self.state.post_board_message_with_meta(
-                        &agent.id,
-                        None,
-                        content,
-                        paths.first().cloned(),
-                        Some(serde_json::json!({
-                            "kind": "review_resolved",
-                            "count": items.len(),
-                            "paths": paths,
-                            "note": request.note,
-                        })),
-                    );
-                }
-                Ok(CallToolResult::success(vec![ContentBlock::json(items)?]))
-            }
-            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(error)])),
         }
     }
 
@@ -1526,8 +1147,7 @@ impl PineburstMcpServer {
         Parameters(params): Parameters<PineToggleWorkerParams>,
     ) -> Result<CallToolResult, McpError> {
         let _agent = self.ensure_agent_session(&ctx, None);
-        match crate::worker_pool::toggle_worker(&self.state, params.id.as_deref(), params.enabled)
-        {
+        match crate::worker_pool::toggle_worker(&self.state, params.id.as_deref(), params.enabled) {
             Ok(snapshot) => {
                 let content = ContentBlock::json(serde_json::json!({
                     "ok": true,
@@ -1848,88 +1468,6 @@ impl PineburstMcpServer {
     }
 
     #[tool(
-        name = "pine_librarian_audit",
-        description = "Run a workspace audit for broken doc links, stale research, debt hotspots, and folder tidy candidates, generating a TidyPlan when moves are proposed."
-    )]
-    async fn pine_librarian_audit(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(params): Parameters<PineLibrarianAuditParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let _agent = self.ensure_agent_session(&ctx, None);
-        self.maybe_register_project_from_context(&ctx, Some(&params.target))
-            .await;
-
-        let map_scope = |raw: &str| -> String {
-            let low = raw.trim().to_ascii_lowercase();
-            if low == "folders" {
-                "tidy".to_string()
-            } else {
-                low
-            }
-        };
-
-        let is_scope_keyword = matches!(
-            params.target.trim().to_ascii_lowercase().as_str(),
-            "docs" | "folders" | "research" | "debt" | "all" | "full" | "tidy" | "links"
-        );
-        let (target_arg, scope_arg) = if params.scope.is_none() && is_scope_keyword {
-            (None, Some(map_scope(&params.target)))
-        } else {
-            (
-                Some(params.target),
-                params.scope.as_deref().map(map_scope),
-            )
-        };
-
-        let st = self.state.clone();
-        let report = tokio::task::spawn_blocking(move || {
-            crate::librarian::audit_project(&st, target_arg.as_deref(), scope_arg.as_deref())
-        })
-        .await
-        .map_err(|e| McpError::internal_error(format!("audit task failed: {e}"), None))?;
-
-        let content = ContentBlock::json(serde_json::json!({
-            "ok": true,
-            "report": report,
-        }))?;
-        Ok(CallToolResult::success(vec![content]))
-    }
-
-    #[tool(
-        name = "pine_librarian_tidy",
-        description = "Phase 2 of 2-phase folder tidy: preview with dry_run=true, or execute an approved TidyPlan inside an isolated worktree."
-    )]
-    async fn pine_librarian_tidy(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(params): Parameters<PineLibrarianTidyParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let _agent = self.ensure_agent_session(&ctx, None);
-        self.maybe_register_project_from_context(&ctx, None).await;
-
-        let st = self.state.clone();
-        let plan_id = params.plan_id;
-        let dry_run = params.dry_run.unwrap_or(false);
-        let res = tokio::task::spawn_blocking(move || {
-            crate::librarian::execute_tidy_plan(&st, &plan_id, dry_run)
-        })
-        .await
-        .map_err(|e| McpError::internal_error(format!("tidy task failed: {e}"), None))?;
-
-        match res {
-            Ok(plan) => {
-                let content = ContentBlock::json(serde_json::json!({
-                    "ok": true,
-                    "plan": plan,
-                }))?;
-                Ok(CallToolResult::success(vec![content]))
-            }
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
-        }
-    }
-
-    #[tool(
         name = "pine_research_save",
         description = "Persist a structured research decision/investigation note with YAML frontmatter under docs/research/."
     )]
@@ -1958,9 +1496,12 @@ impl PineburstMcpServer {
             update_existing: None,
         };
         let st = self.state.clone();
-        let res = tokio::task::spawn_blocking(move || crate::librarian::save_research_doc(&st, req))
-            .await
-            .map_err(|e| McpError::internal_error(format!("research save failed: {e}"), None))?;
+        let res =
+            tokio::task::spawn_blocking(move || crate::librarian::save_research_doc(&st, req))
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(format!("research save failed: {e}"), None)
+                })?;
 
         match res {
             Ok(doc) => {
@@ -2038,132 +1579,6 @@ impl PineburstMcpServer {
             "ok": true,
             "count": docs.len(),
             "docs": docs,
-        }))?;
-        Ok(CallToolResult::success(vec![content]))
-    }
-
-    #[tool(
-        name = "pine_claim",
-        description = "Claim a resource lease (file, dir, port, build, gpu, budget) via the Gatekeeper with conflict and concurrency checks."
-    )]
-    async fn pine_claim(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(params): Parameters<PineClaimParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let agent = self.ensure_agent_session(&ctx, None);
-        let abs_hint = params
-            .resource
-            .strip_prefix("file:")
-            .or_else(|| params.resource.strip_prefix("dir:"));
-        self.maybe_register_project_from_context(&ctx, abs_hint).await;
-        if let Some(file_path) = params.resource.strip_prefix("file:") {
-            let (st, tk) = if params.mode == LeaseMode::Read {
-                (AgentStatus::Reading, TrajectoryKind::Read)
-            } else {
-                (AgentStatus::Editing, TrajectoryKind::Edit)
-            };
-            self.state.record_agent_activity(
-                &agent.id,
-                st,
-                tk,
-                file_path,
-                1,
-                1,
-                Some("Claim lease".to_string()),
-                None,
-            );
-        }
-
-        let resp = crate::gatekeeper::claim_resource(
-            &self.state,
-            ClaimRequest {
-                agent_id: Some(agent.id),
-                resource: params.resource,
-                mode: params.mode,
-                ttl_sec: params.ttl_sec,
-                reason: params.reason,
-            },
-        );
-        let mut val = serde_json::to_value(&resp).unwrap_or_else(|_| serde_json::json!({}));
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
-        }
-        let content = ContentBlock::json(val)?;
-        Ok(CallToolResult::success(vec![content]))
-    }
-
-    #[tool(
-        name = "pine_release",
-        description = "Release one or all resource leases held by this agent."
-    )]
-    async fn pine_release(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(params): Parameters<PineReleaseParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let agent = self.ensure_agent_session(&ctx, None);
-        self.maybe_register_project_from_context(&ctx, None).await;
-
-        let released = crate::gatekeeper::release_resource(
-            &self.state,
-            params.lease_id.as_deref(),
-            Some(&agent.id),
-            params.resource.as_deref(),
-        );
-        let content = ContentBlock::json(serde_json::json!({
-            "ok": true,
-            "agent_id": agent.id,
-            "released": released,
-        }))?;
-        Ok(CallToolResult::success(vec![content]))
-    }
-
-    #[tool(
-        name = "pine_resources",
-        description = "List active Gatekeeper resource leases (optionally filtered by prefix)."
-    )]
-    async fn pine_resources(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(params): Parameters<PineResourcesParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let _agent = self.ensure_agent_session(&ctx, None);
-        self.maybe_register_project_from_context(&ctx, None).await;
-
-        let prefix = params
-            .prefix
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let mut leases = crate::gatekeeper::list_resources(&self.state);
-        if let Some(pref) = prefix {
-            leases.retain(|l| l.resource.starts_with(pref));
-        }
-
-        let content = ContentBlock::json(serde_json::json!({
-            "ok": true,
-            "count": leases.len(),
-            "leases": leases,
-        }))?;
-        Ok(CallToolResult::success(vec![content]))
-    }
-
-    #[tool(
-        name = "pine_proactive_status",
-        description = "Inspect the current Proactive Companion status, snooze state, muted triggers, hourly rate limit, and recent prompts."
-    )]
-    async fn pine_proactive_status(
-        &self,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let _agent = self.ensure_agent_session(&ctx, None);
-        self.maybe_register_project_from_context(&ctx, None).await;
-
-        let st = crate::proactive::status(&self.state);
-        let content = ContentBlock::json(serde_json::json!({
-            "ok": true,
-            "status": st,
         }))?;
         Ok(CallToolResult::success(vec![content]))
     }
@@ -2287,33 +1702,11 @@ impl PineburstMcpServer {
         Parameters(params): Parameters<DecisionCardRequest>,
     ) -> Result<CallToolResult, McpError> {
         let _agent = self.ensure_agent_session(&ctx, None);
-        match crate::reviews::build_decision_summary(&self.state, &params) {
+        match crate::decision::build_decision_summary(&self.state, &params) {
             Ok(summary) => {
                 let content = ContentBlock::json(serde_json::json!({
                     "ok": true,
                     "decision_card": summary,
-                }))?;
-                Ok(CallToolResult::success(vec![content]))
-            }
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
-        }
-    }
-
-    #[tool(
-        name = "pine_taste_compile",
-        description = "Taste & Memory Compiler: mine recent inline reviews, direct edits, race winner selections, and destructive command rejections to propose reusable team (.pineburst/taste.yaml) and personal (~/.pineburst/global-taste.yaml) rules."
-    )]
-    async fn pine_taste_compile(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(params): Parameters<PineTasteCompileParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let _agent = self.ensure_agent_session(&ctx, None);
-        match crate::taste_compiler::compile_taste_rules(&self.state, params.min_occurrences) {
-            Ok(report) => {
-                let content = ContentBlock::json(serde_json::json!({
-                    "ok": true,
-                    "report": report,
                 }))?;
                 Ok(CallToolResult::success(vec![content]))
             }
@@ -2363,7 +1756,12 @@ impl PineburstMcpServer {
         &self,
         Parameters(params): Parameters<PineOrchestrateStatusParams>,
     ) -> Result<CallToolResult, McpError> {
-        let payload = match params.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let payload = match params
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(id) => match crate::orchestration::get_run(&self.state, id) {
                 Some(run) => serde_json::json!({
                     "ok": true,
@@ -2403,18 +1801,22 @@ impl PineburstMcpServer {
 
     #[tool(
         name = "pine_orchestrate_resume",
-        description = "Act on a stopped orchestration run: approve (awaiting_approval -> ready_to_land; never lands), retry (re-run failed subtasks), escalate (next tier with failure log), or cancel (releases leases). Landing remains pine_worktree_land with confirmed: true after explicit user approval."
+        description = "Steer a running subtask using target_subtask_id + instruction, or act on a stopped orchestration run: approve (awaiting_approval -> ready_to_land; never lands), retry (re-run failed subtasks), escalate (next tier with failure log), or cancel (stops workers). Landing remains pine_worktree_land with confirmed: true after explicit user approval."
     )]
     async fn pine_orchestrate_resume(
         &self,
         Parameters(params): Parameters<PineOrchestrateResumeParams>,
     ) -> Result<CallToolResult, McpError> {
         let req = crate::models::OrchestrationActionRequest {
+            target_subtask_id: params.target_subtask_id,
+            instruction: params.instruction,
             action: params.action,
             note: params.note,
             wait_for_result: params.wait_for_result,
         };
-        match crate::orchestration::resume_orchestration(self.state.clone(), &params.run_id, req).await {
+        match crate::orchestration::resume_orchestration(self.state.clone(), &params.run_id, req)
+            .await
+        {
             Ok(run) => {
                 let content = ContentBlock::json(serde_json::json!({
                     "ok": true,
@@ -2431,26 +1833,19 @@ impl PineburstMcpServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for PineburstMcpServer {
     fn get_info(&self) -> ServerConfig {
-        let mut caps = ServerCapabilities::builder()
+        let caps = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
             .enable_prompts()
             .build();
-        let mut extensions = ExtensionCapabilities::new();
-        if let Ok(ui_settings) = serde_json::from_value(serde_json::json!({
-            "mimeTypes": [MCP_APP_MIME_TYPE]
-        })) {
-            extensions.insert("io.modelcontextprotocol/ui".to_string(), ui_settings);
-            caps.extensions = Some(extensions);
-        }
 
         ServerConfig::new(caps)
             .with_server_info(Implementation::new("pineburst", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Pineburst v2.1 Local Trust & Execution OS MCP server. \
                 ENTRY POINT: For any non-trivial or multi-file coding task (feature, bugfix, refactor, review), call `pine_orchestrate_run` FIRST with the goal (optional task_type, mode=single|parallel_subtasks|race, subtasks, focus_paths, verify_cmd, acceptance_criteria). The Core engine runs Orient -> Plan (playbook) -> Execute (Standby workers in isolated worktrees) -> Verify (levers + verify_cmd) -> Escalate (fast -> standard -> heavy with the failure log and diff) -> Adversarial (cross-family Breaker) -> Decision, and stops at `ready_to_land` or `awaiting_approval`. \
-                SAFETY: The engine never lands, discards, or runs destructive levers. Show the decision summary to the user and land only after explicit approval with `pine_worktree_land` (confirmed: true). Use `pine_orchestrate_status` to read progress and `pine_orchestrate_resume` (approve | retry | escalate | cancel) to act. If the run returns `agent_handoff` (no workers), carry out that plan yourself. \
-                DIRECT TOOLS: For small single-step work you may still use `pine_dispatch_worker` (worker_id='auto' honors the active playbook tier/worktree/diff limits), `pine_race_dispatch`, `pine_adversarial_verify`, `pine_decision_card`, `pine_run_lever`, `pine_open`/`pine_graph`, `pine_review_pull`/`pine_review_resolve`, `pine_taste_compile`, and `pine_board_post` for 3-line summaries. \
+                SAFETY: The engine never lands, discards, or runs destructive levers. Show the decision summary to the user and land only after explicit approval with `pine_worktree_land` (confirmed: true). Use `pine_orchestrate_status` to read progress and `pine_orchestrate_resume` (approve | retry | escalate | steer | cancel) to act. If the run returns `agent_handoff` (no workers), carry out that plan yourself. \
+                DIRECT TOOLS: For small single-step work you may still use `pine_dispatch_worker` (worker_id='auto' honors the active playbook tier/worktree/diff limits), `pine_race_dispatch`, `pine_adversarial_verify`, `pine_decision_card`, `pine_run_lever`, `pine_open`/`pine_graph`, `pine_board_post` for 3-line summaries. \
                 BOARD COLLABORATION: Share a 1-line plan on non-trivial start, questions when decisions are needed, and outcome + verification status on completion via `pine_board_post`. If any tool response includes `unread_board_mentions`, read/acknowledge them with `pine_board_read` before continuing and reply via `pine_board_post` when appropriate.",
             )
     }
@@ -2604,7 +1999,8 @@ impl ServerHandler for PineburstMcpServer {
             .as_ref()
             .and_then(|args| args.get("goal"))
             .and_then(|v| v.as_str());
-        let rendered = crate::orchestration::render_orchestrate_prompt(&self.state, task_type, goal);
+        let rendered =
+            crate::orchestration::render_orchestrate_prompt(&self.state, task_type, goal);
         Ok(
             GetPromptResult::new(vec![PromptMessage::new_text(Role::User, rendered)])
                 .with_description("Pineburst orchestration protocol and active playbook")
@@ -2617,7 +2013,7 @@ impl ServerHandler for PineburstMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let mut resources = vec![
+        let resources = vec![
             Resource::new("pine://catalog", "Pineburst Project Catalog")
                 .with_description(
                     "Live JSON catalog of workspace files, headers, links, symbols, and architecture guard tags",
@@ -2635,7 +2031,6 @@ impl ServerHandler for PineburstMcpServer {
             .with_description("Configured orchestration playbooks and active playbook")
             .with_mime_type("text/markdown"),
         ];
-        resources.extend(self.collect_ui_resources());
         Ok(ListResourcesResult::with_all_items(resources))
     }
 
@@ -2647,11 +2042,12 @@ impl ServerHandler for PineburstMcpServer {
         match request.uri.as_str() {
             "pine://catalog" => {
                 let st = self.state.clone();
-                let snap = tokio::task::spawn_blocking(move || crate::librarian::build_catalog(&st))
-                    .await
-                    .map_err(|e| {
-                        McpError::internal_error(format!("catalog build failed: {e}"), None)
-                    })?;
+                let snap =
+                    tokio::task::spawn_blocking(move || crate::librarian::build_catalog(&st))
+                        .await
+                        .map_err(|e| {
+                            McpError::internal_error(format!("catalog build failed: {e}"), None)
+                        })?;
                 let json_text = serde_json::to_string_pretty(&snap).map_err(|e| {
                     McpError::internal_error(format!("catalog serialize failed: {e}"), None)
                 })?;
@@ -2662,66 +2058,81 @@ impl ServerHandler for PineburstMcpServer {
             "pine://orchestration" => {
                 let (content, _source, _playbook) =
                     crate::orchestration::render_orchestration_skill(&self.state);
-                let contents = ResourceContents::text(content, request.uri)
-                    .with_mime_type("text/markdown");
+                let contents =
+                    ResourceContents::text(content, request.uri).with_mime_type("text/markdown");
                 Ok(ReadResourceResult::new(vec![contents]).into())
             }
             "pine://orchestration/playbooks" => {
                 let content = crate::orchestration::render_playbooks(&self.state);
-                let contents = ResourceContents::text(content, request.uri)
-                    .with_mime_type("text/markdown");
+                let contents =
+                    ResourceContents::text(content, request.uri).with_mime_type("text/markdown");
                 Ok(ReadResourceResult::new(vec![contents]).into())
             }
-            _ => match self.find_ui_resource_html(&request.uri) {
-                Some(html) => {
-                    let contents = ResourceContents::text(html, request.uri)
-                        .with_mime_type(MCP_APP_MIME_TYPE);
-                    Ok(ReadResourceResult::new(vec![contents]).into())
-                }
-                None => Err(McpError::resource_not_found(
-                    format!("Resource not found: {}", request.uri),
-                    None,
-                )),
-            },
+            _ => Err(McpError::resource_not_found(
+                format!("Resource not found: {}", request.uri),
+                None,
+            )),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::models::PineburstConfig;
-    use uuid::Uuid;
-
     #[test]
-    fn ui_resources_collect_and_lookup_from_widgets_and_presets() {
-        let dir = std::env::temp_dir().join(format!("pineburst-mcp-test-{}", Uuid::new_v4()));
+    fn removed_tools_and_ui_resources_stay_unavailable() {
+        let dir =
+            std::env::temp_dir().join(format!("pineburst-tool-pruning-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let state = Arc::new(HubState::new(dir.clone(), 47831, PineburstConfig::default()));
-        let server = PineburstMcpServer::new(state.clone(), Some("claude-code".to_string()));
-
-        state.upsert_burst(BurstWidget {
-            widget_id: "claude-code::runner".to_string(),
-            scope: BurstScope::Agent,
-            agent_id: Some("claude-code".to_string()),
-            agent_name: Some("claude-code".to_string()),
-            title: "Claude Runner".to_string(),
-            components: vec![],
-            ui_uri: Some("ui://pineburst/claude".to_string()),
-            ui_html: Some("<h1>Claude</h1>".to_string()),
-            kind: BurstWidgetKind::Action,
-            updated_at: chrono::Utc::now(),
-        });
-
-        let resources = server.collect_ui_resources();
-        assert_eq!(resources.len(), 1);
-        assert_eq!(resources[0].uri, "ui://pineburst/claude");
+        let state = Arc::new(HubState::new_with_registry_opts(
+            dir.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        ));
+        let server = PineburstMcpServer::new(state, None);
+        let names: Vec<String> = server
+            .tool_router
+            .list_all()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for name in [
+            "pine_burst",
+            "pine_clear_burst",
+            "pine_librarian_tidy",
+            "pine_librarian_audit",
+            "pine_claim",
+            "pine_release",
+            "pine_resources",
+            "pine_proactive_status",
+            "pine_taste_compile",
+            "pine_review_pull",
+            "pine_review_resolve",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == name),
+                "removed tool {name} is exposed"
+            );
+        }
+        assert_eq!(names.len(), 27);
         assert_eq!(
-            server.find_ui_resource_html("ui://pineburst/claude").as_deref(),
-            Some("<h1>Claude</h1>")
+            names
+                .iter()
+                .filter(|n| is_tool_enabled(n, &PineburstConfig::default()))
+                .count(),
+            20
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = PineburstConfig::default();
+        cfg.librarian.enabled = true;
+        for name in [
+            "pine_catalog",
+            "pine_brief",
+            "pine_research_save",
+            "pine_research_list",
+        ] {
+            assert!(is_tool_enabled(name, &cfg));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2734,7 +2145,11 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("pineburst-mcp-caps-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let state = Arc::new(HubState::new(dir.clone(), 47831, PineburstConfig::default()));
+        let state = Arc::new(HubState::new(
+            dir.clone(),
+            47831,
+            PineburstConfig::default(),
+        ));
         let server = PineburstMcpServer::new(state, Some("claude-code".to_string()));
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());
@@ -2744,145 +2159,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn dynamic_tool_filtering_and_disabled_tool_response() {
-        let dir = std::env::temp_dir().join(format!("pineburst-mcp-filter-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let state = Arc::new(HubState::new(dir.clone(), 47831, PineburstConfig::default()));
-        let server = PineburstMcpServer::new(state.clone(), Some("claude-code".to_string()));
-        let all_tools: Vec<String> = server
-            .tool_router
-            .list_all()
-            .into_iter()
-            .map(|t| t.name.to_string())
-            .collect();
-        assert_eq!(all_tools.len(), 38);
-
-        // Default config: 25 Core tools enabled (18 v1 + 4 v2 Seatbelt + 3 v2.1 orchestration tools)
-        let default_cfg = PineburstConfig::default();
-        let default_enabled: Vec<&str> = all_tools
-            .iter()
-            .map(String::as_str)
-            .filter(|name| is_tool_enabled(name, &default_cfg))
-            .collect();
-        assert_eq!(default_enabled.len(), 25);
-        for core in [
-            "pine_open",
-            "pine_burst",
-            "pine_clear_burst",
-            "pine_run_lever",
-            "pine_board_post",
-            "pine_board_read",
-            "pine_list_workers",
-            "pine_register_worker",
-            "pine_remove_worker",
-            "pine_toggle_worker",
-            "pine_dispatch_worker",
-            "pine_worker_status",
-            "pine_review_pull",
-            "pine_review_resolve",
-            "pine_worktree_preflight",
-            "pine_worktree_land",
-            "pine_worktree_discard",
-            "pine_ensure_branch",
-            "pine_race_dispatch",
-            "pine_adversarial_verify",
-            "pine_decision_card",
-            "pine_taste_compile",
-            "pine_orchestrate_run",
-            "pine_orchestrate_status",
-            "pine_orchestrate_resume",
-        ] {
-            assert!(default_enabled.contains(&core), "missing core tool {core}");
-        }
-        for opt_in in [
-            "pine_graph",
-            "pine_catalog",
-            "pine_brief",
-            "pine_librarian_audit",
-            "pine_librarian_tidy",
-            "pine_research_save",
-            "pine_research_list",
-            "pine_claim",
-            "pine_release",
-            "pine_resources",
-            "pine_proactive_status",
-            "pine_semantic_graph",
-            "pine_semantic_graph_save_labels",
-        ] {
-            assert!(
-                !default_enabled.contains(&opt_in),
-                "opt-in tool {opt_in} should be hidden by default"
-            );
-        }
-
-        // hooks.enabled exposes pine_graph
-        let mut hooks_cfg = PineburstConfig::default();
-        hooks_cfg.hooks.enabled = true;
-        assert!(is_tool_enabled("pine_graph", &hooks_cfg));
-        assert!(!is_tool_enabled("pine_catalog", &hooks_cfg));
-
-        // librarian.enabled exposes pine_graph + 6 librarian/research tools
-        let mut lib_cfg = PineburstConfig::default();
-        lib_cfg.librarian.enabled = true;
-        let lib_count = all_tools
-            .iter()
-            .filter(|name| is_tool_enabled(name, &lib_cfg))
-            .count();
-        assert_eq!(lib_count, 32);
-
-        // gatekeeper.enabled exposes 3 lease tools
-        let mut gk_cfg = PineburstConfig::default();
-        gk_cfg.gatekeeper.enabled = true;
-        assert!(is_tool_enabled("pine_claim", &gk_cfg));
-        assert!(is_tool_enabled("pine_release", &gk_cfg));
-        assert!(is_tool_enabled("pine_resources", &gk_cfg));
-
-        // proactive.enabled exposes pine_proactive_status
-        let mut pro_cfg = PineburstConfig::default();
-        pro_cfg.proactive.enabled = true;
-        assert!(is_tool_enabled("pine_proactive_status", &pro_cfg));
-
-        // semantic_graph.enabled exposes the 2 Semantic Tree Graph tools
-        let mut sem_cfg = PineburstConfig::default();
-        sem_cfg.semantic_graph.enabled = true;
-        assert!(is_tool_enabled("pine_semantic_graph", &sem_cfg));
-        assert!(is_tool_enabled("pine_semantic_graph_save_labels", &sem_cfg));
-        assert_eq!(
-            opt_in_tool_disabled_module("pine_semantic_graph", &default_cfg),
-            Some("semantic_graph")
-        );
-
-        // Disabled tool structured response payload
-        assert_eq!(
-            opt_in_tool_disabled_module("pine_graph", &default_cfg),
-            Some("hooks")
-        );
-        assert_eq!(
-            opt_in_tool_disabled_module("pine_catalog", &default_cfg),
-            Some("librarian")
-        );
-        assert_eq!(
-            opt_in_tool_disabled_module("pine_claim", &default_cfg),
-            Some("gatekeeper")
-        );
-        assert_eq!(
-            opt_in_tool_disabled_module("pine_proactive_status", &default_cfg),
-            Some("proactive")
-        );
-        let res = disabled_tool_response("librarian").unwrap();
-        assert_ne!(res.is_error, Some(true));
-        let txt = res.content[0].as_text().unwrap().text.as_str();
-        let parsed: serde_json::Value = serde_json::from_str(txt).unwrap();
-        assert_eq!(parsed["status"], "disabled");
-        assert_eq!(parsed["module"], "librarian");
-        assert_eq!(
-            parsed["hint"],
-            "Enable librarian.enabled in .pineburst.json or Settings > Advanced Modules."
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    use super::*;
+    use crate::models::PineburstConfig;
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn mcp_tools_record_agent_activity_and_trajectory() {
@@ -2913,12 +2192,7 @@ mod tests {
             },
         });
 
-        let state = Arc::new(HubState::new_with_registry_opts(
-            dir.clone(),
-            0,
-            cfg,
-            false,
-        ));
+        let state = Arc::new(HubState::new_with_registry_opts(dir.clone(), 0, cfg, false));
         let app = crate::hub::build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3027,8 +2301,12 @@ mod tests {
         drop(agent);
 
         let traj = state.get_trajectory(Some("antigravity"));
-        assert!(traj.iter().any(|t| t.kind == TrajectoryKind::Read && t.path == "src/demo.rs"));
-        assert!(traj.iter().any(|t| t.kind == TrajectoryKind::Open && t.path == "src/demo.rs"));
+        assert!(traj
+            .iter()
+            .any(|t| t.kind == TrajectoryKind::Read && t.path == "src/demo.rs"));
+        assert!(traj
+            .iter()
+            .any(|t| t.kind == TrajectoryKind::Open && t.path == "src/demo.rs"));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3179,10 +2457,9 @@ mod tests {
             }),
         )
         .await;
-        let payload: serde_json::Value = serde_json::from_str(
-            open_res["result"]["content"][0]["text"].as_str().unwrap(),
-        )
-        .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(open_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(payload["ok"], true);
         let unread = payload["unread_board_mentions"].as_array().unwrap();
         assert_eq!(unread.len(), 1);
@@ -3201,10 +2478,9 @@ mod tests {
             serde_json::json!({ "mention_only": true }),
         )
         .await;
-        let read_payload: serde_json::Value = serde_json::from_str(
-            read_res["result"]["content"][0]["text"].as_str().unwrap(),
-        )
-        .unwrap();
+        let read_payload: serde_json::Value =
+            serde_json::from_str(read_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(read_payload["count"], 1);
         assert!(read_payload.get("unread_board_mentions").is_none());
 
@@ -3229,153 +2505,6 @@ mod tests {
         )
         .unwrap();
         assert!(payload_after.get("unread_board_mentions").is_none());
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn mcp_auto_board_posts_for_note_review_and_branch() {
-        let dir = std::env::temp_dir().join(format!("pineburst-mcp-auto-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/lib.rs"), "pub fn check() {}\n").unwrap();
-
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&dir)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {:?} failed", args);
-        };
-        git(&["init", "-b", "main"]);
-        git(&["config", "user.email", "test@pineburst.dev"]);
-        git(&["config", "user.name", "Test"]);
-        git(&["add", "."]);
-        git(&["commit", "-m", "init"]);
-
-        let state = Arc::new(HubState::new_with_registry_opts(
-            dir.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        ));
-        let review = crate::reviews::create(
-            &state,
-            crate::models::CreateReviewRequest {
-                path: "src/lib.rs".to_string(),
-                start_line: 1,
-                end_line: 1,
-                snippet: Some("pub fn check() {}".to_string()),
-                comment: "Add doc comment".to_string(),
-                branch_name: None,
-                worktree_path: None,
-                job_id: None,
-            },
-        )
-        .unwrap();
-
-        let app = crate::hub::build_router(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let mcp_url = format!("http://127.0.0.1:{port}/mcp");
-        let sid = init_mcp_http_session(&client, &mcp_url, "codex", &dir).await;
-
-        // 1) pine_open without note does NOT post
-        let _ = mcp_call_tool(
-            &client,
-            &mcp_url,
-            "codex",
-            &sid,
-            2,
-            "pine_open",
-            serde_json::json!({ "path": "src/lib.rs", "start_line": 1 }),
-        )
-        .await;
-        assert!(state.read_board_messages(None, None, false).is_empty());
-
-        // 2) pine_open with note posts code_note once, deduplicated within 30s
-        let _ = mcp_call_tool(
-            &client,
-            &mcp_url,
-            "codex",
-            &sid,
-            3,
-            "pine_open",
-            serde_json::json!({
-                "path": "src/lib.rs",
-                "start_line": 1,
-                "title": "Auth Check",
-                "note": "Needs rate limiting"
-            }),
-        )
-        .await;
-        let _ = mcp_call_tool(
-            &client,
-            &mcp_url,
-            "codex",
-            &sid,
-            4,
-            "pine_open",
-            serde_json::json!({
-                "path": "src/lib.rs",
-                "start_line": 1,
-                "title": "Auth Check",
-                "note": "Needs rate limiting"
-            }),
-        )
-        .await;
-        let board_after_note = state.read_board_messages(None, None, false);
-        let note_cards: Vec<_> = board_after_note
-            .iter()
-            .filter(|m| m.metadata.as_ref().and_then(|v| v.get("kind")) == Some(&serde_json::json!("code_note")))
-            .collect();
-        assert_eq!(note_cards.len(), 1);
-        assert!(note_cards[0].content.contains("Auth Check: Needs rate limiting"));
-
-        // 3) pine_review_resolve posts review_resolved
-        let _ = mcp_call_tool(
-            &client,
-            &mcp_url,
-            "codex",
-            &sid,
-            5,
-            "pine_review_resolve",
-            serde_json::json!({
-                "ids": [review.id],
-                "note": "Added doc comment"
-            }),
-        )
-        .await;
-        let board_after_review = state.read_board_messages(None, None, false);
-        assert!(board_after_review.iter().any(|m| {
-            m.metadata.as_ref().and_then(|v| v.get("kind"))
-                == Some(&serde_json::json!("review_resolved"))
-                && m.content.contains("Resolved 1 review comment(s)")
-        }));
-
-        // 4) pine_ensure_branch posts branch_switched when created/switched
-        let _ = mcp_call_tool(
-            &client,
-            &mcp_url,
-            "codex",
-            &sid,
-            6,
-            "pine_ensure_branch",
-            serde_json::json!({ "branch_name": "pine/test-auto" }),
-        )
-        .await;
-        let board_after_branch = state.read_board_messages(None, None, false);
-        assert!(board_after_branch.iter().any(|m| {
-            m.metadata.as_ref().and_then(|v| v.get("kind"))
-                == Some(&serde_json::json!("branch_switched"))
-                && m.content.contains("Switched to branch pine/test-auto")
-        }));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

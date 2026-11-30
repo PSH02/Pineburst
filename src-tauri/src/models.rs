@@ -180,63 +180,13 @@ pub enum BurstComponent {
         #[serde(default)]
         cwd: Option<String>,
     },
-    Checkbox {
-        id: String,
-        label: String,
-        #[serde(default)]
-        default_value: bool,
-        #[serde(default)]
-        description: Option<String>,
-    },
-    Input {
-        id: String,
-        label: String,
-        #[serde(default)]
-        placeholder: Option<String>,
-        #[serde(default)]
-        default_value: Option<String>,
-    },
-    Select {
-        id: String,
-        label: String,
-        options: Vec<String>,
-        #[serde(default)]
-        default_value: Option<String>,
-    },
-    Text {
-        id: String,
-        content: String,
-        #[serde(default)]
-        variant: Option<String>,
-    },
-    Badge {
-        id: String,
-        label: String,
-        #[serde(default)]
-        variant: Option<String>,
-    },
-    Divider {
-        #[serde(default)]
-        id: Option<String>,
-        #[serde(default)]
-        label: Option<String>,
-    },
-    UiResource {
-        id: String,
-        uri: String,
-        #[serde(default)]
-        html: Option<String>,
-        #[serde(default)]
-        height: Option<u32>,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BurstWidgetKind {
-    Lever,
     #[default]
-    Action,
+    Lever,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,8 +197,6 @@ pub struct BurstWidget {
     pub agent_name: Option<String>,
     pub title: String,
     pub components: Vec<BurstComponent>,
-    pub ui_uri: Option<String>,
-    pub ui_html: Option<String>,
     #[serde(default)]
     pub kind: BurstWidgetKind,
     pub updated_at: DateTime<Utc>,
@@ -294,7 +242,7 @@ pub struct StreamRun {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BurstPreset {
+pub struct VerificationLever {
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -303,10 +251,6 @@ pub struct BurstPreset {
     pub title: String,
     #[serde(default)]
     pub components: Vec<BurstComponent>,
-    #[serde(default)]
-    pub ui_uri: Option<String>,
-    #[serde(default)]
-    pub ui_html: Option<String>,
     #[serde(default)]
     pub kind: BurstWidgetKind,
 }
@@ -322,8 +266,6 @@ pub struct LspServerConfig {
 pub struct HooksConfig {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_true")]
-    pub auto_follow: bool,
     #[serde(default)]
     pub destructive_patterns: Vec<String>,
 }
@@ -820,7 +762,7 @@ fn default_auto_post_events() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PineburstConfig {
     #[serde(default)]
-    pub presets: Vec<BurstPreset>,
+    pub levers: Vec<VerificationLever>,
     #[serde(default)]
     pub lsp: HashMap<String, LspServerConfig>,
     #[serde(default)]
@@ -838,21 +780,11 @@ pub struct PineburstConfig {
     #[serde(default)]
     pub orchestration: OrchestrationConfig,
     #[serde(default)]
-    pub proactive: ProactiveConfig,
-    #[serde(default)]
     pub git: GitConfig,
     #[serde(default)]
     pub board: BoardConfig,
     #[serde(default)]
     pub adversarial_gate: AdversarialGateConfig,
-    #[serde(default)]
-    pub taste_compiler: TasteCompilerConfig,
-    #[serde(default)]
-    pub speculative: SpeculativeConfig,
-    #[serde(default)]
-    pub pr_receipt: PrReceiptConfig,
-    #[serde(default)]
-    pub cost_router: CostRouterConfig,
     #[serde(default)]
     pub semantic_graph: SemanticGraphConfig,
 }
@@ -883,33 +815,6 @@ fn default_brief_tokens() -> u32 {
     2400
 }
 
-fn default_max_moves_per_plan() -> u32 {
-    20
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TidyRulesConfig {
-    #[serde(default = "default_max_moves_per_plan")]
-    pub max_moves_per_plan: u32,
-    #[serde(default = "default_true")]
-    pub require_worktree: bool,
-    #[serde(default = "default_true")]
-    pub require_verify_pass: bool,
-    #[serde(default = "default_true")]
-    pub require_approval: bool,
-}
-
-impl Default for TidyRulesConfig {
-    fn default() -> Self {
-        Self {
-            max_moves_per_plan: default_max_moves_per_plan(),
-            require_worktree: true,
-            require_verify_pass: true,
-            require_approval: true,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibrarianConfig {
     #[serde(default)]
@@ -926,8 +831,6 @@ pub struct LibrarianConfig {
     pub always_include_excluded_candidates: bool,
     #[serde(default = "default_true")]
     pub auto_inject_worker_brief: bool,
-    #[serde(default)]
-    pub tidy_rules: TidyRulesConfig,
 }
 
 impl Default for LibrarianConfig {
@@ -940,7 +843,6 @@ impl Default for LibrarianConfig {
             default_brief_max_tokens: default_brief_tokens(),
             always_include_excluded_candidates: true,
             auto_inject_worker_brief: true,
-            tidy_rules: TidyRulesConfig::default(),
         }
     }
 }
@@ -1033,15 +935,6 @@ impl Default for ArchitectureGuardConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceLimitConfig {
-    pub max_concurrency: u32,
-}
-
-fn default_lease_ttl() -> u64 {
-    300
-}
-
 fn default_protected_paths() -> Vec<String> {
     vec![
         ".pineburst.json".to_string(),
@@ -1050,28 +943,21 @@ fn default_protected_paths() -> Vec<String> {
     ]
 }
 
+fn default_build_concurrency() -> u32 {
+    1
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatekeeperConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_lease_ttl")]
-    pub default_lease_ttl_sec: u64,
-    #[serde(default = "default_true")]
-    pub soft_lock_warning: bool,
+    #[serde(default = "default_build_concurrency")]
+    pub build_concurrency: u32,
     #[serde(default = "default_protected_paths")]
     pub protected_paths: Vec<String>,
-    #[serde(default)]
-    pub resource_limits: HashMap<String, ResourceLimitConfig>,
 }
-
 impl Default for GatekeeperConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            default_lease_ttl_sec: default_lease_ttl(),
-            soft_lock_warning: true,
+            build_concurrency: 1,
             protected_paths: default_protected_paths(),
-            resource_limits: HashMap::new(),
         }
     }
 }
@@ -1244,6 +1130,10 @@ fn default_max_parallel_tasks() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrchestrationConfig {
     #[serde(default = "default_true")]
+    pub reset_worktree_on_retry: bool,
+    #[serde(default = "default_max_parallel_tasks")]
+    pub thrashing_failure_threshold: u32,
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_playbook_name")]
     pub default_playbook: String,
@@ -1265,6 +1155,8 @@ impl Default for OrchestrationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            reset_worktree_on_retry: true,
+            thrashing_failure_threshold: 3,
             default_playbook: default_playbook_name(),
             auto_inject_hint_in_brief: true,
             default_escalation_policy: EscalationPolicy::default(),
@@ -1281,10 +1173,7 @@ impl OrchestrationConfig {
     pub fn effective_playbooks(&self) -> HashMap<String, PlaybookConfig> {
         let mut merged = builtin_playbooks();
         for (key, user_pb) in &self.playbooks {
-            let existing_key = merged
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(key))
-                .cloned();
+            let existing_key = merged.keys().find(|k| k.eq_ignore_ascii_case(key)).cloned();
             match existing_key {
                 Some(k) => {
                     let base = merged.remove(&k).unwrap_or_default();
@@ -1394,6 +1283,10 @@ pub struct OrchestrationAttempt {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestrationSubtask {
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub pending_instructions: Vec<String>,
     pub subtask_id: String,
     pub task: String,
     #[serde(default)]
@@ -1474,8 +1367,6 @@ pub struct OrchestrationRun {
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
-    pub lease_ids: Vec<String>,
-    #[serde(default)]
     pub board_message_id: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
@@ -1509,7 +1400,7 @@ pub struct OrchestrationRunRequest {
     /// Optional explicit subtasks (otherwise the goal is one subtask).
     #[serde(default)]
     pub subtasks: Vec<OrchestrationSubtaskInput>,
-    /// Files or directories to orient on and lease.
+    /// Files or directories to orient on.
     #[serde(default)]
     pub focus_paths: Vec<String>,
     /// Verification command run after each worker attempt.
@@ -1532,172 +1423,21 @@ pub enum OrchestrationAction {
     Retry,
     Escalate,
     Cancel,
+    Steer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OrchestrationActionRequest {
+    #[serde(default)]
+    pub target_subtask_id: Option<String>,
+    #[serde(default)]
+    pub instruction: Option<String>,
     pub action: OrchestrationAction,
     #[serde(default)]
     pub note: Option<String>,
     /// Wait for a retry/escalate to finish (default true).
     #[serde(default)]
     pub wait_for_result: Option<bool>,
-}
-
-fn default_thrashing_threshold() -> u32 {
-    3
-}
-
-fn default_thrashing_window_min() -> u64 {
-    10
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThrashingTriggerConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_thrashing_threshold")]
-    pub failure_threshold: u32,
-    #[serde(default = "default_thrashing_window_min")]
-    pub window_min: u64,
-}
-
-impl Default for ThrashingTriggerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            failure_threshold: default_thrashing_threshold(),
-            window_min: default_thrashing_window_min(),
-        }
-    }
-}
-
-fn default_post_milestone_min_diff() -> u32 {
-    40
-}
-
-fn default_post_milestone_idle_sec() -> u64 {
-    120
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PostMilestoneTriggerConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_post_milestone_min_diff")]
-    pub min_diff_lines: u32,
-    #[serde(default = "default_post_milestone_idle_sec")]
-    pub idle_after_sec: u64,
-}
-
-impl Default for PostMilestoneTriggerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            min_diff_lines: default_post_milestone_min_diff(),
-            idle_after_sec: default_post_milestone_idle_sec(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HygieneAlertTriggerConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-impl Default for HygieneAlertTriggerConfig {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
-fn default_away_threshold_hours() -> u64 {
-    4
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WelcomeBackTriggerConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_away_threshold_hours")]
-    pub away_threshold_hours: u64,
-}
-
-impl Default for WelcomeBackTriggerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            away_threshold_hours: default_away_threshold_hours(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct ProactiveTriggersConfig {
-    #[serde(default)]
-    pub thrashing: ThrashingTriggerConfig,
-    #[serde(default)]
-    pub post_milestone: PostMilestoneTriggerConfig,
-    #[serde(default)]
-    pub hygiene_alert: HygieneAlertTriggerConfig,
-    #[serde(default)]
-    pub welcome_back: WelcomeBackTriggerConfig,
-}
-
-fn default_prompt_lang() -> String {
-    "en".to_string()
-}
-
-fn default_focus_guard_sec() -> u64 {
-    45
-}
-
-fn default_max_per_hour() -> u32 {
-    3
-}
-
-fn default_cooldown_min() -> u64 {
-    60
-}
-
-fn default_max_prompt_chars() -> usize {
-    350
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProactiveConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_librarian_worker_id")]
-    pub worker_id: String,
-    #[serde(default = "default_prompt_lang")]
-    pub prompt_language: String,
-    #[serde(default = "default_focus_guard_sec")]
-    pub focus_guard_sec: u64,
-    #[serde(default = "default_max_per_hour")]
-    pub max_per_hour: u32,
-    #[serde(default = "default_cooldown_min")]
-    pub topic_cooldown_min: u64,
-    #[serde(default = "default_max_prompt_chars")]
-    pub max_prompt_chars: usize,
-    #[serde(default)]
-    pub triggers: ProactiveTriggersConfig,
-}
-
-impl Default for ProactiveConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            worker_id: default_librarian_worker_id(),
-            prompt_language: default_prompt_lang(),
-            focus_guard_sec: default_focus_guard_sec(),
-            max_per_hour: default_max_per_hour(),
-            topic_cooldown_min: default_cooldown_min(),
-            max_prompt_chars: default_max_prompt_chars(),
-            triggers: ProactiveTriggersConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1853,10 +1593,6 @@ pub struct ProjectEntry {
     pub id: String,
     pub name: String,
     pub root_path: String,
-    #[serde(default)]
-    pub pinned: bool,
-    #[serde(default)]
-    pub hidden: bool,
     pub last_active_at: DateTime<Utc>,
 }
 
@@ -1869,25 +1605,12 @@ pub struct ProjectRegistry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectAgentBadge {
-    pub id: String,
-    pub name: String,
-    pub avatar: String,
-    pub color: String,
-    pub status: AgentStatus,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectView {
     pub id: String,
     pub name: String,
     pub root_path: String,
-    pub pinned: bool,
-    pub hidden: bool,
     pub last_active_at: DateTime<Utc>,
     pub is_active: bool,
-    #[serde(default)]
-    pub active_agents: Vec<ProjectAgentBadge>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1901,16 +1624,6 @@ pub struct ProjectRegistrySnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwitchProjectRequest {
     pub project_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PinProjectRequest {
-    pub pinned: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HideProjectRequest {
-    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2016,27 +1729,6 @@ pub struct BriefingPackage {
     pub top_dirs: Vec<String>,
     #[serde(default)]
     pub orchestration_hint: Option<String>,
-    #[serde(default)]
-    pub taste_rules: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TidyMove {
-    pub from: String,
-    pub to: String,
-    pub reason: String,
-    #[serde(default)]
-    pub affected_refs: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TidyPlan {
-    pub plan_id: String,
-    pub created_at: DateTime<Utc>,
-    #[serde(default)]
-    pub moves: Vec<TidyMove>,
-    pub estimated_blast_radius: u32,
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2048,8 +1740,6 @@ pub struct AuditReport {
     pub stale_research: Vec<ResearchDoc>,
     #[serde(default)]
     pub debt_hotspots: Vec<serde_json::Value>,
-    #[serde(default)]
-    pub tidy_plan: Option<TidyPlan>,
     pub summary: String,
 }
 
@@ -2070,175 +1760,6 @@ pub struct ArchGuardReport {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum LeaseMode {
-    Read,
-    Write,
-    Exclusive,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResourceLease {
-    pub lease_id: String,
-    pub resource: String,
-    pub agent_id: String,
-    pub agent_name: String,
-    pub agent_avatar: String,
-    pub agent_color: String,
-    pub mode: LeaseMode,
-    pub acquired_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClaimStatus {
-    Granted,
-    Denied,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClaimRequest {
-    #[serde(default)]
-    pub agent_id: Option<String>,
-    pub resource: String,
-    pub mode: LeaseMode,
-    #[serde(default)]
-    pub ttl_sec: Option<u64>,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClaimResponse {
-    pub status: ClaimStatus,
-    #[serde(default)]
-    pub lease: Option<ResourceLease>,
-    #[serde(default)]
-    pub held_by: Option<String>,
-    #[serde(default)]
-    pub expires_in_sec: Option<i64>,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProactiveTriggerId {
-    Thrashing,
-    PostMilestone,
-    HygieneAlert,
-    WelcomeBack,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProactivePromptRecord {
-    pub id: String,
-    pub trigger_id: ProactiveTriggerId,
-    pub headline: String,
-    pub prompt_text: String,
-    #[serde(default)]
-    pub related_paths: Vec<String>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProactiveStatus {
-    pub enabled: bool,
-    #[serde(default)]
-    pub snoozed_until: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub muted_triggers: Vec<ProactiveTriggerId>,
-    pub hourly_count: u32,
-    pub max_per_hour: u32,
-    #[serde(default)]
-    pub recent_prompts: Vec<ProactivePromptRecord>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ProactiveRuntimeState {
-    #[serde(default)]
-    pub snoozed_until: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub muted_triggers: Vec<ProactiveTriggerId>,
-    #[serde(default)]
-    pub prompt_timestamps: Vec<DateTime<Utc>>,
-    #[serde(default)]
-    pub topic_last_prompted: HashMap<String, DateTime<Utc>>,
-    #[serde(default)]
-    pub recent_prompts: Vec<ProactivePromptRecord>,
-    #[serde(default)]
-    pub last_user_activity_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewStatus {
-    Open,
-    Resolved,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReviewItem {
-    pub id: String,
-    pub path: String,
-    pub start_line: u32,
-    pub end_line: u32,
-    pub snippet: Option<String>,
-    pub comment: String,
-    pub branch_name: Option<String>,
-    pub worktree_path: Option<String>,
-    pub job_id: Option<String>,
-    pub status: ReviewStatus,
-    pub created_at: DateTime<Utc>,
-    pub resolved_at: Option<DateTime<Utc>>,
-    pub resolved_by: Option<String>,
-    pub resolution_note: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateReviewRequest {
-    pub path: String,
-    pub start_line: u32,
-    pub end_line: u32,
-    pub snippet: Option<String>,
-    pub comment: String,
-    pub branch_name: Option<String>,
-    pub worktree_path: Option<String>,
-    pub job_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewFilter {
-    #[default]
-    Open,
-    All,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ReviewQuery {
-    #[serde(default)]
-    pub status: ReviewFilter,
-    pub path: Option<String>,
-    pub job_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-pub struct ResolveReviewsRequest {
-    pub ids: Vec<String>,
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResolveReviewRequest {
-    pub resolved_by: Option<String>,
-    pub resolution_note: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubStateSnapshot {
     pub workspace_root: String,
@@ -2257,17 +1778,11 @@ pub struct HubStateSnapshot {
     #[serde(default)]
     pub board: Vec<BoardMessage>,
     #[serde(default)]
-    pub reviews: Vec<ReviewItem>,
-    #[serde(default)]
     pub trajectory: Vec<TrajectoryEvent>,
     #[serde(default)]
     pub worker_pool: WorkerPoolSnapshot,
     #[serde(default)]
     pub qa_history: Vec<QaEntry>,
-    #[serde(default)]
-    pub leases: Vec<ResourceLease>,
-    #[serde(default)]
-    pub proactive_status: Option<ProactiveStatus>,
     #[serde(default)]
     pub active_playbook: Option<String>,
     #[serde(default)]
@@ -2276,12 +1791,6 @@ pub struct HubStateSnapshot {
     pub races: Vec<RaceSession>,
     #[serde(default)]
     pub orchestration_runs: Vec<OrchestrationRun>,
-    #[serde(default)]
-    pub taste_rules: Vec<TasteRule>,
-    #[serde(default)]
-    pub speculative_inbox: Vec<SpeculativeItem>,
-    #[serde(default)]
-    pub cost_savings: CostSavingsReport,
     pub config: PineburstConfig,
 }
 
@@ -2324,7 +1833,6 @@ pub enum HubEvent {
     },
     BoardPosted(BoardMessage),
     BoardMessageUpdated(BoardMessage),
-    ReviewsUpdated(Vec<ReviewItem>),
     TrajectoryRecorded(TrajectoryEvent),
     ConfigUpdated(PineburstConfig),
     WorkerPoolUpdated(WorkerPoolSnapshot),
@@ -2341,14 +1849,9 @@ pub enum HubEvent {
     WorkspaceChanged {
         workspace_root: String,
     },
-    LeasesUpdated(Vec<ResourceLease>),
-    ProactiveStatusUpdated(ProactiveStatus),
     CatalogUpdated(CatalogSnapshot),
     ProjectRegistryUpdated(ProjectRegistrySnapshot),
     RaceUpdated(RaceSession),
-    TasteRulesUpdated(Vec<TasteRule>),
-    SpeculativeInboxUpdated(Vec<SpeculativeItem>),
-    CostSavingsUpdated(CostSavingsReport),
     OrchestrationUpdated(OrchestrationRun),
 }
 
@@ -2394,109 +1897,6 @@ impl Default for AdversarialGateConfig {
     }
 }
 
-fn default_taste_share_path() -> String {
-    ".pineburst/taste.yaml".to_string()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TasteCompilerConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_true")]
-    pub auto_extract_from_reviews: bool,
-    #[serde(default = "default_true")]
-    pub require_approval_for_new_rules: bool,
-    #[serde(default = "default_taste_share_path")]
-    pub share_in_repo_path: String,
-}
-
-impl Default for TasteCompilerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            auto_extract_from_reviews: true,
-            require_approval_for_new_rules: true,
-            share_in_repo_path: default_taste_share_path(),
-        }
-    }
-}
-
-fn default_speculative_allowed_tiers() -> Vec<WorkerTier> {
-    vec![WorkerTier::Fast]
-}
-
-fn default_speculative_daily_budget() -> f64 {
-    2.0
-}
-
-fn default_speculative_triggers() -> Vec<String> {
-    vec![
-        "test_failure".to_string(),
-        "todo_pine".to_string(),
-        "assigned_issue".to_string(),
-    ]
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SpeculativeConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_speculative_allowed_tiers")]
-    pub allowed_tiers: Vec<WorkerTier>,
-    #[serde(default = "default_speculative_daily_budget")]
-    pub daily_budget_usd: f64,
-    #[serde(default = "default_speculative_triggers")]
-    pub triggers: Vec<String>,
-}
-
-impl Default for SpeculativeConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            allowed_tiers: default_speculative_allowed_tiers(),
-            daily_budget_usd: default_speculative_daily_budget(),
-            triggers: default_speculative_triggers(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrReceiptConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_true")]
-    pub include_breaker_summary: bool,
-    #[serde(default = "default_true")]
-    pub include_blast_radius: bool,
-}
-
-impl Default for PrReceiptConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            include_breaker_summary: true,
-            include_blast_radius: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CostRouterConfig {
-    #[serde(default = "default_true")]
-    pub auto_downgrade_retries_to_fast: bool,
-    #[serde(default = "default_true")]
-    pub track_estimated_savings: bool,
-}
-
-impl Default for CostRouterConfig {
-    fn default() -> Self {
-        Self {
-            auto_downgrade_retries_to_fast: true,
-            track_estimated_savings: true,
-        }
-    }
-}
-
 // --- Engine 1: Behavioral Proof & Decision Surface ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2505,6 +1905,15 @@ pub enum DecisionSeverity {
     High,
     Medium,
     Low,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingTriage {
+    #[default]
+    MustFix,
+    Consider,
+    Dismissed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2594,6 +2003,10 @@ pub struct DecisionCardRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AdversarialFinding {
+    #[serde(default)]
+    pub triage: FindingTriage,
+    #[serde(default)]
+    pub dismiss_reason: Option<String>,
     pub title: String,
     pub severity: DecisionSeverity,
     pub category: String,
@@ -2711,6 +2124,10 @@ pub struct RaceDispatchRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RaceSelectWinnerRequest {
+    #[serde(default)]
+    pub absorb_from_losers: Option<bool>,
+    #[serde(default)]
+    pub loser_notes: Option<String>,
     pub worker_id: String,
     #[serde(default)]
     pub reason: Option<String>,
@@ -2724,187 +2141,13 @@ pub struct RaceSelectWinnerRequest {
     pub commit_message: Option<String>,
 }
 
-// --- Engine 3: Taste & Memory Compiler ---
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TasteSignalKind {
-    ReviewComment,
-    DirectEditDiff,
-    RaceSelection,
-    WorktreeRejected,
-    DestructiveDenied,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TasteSignal {
-    pub id: String,
-    pub kind: TasteSignalKind,
-    pub summary: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub snippet: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TasteRuleScope {
-    Repo,
-    Global,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TasteRuleStatus {
-    Pending,
-    Approved,
-    Dismissed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TasteRule {
-    pub id: String,
-    pub title: String,
-    pub instruction: String,
-    pub rationale: String,
-    pub scope: TasteRuleScope,
-    pub status: TasteRuleStatus,
-    pub confidence: f32,
-    pub evidence_count: u32,
-    #[serde(default)]
-    pub source_signals: Vec<String>,
-    #[serde(default)]
-    pub do_not_mimic_pattern: Option<String>,
-    #[serde(default)]
-    pub prefer_instead: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TasteCompileReport {
-    pub signals_analyzed: usize,
-    pub newly_proposed: Vec<TasteRule>,
-    pub all_rules: Vec<TasteRule>,
-    pub draft_markdown_path: String,
-    pub repo_yaml_path: String,
-    pub global_yaml_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TasteRuleDecisionRequest {
-    pub approve: bool,
-    #[serde(default)]
-    pub scope: Option<TasteRuleScope>,
-    #[serde(default)]
-    pub add_to_arch_guard: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct RecordTasteSignalRequest {
-    pub kind: TasteSignalKind,
-    pub summary: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub snippet: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-}
-
-// --- Engine 4: Speculative Background Execution & Cost Router ---
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SpeculativeTriggerKind {
-    TestFailure,
-    TodoPine,
-    AssignedIssue,
-    Thrashing,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpeculativeStatus {
-    Running,
-    Ready,
-    Landed,
-    Discarded,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SpeculativeItem {
-    pub id: String,
-    pub trigger: SpeculativeTriggerKind,
-    pub title: String,
-    pub summary: String,
-    #[serde(default)]
-    pub source_ref: Option<String>,
-    pub worktree_path: String,
-    #[serde(default)]
-    pub branch_name: Option<String>,
-    pub worker_id: String,
-    #[serde(default)]
-    pub job_id: Option<String>,
-    pub status: SpeculativeStatus,
-    pub verified: bool,
-    pub battle_tested: bool,
-    pub estimated_cost_usd: f64,
-    #[serde(default)]
-    pub decision_summary: Option<DecisionSummary>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TriggerSpeculativeRequest {
-    pub trigger: SpeculativeTriggerKind,
-    pub title: String,
-    pub task: String,
-    #[serde(default)]
-    pub source_ref: Option<String>,
-    #[serde(default)]
-    pub related_path: Option<String>,
-    #[serde(default)]
-    pub verify_cmd: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CostSavingsReport {
-    pub total_routed_tasks: u32,
-    pub fast_downgraded_retries: u32,
-    pub estimated_saved_usd: f64,
-    pub estimated_saved_hours: f64,
-    pub daily_speculative_spent_usd: f64,
-    pub daily_speculative_budget_usd: f64,
-    pub remaining_speculative_budget_usd: f64,
-    pub updated_at: DateTime<Utc>,
-}
-
-impl Default for CostSavingsReport {
-    fn default() -> Self {
-        Self {
-            total_routed_tasks: 0,
-            fast_downgraded_retries: 0,
-            estimated_saved_usd: 0.0,
-            estimated_saved_hours: 0.0,
-            daily_speculative_spent_usd: 0.0,
-            daily_speculative_budget_usd: default_speculative_daily_budget(),
-            remaining_speculative_budget_usd: default_speculative_daily_budget(),
-            updated_at: Utc::now(),
-        }
-    }
-}
-
 // ============================================================================
 // Semantic Tree Graph (compound L1–L3 natural-language layer over Branch L0)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticLevel {
     /// Minimal behavior unit: entry/public symbol plus exclusively-owned helpers.
@@ -3013,14 +2256,6 @@ pub struct SemanticBriefEntry {
     pub is_stale: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SemanticTierRouting {
-    #[default]
-    Single,
-    Tiered,
-}
-
 fn default_semantic_language() -> String {
     "ko".to_string()
 }
@@ -3040,10 +2275,6 @@ pub struct SemanticGraphConfig {
     pub enabled: bool,
     #[serde(default)]
     pub worker_id: Option<String>,
-    #[serde(default)]
-    pub tier_routing: SemanticTierRouting,
-    #[serde(default)]
-    pub l2_worker_id: Option<String>,
     #[serde(default = "default_semantic_language")]
     pub language: String,
     #[serde(default = "default_semantic_max_depth")]
@@ -3063,8 +2294,6 @@ impl Default for SemanticGraphConfig {
         Self {
             enabled: false,
             worker_id: None,
-            tier_routing: SemanticTierRouting::Single,
-            l2_worker_id: None,
             language: default_semantic_language(),
             max_depth: default_semantic_max_depth(),
             max_l1_lines: default_semantic_max_l1_lines(),

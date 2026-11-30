@@ -8,13 +8,13 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::models::{
-    AdversarialVerifyRequest, BurstComponent, BurstWidget, BurstWidgetKind, ClaimRequest,
-    DecisionCardRequest, DispatchWorkerRequest, DispatchWorkerResponse, EscalationPolicy,
-    ExecutionMode, HubEvent, LeaseMode, OrchestrationAction, OrchestrationActionRequest,
-    OrchestrationAttempt, OrchestrationLeverResult, OrchestrationPhase, OrchestrationPhaseRecord,
-    OrchestrationRun, OrchestrationRunRequest, OrchestrationSubtask, OrchestrationSubtaskStatus,
-    PineburstConfig, PlaybookConfig, RaceDispatchRequest, RunLeverRequest, StreamStatus,
-    WorkerStatus, WorkerTier, WorkerView, WorktreePreflightRequest,
+    AdversarialVerifyRequest, BurstComponent, BurstWidget, BurstWidgetKind, DecisionCardRequest,
+    DispatchWorkerRequest, DispatchWorkerResponse, EscalationPolicy, ExecutionMode, HubEvent,
+    OrchestrationAction, OrchestrationActionRequest, OrchestrationAttempt,
+    OrchestrationLeverResult, OrchestrationPhase, OrchestrationPhaseRecord, OrchestrationRun,
+    OrchestrationRunRequest, OrchestrationSubtask, OrchestrationSubtaskStatus, PineburstConfig,
+    PlaybookConfig, RaceDispatchRequest, RunLeverRequest, StreamStatus, WorkerStatus, WorkerTier,
+    WorkerView, WorktreePreflightRequest,
 };
 use crate::state::HubState;
 
@@ -48,7 +48,7 @@ fn collect_levers(state: &HubState, cfg: &PineburstConfig) -> Vec<BurstWidget> {
         }
     }
 
-    for preset in &cfg.presets {
+    for preset in &cfg.levers {
         if preset.kind == BurstWidgetKind::Lever {
             let wid = preset
                 .id
@@ -100,7 +100,11 @@ pub fn active_playbook_config(state: &HubState) -> Option<(String, PlaybookConfi
     resolve_playbook(&cfg, Some(&active))
 }
 
-fn format_workers_section(workers: &[WorkerView], pool_enabled: bool, default_verify: Option<&str>) -> String {
+fn format_workers_section(
+    workers: &[WorkerView],
+    pool_enabled: bool,
+    default_verify: Option<&str>,
+) -> String {
     let mut out = String::new();
     out.push_str("## Standby Workers\n");
     out.push_str(&format!(
@@ -142,8 +146,7 @@ fn format_levers_section(levers: &[BurstWidget]) -> String {
             .filter_map(|c| match c {
                 BurstComponent::Button {
                     id, label, command, ..
-                } => Some(format!("`{id}` (\"{label}\": `{command}`)")) ,
-                _ => None,
+                } => Some(format!("`{id}` (\"{label}\": `{command}`)")),
             })
             .collect();
         let detail = if buttons.is_empty() {
@@ -151,7 +154,10 @@ fn format_levers_section(levers: &[BurstWidget]) -> String {
         } else {
             buttons.join(", ")
         };
-        out.push_str(&format!("- `{}` ({}): {}\n", lever.widget_id, lever.title, detail));
+        out.push_str(&format!(
+            "- `{}` ({}): {}\n",
+            lever.widget_id, lever.title, detail
+        ));
     }
     out
 }
@@ -179,7 +185,12 @@ fn format_policies_section(cfg: &PineburstConfig) -> String {
         let items: Vec<String> = guard
             .do_not_mimic
             .iter()
-            .map(|d| format!("`{}` (prefer `{}`: {})", d.pattern, d.prefer_instead, d.reason))
+            .map(|d| {
+                format!(
+                    "`{}` (prefer `{}`: {})",
+                    d.pattern, d.prefer_instead, d.reason
+                )
+            })
             .collect();
         out.push_str(&format!("- Do not mimic: {}\n", items.join("; ")));
     }
@@ -197,20 +208,10 @@ fn format_policies_section(cfg: &PineburstConfig) -> String {
             .collect();
         out.push_str(&format!("- Forbidden imports: {}\n", items.join(", ")));
     }
-    let limits_summary = if gk.resource_limits.is_empty() {
-        "none".to_string()
-    } else {
-        let mut pairs: Vec<String> = gk
-            .resource_limits
-            .iter()
-            .map(|(k, v)| format!("{k}:{}", v.max_concurrency))
-            .collect();
-        pairs.sort();
-        pairs.join(", ")
-    };
     out.push_str(&format!(
-        "- Gatekeeper: enabled=`{}`, default_lease_ttl_sec=`{}`, soft_lock_warning=`{}`, resource_limits=`{}`\n",
-        gk.enabled, gk.default_lease_ttl_sec, gk.soft_lock_warning, limits_summary
+        "- Automatic safety: build concurrency={}, protected paths={}\n",
+        gk.build_concurrency,
+        gk.protected_paths.join(", ")
     ));
     out
 }
@@ -291,7 +292,10 @@ pub fn render_orchestration_skill(state: &HubState) -> (String, String, Option<S
         .expect("active_playbook lock poisoned")
         .clone();
     let workspace_root = state.workspace_root();
-    let external = load_external_skill(&workspace_root, cfg.orchestration.external_skill_path.as_deref());
+    let external = load_external_skill(
+        &workspace_root,
+        cfg.orchestration.external_skill_path.as_deref(),
+    );
 
     let source = if external.is_some() {
         "external".to_string()
@@ -314,10 +318,10 @@ pub fn render_orchestration_skill(state: &HubState) -> (String, String, Option<S
     out.push_str("## 5-Step Protocol (Orient -> Coordinate -> Tiered Delegation -> Verify & Escalate -> Closeout)\n");
     out.push_str(&format!(
         "1. **Orient**: Run `pine_brief` (or `pine_catalog` / `pine_graph`) before opening raw files. Inspect `excluded_candidates` & `top_dirs` to avoid Silent Omission, heed `[STALE]` research warnings, and never copy `[DO NOT MIMIC — LEGACY]` patterns (consult `canonical_refs`).\n\
-         2. **Coordinate**: Call `pine_claim` only when contending for shared local resources (`build:*`, `gpu:*`, `budget:*`) or editing shared files concurrently in the same worktree.\n\
+         2. **Coordinate**: Use isolated named-worker worktrees. Build verification slots and protected-path warnings are automatic.\n\
          3. **Tiered Delegation**: Delegate sub-tasks to Standby Workers matching task complexity (`fast` -> `standard` -> `heavy`) or `{}` for context/docs/audits. Prefer `auto_worktree` isolation when multiple edits run concurrently.\n\
          4. **Verify & Escalate**: Run registered Verification Levers (`pine_run_lever`) and built-in checks (`lever:arch-guard`, `lever:doc-lint`, `lever:repo-audit`). On failure, follow escalation policy `{}`.\n\
-         5. **Closeout**: Release resource leases (`pine_release`), persist non-trivial findings via `pine_research_save` (or clean up via `pine_audit` + 2-phase tidy), and post a verified summary to the Board (`pine_board_post`).\n\n",
+         5. **Closeout**: Persist non-trivial findings via `pine_research_save`, and post a verified summary to the Board (`pine_board_post`).\n\n",
         cfg.librarian.worker_id,
         cfg.orchestration.default_escalation_policy,
     ));
@@ -399,7 +403,9 @@ pub fn render_orchestrate_prompt(
                     .unwrap_or_else(|| "default".to_string()),
             ));
         } else {
-            out.push_str(&format!("- **Active Playbook**: `{pb_name}` (ad-hoc task type)\n"));
+            out.push_str(&format!(
+                "- **Active Playbook**: `{pb_name}` (ad-hoc task type)\n"
+            ));
         }
     }
     out.push_str(&format!("- **Skill Source**: `{source}`\n\n"));
@@ -431,7 +437,14 @@ pub fn render_hint(state: &HubState) -> String {
     } else {
         pool.workers
             .iter()
-            .map(|w| format!("{}:{}:{}", w.id, tier_label(w.tier), worker_status_label(w.status)))
+            .map(|w| {
+                format!(
+                    "{}:{}:{}",
+                    w.id,
+                    tier_label(w.tier),
+                    worker_status_label(w.status)
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -451,7 +464,10 @@ pub fn render_hint(state: &HubState) -> String {
         "1. Protocol: pine_orchestrate_run (Orient -> Plan -> Execute -> Verify -> Escalate -> Adversarial -> Decision) or manual pine_brief -> Delegate -> Verify -> Closeout [playbook={}]",
         active_playbook.as_deref().unwrap_or("none")
     );
-    let line2 = format!("2. Workers (pool_enabled={}): {}", pool.enabled, worker_summary);
+    let line2 = format!(
+        "2. Workers (pool_enabled={}): {}",
+        pool.enabled, worker_summary
+    );
     let line3 = format!(
         "3. Levers: {} | default_verify_cmd={}",
         lever_ids.join(", "),
@@ -464,11 +480,12 @@ pub fn render_hint(state: &HubState) -> String {
     );
     let line5 = if cfg.git.auto_branch {
         format!(
-            "5. Git & Closeout: call pine_ensure_branch before editing on {}; release leases (pine_release), save findings (pine_research_save), post summary (pine_board_post)",
+            "5. Git & Closeout: call pine_ensure_branch before editing on {}; save findings (pine_research_save), post summary (pine_board_post)",
             cfg.git.base_branches.join("/")
         )
     } else {
-        "5. Closeout: release leases (pine_release), save findings (pine_research_save), post summary (pine_board_post)".to_string()
+        "5. Closeout: save findings (pine_research_save), post summary (pine_board_post)"
+            .to_string()
     };
 
     format!("{line1}\n{line2}\n{line3}\n{line4}\n{line5}")
@@ -481,17 +498,15 @@ pub fn render_hint(state: &HubState) -> String {
 //
 // Safety: the engine never lands, discards, or runs destructive levers. It stops at
 // AwaitingApproval / ReadyToLand and leaves landing to an explicit, confirmed user action.
-// Every exit path (success, failure, cancel, panic) releases the run's leases through
-// `cleanup_run`, driven by `RunCleanupGuard`.
+// Worker process and build-slot lifetimes govern cancellation cleanup.
 // ============================================================================
 
 const MAX_ATTEMPTS_PER_SUBTASK: usize = 4;
-const ORCH_LEASE_TTL_SEC: u64 = 3600;
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const FAILURE_LOG_MAX_CHARS: usize = 2_000;
 const DIFF_MAX_CHARS: usize = 4_000;
 
-/// Gatekeeper agent identity that owns a run's leases.
+/// Identity used to associate worker turns and Board messages with their run.
 pub fn orchestrator_agent_id(run_id: &str) -> String {
     format!("orchestrator:{run_id}")
 }
@@ -509,7 +524,10 @@ pub fn list_runs(state: &HubState) -> Vec<OrchestrationRun> {
 }
 
 pub fn get_run(state: &HubState, run_id: &str) -> Option<OrchestrationRun> {
-    state.orchestration_runs.get(run_id).map(|r| r.value().clone())
+    state
+        .orchestration_runs
+        .get(run_id)
+        .map(|r| r.value().clone())
 }
 
 /// The most recent run that is still executing; otherwise the most recent run.
@@ -541,7 +559,12 @@ fn is_cancelled(state: &HubState, run_id: &str) -> bool {
 }
 
 /// Transition a run to `phase` and broadcast it. A cancelled run never leaves `Cancelled`.
-fn set_phase(state: &HubState, run_id: &str, phase: OrchestrationPhase, note: Option<String>) -> bool {
+fn set_phase(
+    state: &HubState,
+    run_id: &str,
+    phase: OrchestrationPhase,
+    note: Option<String>,
+) -> bool {
     let mut applied = false;
     update_run(state, run_id, |r| {
         if r.phase == OrchestrationPhase::Cancelled && phase != OrchestrationPhase::Cancelled {
@@ -589,37 +612,6 @@ fn update_subtask<F: FnOnce(&mut OrchestrationSubtask)>(
         }
     });
     out
-}
-
-/// Single cleanup routine: releases every lease held by the run (idempotent).
-pub fn cleanup_run(state: &HubState, run_id: &str) -> usize {
-    let lease_ids = state
-        .orchestration_runs
-        .get(run_id)
-        .map(|r| r.lease_ids.clone())
-        .unwrap_or_default();
-    let mut released = 0;
-    for id in &lease_ids {
-        released += crate::gatekeeper::release_resource(state, Some(id), None, None);
-    }
-    released +=
-        crate::gatekeeper::release_resource(state, None, Some(&orchestrator_agent_id(run_id)), None);
-    if !lease_ids.is_empty() {
-        update_run(state, run_id, |r| r.lease_ids.clear());
-    }
-    released
-}
-
-/// Drop guard that guarantees `cleanup_run` on every exit path, including panics.
-struct RunCleanupGuard {
-    state: Arc<HubState>,
-    run_id: String,
-}
-
-impl Drop for RunCleanupGuard {
-    fn drop(&mut self) {
-        cleanup_run(&self.state, &self.run_id);
-    }
 }
 
 fn tail_chars(text: &str, max: usize) -> String {
@@ -690,11 +682,13 @@ fn resolve_plan(
     let (name, playbook) = resolve_playbook(cfg, Some(&requested))
         .or_else(|| resolve_playbook(cfg, Some(&cfg.orchestration.default_playbook)))
         .unwrap_or_else(|| (requested.clone(), PlaybookConfig::default()));
-    let mode = mode_override.or(playbook.mode).unwrap_or(if run.subtasks.len() > 1 {
-        ExecutionMode::ParallelSubtasks
-    } else {
-        ExecutionMode::Single
-    });
+    let mode = mode_override
+        .or(playbook.mode)
+        .unwrap_or(if run.subtasks.len() > 1 {
+            ExecutionMode::ParallelSubtasks
+        } else {
+            ExecutionMode::Single
+        });
     let policy = playbook
         .escalation_policy
         .unwrap_or(cfg.orchestration.default_escalation_policy);
@@ -773,7 +767,7 @@ fn pick_initial_worker(state: &HubState, plan: &RunPlan, task: &str) -> Option<W
     }
     if plan.read_only {
         if let Some(pref) = plan.playbook.preferred_review_worker.as_deref() {
-            if let Ok((w, _)) = crate::worker_pool::resolve_target_worker(state, pref, task) {
+            if let Ok(w) = crate::worker_pool::resolve_target_worker(state, pref, task) {
                 if workers.iter().any(|e| e.id == w.id) {
                     return Some(w);
                 }
@@ -814,7 +808,11 @@ fn pick_race_workers(state: &HubState, require_distinct_families: bool) -> Vec<W
         }
     }
     if require_distinct_families {
-        return if picked.len() >= 2 { picked } else { Vec::new() };
+        return if picked.len() >= 2 {
+            picked
+        } else {
+            Vec::new()
+        };
     }
     for w in &workers {
         if picked.len() >= 2 {
@@ -837,9 +835,10 @@ async fn wait_worker_idle(state: &HubState, worker_id: &str, run_id: &str) -> bo
         if is_cancelled(state, run_id) {
             return false;
         }
-        let busy = state.workers.get(worker_id).is_some_and(|w| {
-            matches!(w.status, WorkerStatus::Running | WorkerStatus::Verifying)
-        });
+        let busy = state
+            .workers
+            .get(worker_id)
+            .is_some_and(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Verifying));
         if !busy {
             return true;
         }
@@ -850,7 +849,12 @@ async fn wait_worker_idle(state: &HubState, worker_id: &str, run_id: &str) -> bo
     }
 }
 
-fn build_subtask_prompt(plan: &RunPlan, task: &str, related_path: Option<&str>, escalation: Option<&str>) -> String {
+fn build_subtask_prompt(
+    plan: &RunPlan,
+    task: &str,
+    related_path: Option<&str>,
+    escalation: Option<&str>,
+) -> String {
     let mut out = String::from(task.trim());
     out.push_str(&format!(
         "\n\n[Pineburst Orchestration] run={} playbook={}",
@@ -958,6 +962,9 @@ async fn dispatch_attempt(
                 format!("Worker '{}' stayed busy", worker.id)
             });
         }
+        if is_cancelled(state, &plan.run_id) {
+            return Err("cancelled".into());
+        }
         let req = DispatchWorkerRequest {
             worker_id: worker.id.clone(),
             task: task_text.clone(),
@@ -987,7 +994,11 @@ fn apply_response_to_subtask(
     worker: &WorkerView,
     resp: &DispatchWorkerResponse,
 ) {
-    st.worker_id = Some(resp.delegated_to.clone().unwrap_or_else(|| worker.id.clone()));
+    st.worker_id = Some(
+        resp.delegated_to
+            .clone()
+            .unwrap_or_else(|| worker.id.clone()),
+    );
     st.tier = Some(worker.tier);
     st.job_id = resp.job_id.clone();
     st.verified = resp.verified.unwrap_or(false);
@@ -1011,7 +1022,12 @@ enum SubtaskStart {
 }
 
 /// Execute one subtask, escalating per policy. Returns true when it passed.
-async fn execute_subtask(state: Arc<HubState>, plan: Arc<RunPlan>, idx: usize, start: SubtaskStart) -> bool {
+async fn execute_subtask(
+    state: Arc<HubState>,
+    plan: Arc<RunPlan>,
+    idx: usize,
+    start: SubtaskStart,
+) -> bool {
     let run_id = plan.run_id.clone();
     let Some(subtask) = get_run(&state, &run_id).and_then(|r| r.subtasks.get(idx).cloned()) else {
         return false;
@@ -1022,6 +1038,7 @@ async fn execute_subtask(state: Arc<HubState>, plan: Arc<RunPlan>, idx: usize, s
         .as_deref()
         .and_then(|id| state.workers.get(id).map(|w| w.value().clone()));
 
+    let is_fresh = matches!(start, SubtaskStart::Fresh);
     let (mut worker, mut escalation): (WorkerView, Option<String>) = match start {
         SubtaskStart::Fresh => match pick_initial_worker(&state, &plan, &subtask.task) {
             Some(w) => (w, None),
@@ -1035,8 +1052,16 @@ async fn execute_subtask(state: Arc<HubState>, plan: Arc<RunPlan>, idx: usize, s
         },
         SubtaskStart::Escalate { failure_log } => {
             let from_tier = subtask.tier.unwrap_or(plan.start_tier);
-            let from_id = subtask.worker_id.clone().unwrap_or_else(|| "unknown".to_string());
-            let ctx = escalation_context(&from_id, from_tier, &failure_log, subtask.worktree_path.as_deref());
+            let from_id = subtask
+                .worker_id
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string());
+            let ctx = escalation_context(
+                &from_id,
+                from_tier,
+                &failure_log,
+                subtask.worktree_path.as_deref(),
+            );
             let next = pick_escalation_worker(&state, from_tier)
                 .or(previous_worker)
                 .or_else(|| pick_initial_worker(&state, &plan, &subtask.task));
@@ -1053,10 +1078,27 @@ async fn execute_subtask(state: Arc<HubState>, plan: Arc<RunPlan>, idx: usize, s
         }
     };
 
+    if !is_fresh
+        && state
+            .config
+            .read()
+            .unwrap()
+            .orchestration
+            .reset_worktree_on_retry
+    {
+        if let Some(path) = subtask.worktree_path.as_deref() {
+            if let Err(err) = crate::retry::reset_failed_attempt(&state, Path::new(path)) {
+                add_warning(&state, &run_id, err);
+                return false;
+            }
+        }
+    }
     let mut retried_same_worker = false;
     for _attempt in 0..MAX_ATTEMPTS_PER_SUBTASK {
         if is_cancelled(&state, &run_id) {
-            update_subtask(&state, &run_id, idx, |st| st.status = OrchestrationSubtaskStatus::Cancelled);
+            update_subtask(&state, &run_id, idx, |st| {
+                st.status = OrchestrationSubtaskStatus::Cancelled
+            });
             return false;
         }
         update_subtask(&state, &run_id, idx, |st| {
@@ -1065,11 +1107,18 @@ async fn execute_subtask(state: Arc<HubState>, plan: Arc<RunPlan>, idx: usize, s
             st.tier = Some(worker.tier);
         });
 
-        let task_text = build_subtask_prompt(&plan, &subtask.task, subtask.related_path.as_deref(), escalation.as_deref());
+        let task_text = build_subtask_prompt(
+            &plan,
+            &subtask.task,
+            subtask.related_path.as_deref(),
+            escalation.as_deref(),
+        );
         let result = dispatch_attempt(&state, &plan, &worker, task_text).await;
 
         if is_cancelled(&state, &run_id) {
-            update_subtask(&state, &run_id, idx, |st| st.status = OrchestrationSubtaskStatus::Cancelled);
+            update_subtask(&state, &run_id, idx, |st| {
+                st.status = OrchestrationSubtaskStatus::Cancelled
+            });
             return false;
         }
 
@@ -1120,12 +1169,57 @@ async fn execute_subtask(state: Arc<HubState>, plan: Arc<RunPlan>, idx: usize, s
             }
         };
 
+        let failures = update_subtask(&state, &run_id, idx, |st| {
+            if passed {
+                st.consecutive_failures = 0;
+            } else {
+                st.consecutive_failures += result
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.verify_attempts)
+                    .unwrap_or(1)
+                    .max(1);
+            }
+        })
+        .map(|s| s.consecutive_failures)
+        .unwrap_or(0);
         if passed {
             return true;
         }
+        let threshold = state
+            .config
+            .read()
+            .unwrap()
+            .orchestration
+            .thrashing_failure_threshold
+            .max(1);
 
         let current = get_run(&state, &run_id).and_then(|r| r.subtasks.get(idx).cloned());
         let worktree = current.as_ref().and_then(|c| c.worktree_path.clone());
+        let failed_diff = worktree.as_deref().map(git_diff_text).unwrap_or_default();
+        let failure_log = format!(
+            "{failure_log}\nFailed diff summary:\n{}",
+            head_chars(&failed_diff, 6000)
+        );
+        if state
+            .config
+            .read()
+            .unwrap()
+            .orchestration
+            .reset_worktree_on_retry
+        {
+            if let Some(path) = worktree.as_deref() {
+                if let Err(err) = crate::retry::reset_failed_attempt(&state, Path::new(path)) {
+                    add_warning(&state, &run_id, format!("Clean rollback failed: {err}"));
+                    return false;
+                }
+            }
+        }
+
+        if failures >= threshold {
+            add_warning(&state, &run_id, format!("Subtask {} failed {failures} consecutive attempts. Escalate, steer, or cancel.", subtask.subtask_id));
+            return false;
+        }
 
         match plan.policy {
             EscalationPolicy::FailFast => return false,
@@ -1138,7 +1232,12 @@ async fn execute_subtask(state: Arc<HubState>, plan: Arc<RunPlan>, idx: usize, s
                 );
                 let racers = pick_race_workers(&state, true);
                 if racers.len() >= 2 {
-                    let ctx = escalation_context(&worker.id, worker.tier, &failure_log, worktree.as_deref());
+                    let ctx = escalation_context(
+                        &worker.id,
+                        worker.tier,
+                        &failure_log,
+                        worktree.as_deref(),
+                    );
                     return execute_subtask_race(&state, &plan, idx, racers, Some(ctx)).await;
                 }
                 add_warning(
@@ -1154,7 +1253,12 @@ async fn execute_subtask(state: Arc<HubState>, plan: Arc<RunPlan>, idx: usize, s
             &state,
             &run_id,
             OrchestrationPhase::Escalating,
-            Some(format!("subtask {} failed on {} ({})", idx + 1, worker.id, tier_label(worker.tier))),
+            Some(format!(
+                "subtask {} failed on {} ({})",
+                idx + 1,
+                worker.id,
+                tier_label(worker.tier)
+            )),
         );
         let ctx = escalation_context(&worker.id, worker.tier, &failure_log, worktree.as_deref());
         if let Some(next) = pick_escalation_worker(&state, worker.tier) {
@@ -1185,12 +1289,21 @@ async fn execute_subtask_race(
     };
     for w in &racers {
         if !wait_worker_idle(state, &w.id, &run_id).await {
-            update_subtask(state, &run_id, idx, |st| st.status = OrchestrationSubtaskStatus::Cancelled);
+            update_subtask(state, &run_id, idx, |st| {
+                st.status = OrchestrationSubtaskStatus::Cancelled
+            });
             return false;
         }
     }
-    update_subtask(state, &run_id, idx, |st| st.status = OrchestrationSubtaskStatus::Running);
-    let goal = build_subtask_prompt(plan, &subtask.task, subtask.related_path.as_deref(), escalation.as_deref());
+    update_subtask(state, &run_id, idx, |st| {
+        st.status = OrchestrationSubtaskStatus::Running
+    });
+    let goal = build_subtask_prompt(
+        plan,
+        &subtask.task,
+        subtask.related_path.as_deref(),
+        escalation.as_deref(),
+    );
     let race = crate::worker_pool::dispatch_race(
         state.clone(),
         RaceDispatchRequest {
@@ -1272,7 +1385,10 @@ fn light_orient(state: &HubState, goal: &str, focus_paths: &[String]) -> String 
     let mut lines = vec![format!("Goal: {goal}")];
     for p in focus_paths {
         let exists = state.resolve_path(p).exists();
-        lines.push(format!("- focus `{p}`{}", if exists { "" } else { " (missing)" }));
+        lines.push(format!(
+            "- focus `{p}`{}",
+            if exists { "" } else { " (missing)" }
+        ));
     }
     let branch = std::process::Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -1298,9 +1414,21 @@ fn light_orient(state: &HubState, goal: &str, focus_paths: &[String]) -> String 
 }
 
 async fn orient(state: &Arc<HubState>, run: &OrchestrationRun) -> String {
-    let librarian_enabled = state.config.read().expect("config lock poisoned").librarian.enabled;
+    let librarian_enabled = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .librarian
+        .enabled;
     if librarian_enabled {
-        let pkg = crate::librarian::build_briefing(state.clone(), &run.goal, &run.focus_paths, Some(1200), false).await;
+        let pkg = crate::librarian::build_briefing(
+            state.clone(),
+            &run.goal,
+            &run.focus_paths,
+            Some(1200),
+            false,
+        )
+        .await;
         let mut lines = vec![format!(
             "Brief: {} pointers, {} research docs, {} legacy warnings",
             pkg.pointers.len(),
@@ -1319,52 +1447,25 @@ async fn orient(state: &Arc<HubState>, run: &OrchestrationRun) -> String {
     }
 }
 
-fn claim_run_leases(state: &HubState, run: &OrchestrationRun) {
-    let gk_enabled = state.config.read().expect("config lock poisoned").gatekeeper.enabled;
-    if !gk_enabled {
-        return;
-    }
-    let mut paths: Vec<String> = run.focus_paths.clone();
-    for st in &run.subtasks {
-        if let Some(p) = st.related_path.clone() {
-            if !paths.contains(&p) {
-                paths.push(p);
-            }
+fn warn_protected_paths(state: &HubState, run: &OrchestrationRun) {
+    for path in run
+        .focus_paths
+        .iter()
+        .chain(run.subtasks.iter().filter_map(|s| s.related_path.as_ref()))
+    {
+        if let Some(warning) = crate::gatekeeper::protected_path_warning(state, path) {
+            add_warning(state, &run.run_id, warning);
         }
-    }
-    let agent = orchestrator_agent_id(&run.run_id);
-    let mut acquired = Vec::new();
-    for p in paths.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
-        let resp = crate::gatekeeper::claim_resource(
-            state,
-            ClaimRequest {
-                agent_id: Some(agent.clone()),
-                resource: format!("file:{p}"),
-                mode: LeaseMode::Write,
-                ttl_sec: Some(ORCH_LEASE_TTL_SEC),
-                reason: Some(format!("Orchestration run {}", run.run_id)),
-            },
-        );
-        match resp.lease {
-            Some(lease) => acquired.push(lease.lease_id),
-            None => add_warning(
-                state,
-                &run.run_id,
-                format!(
-                    "Could not lease `{p}`: {}",
-                    resp.reason.unwrap_or_else(|| "denied".to_string())
-                ),
-            ),
-        }
-    }
-    if !acquired.is_empty() {
-        update_run(state, &run.run_id, |r| r.lease_ids.extend(acquired));
     }
 }
 
 fn render_agent_handoff(run: &OrchestrationRun) -> String {
-    let mut out = String::from("# Pineburst Orchestration Hand-off (no Standby worker available)\n");
-    out.push_str(&format!("- Goal: {}\n- Playbook: `{}` | mode: `{}`\n", run.goal, run.playbook, run.mode));
+    let mut out =
+        String::from("# Pineburst Orchestration Hand-off (no Standby worker available)\n");
+    out.push_str(&format!(
+        "- Goal: {}\n- Playbook: `{}` | mode: `{}`\n",
+        run.goal, run.playbook, run.mode
+    ));
     if let Some(o) = run.orient_summary.as_deref() {
         out.push_str("\n## Orient\n");
         out.push_str(o);
@@ -1402,7 +1503,6 @@ fn lever_button(state: &HubState, lever_id: &str) -> Option<(String, String)> {
         .and_then(|w| {
             w.components.iter().find_map(|c| match c {
                 BurstComponent::Button { id, .. } => Some((w.widget_id.clone(), id.clone())),
-                _ => None,
             })
         })
 }
@@ -1436,7 +1536,11 @@ async fn run_verify_stage(state: &Arc<HubState>, run_id: &str) -> bool {
                         passed: resp.passed,
                         skipped: false,
                         summary: head_chars(
-                            if resp.stdout.trim().is_empty() { &resp.stderr } else { &resp.stdout },
+                            if resp.stdout.trim().is_empty() {
+                                &resp.stderr
+                            } else {
+                                &resp.stdout
+                            },
                             400,
                         ),
                     },
@@ -1444,7 +1548,8 @@ async fn run_verify_stage(state: &Arc<HubState>, run_id: &str) -> bool {
                         lever_id: lever.clone(),
                         passed: false,
                         skipped: true,
-                        summary: "destructive lever skipped (needs explicit user confirmation)".to_string(),
+                        summary: "destructive lever skipped (needs explicit user confirmation)"
+                            .to_string(),
                     },
                     Err(err) => OrchestrationLeverResult {
                         lever_id: lever.clone(),
@@ -1456,7 +1561,11 @@ async fn run_verify_stage(state: &Arc<HubState>, run_id: &str) -> bool {
             }
         };
         if result.skipped {
-            add_warning(state, run_id, format!("Lever `{}` skipped: {}", result.lever_id, result.summary));
+            add_warning(
+                state,
+                run_id,
+                format!("Lever `{}` skipped: {}", result.lever_id, result.summary),
+            );
         } else if !result.passed {
             all_passed = false;
         }
@@ -1469,12 +1578,21 @@ async fn run_verify_stage(state: &Arc<HubState>, run_id: &str) -> bool {
 /// Returns true when the adversarial stage raised concerns that need a human.
 async fn run_adversarial_stage(state: &Arc<HubState>, plan: &RunPlan) -> bool {
     let run_id = &plan.run_id;
-    let adv_cfg = state.config.read().expect("config lock poisoned").adversarial_gate.clone();
+    let adv_cfg = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .adversarial_gate
+        .clone();
     if plan.read_only || !plan.playbook.run_adversarial.unwrap_or(false) {
         return false;
     }
     if !adv_cfg.enabled {
-        add_warning(state, run_id, "Adversarial gate disabled in config; skipped");
+        add_warning(
+            state,
+            run_id,
+            "Adversarial gate disabled in config; skipped",
+        );
         return false;
     }
     let Some(run) = get_run(state, run_id) else {
@@ -1494,11 +1612,18 @@ async fn run_adversarial_stage(state: &Arc<HubState>, plan: &RunPlan) -> bool {
             .get(&builder)
             .map(|w| worker_family(w.value()))
             .unwrap_or_else(|| "unknown".to_string());
-        if let Err(err) = crate::worker_pool::select_breaker_worker(state, &builder, &builder_family, None) {
+        if let Err(err) =
+            crate::worker_pool::select_breaker_worker(state, &builder, &builder_family, None)
+        {
             add_warning(state, run_id, format!("Adversarial skipped: {err}"));
             continue;
         }
-        set_phase(state, run_id, OrchestrationPhase::Adversarial, Some(format!("breaking {builder}'s diff")));
+        set_phase(
+            state,
+            run_id,
+            OrchestrationPhase::Adversarial,
+            Some(format!("breaking {builder}'s diff")),
+        );
         match crate::worker_pool::run_adversarial_gate(
             state.clone(),
             AdversarialVerifyRequest {
@@ -1513,9 +1638,14 @@ async fn run_adversarial_stage(state: &Arc<HubState>, plan: &RunPlan) -> bool {
         .await
         {
             Ok(result) => {
-                if result.status == "attack_found" || !result.survived && result.status != "skipped" {
+                if result.status == "attack_found" || !result.survived && result.status != "skipped"
+                {
                     concerns = true;
-                    add_warning(state, run_id, format!("Breaker found issues: {}", head_chars(&result.summary, 200)));
+                    add_warning(
+                        state,
+                        run_id,
+                        format!("Breaker found issues: {}", head_chars(&result.summary, 200)),
+                    );
                 }
                 update_run(state, run_id, |r| r.adversarial_result = Some(result));
             }
@@ -1539,7 +1669,7 @@ async fn run_decision_stage(state: &Arc<HubState>, run_id: &str) {
     let Some(primary) = primary else {
         return;
     };
-    let decision = crate::reviews::build_decision_summary(
+    let decision = crate::decision::build_decision_summary(
         state,
         &DecisionCardRequest {
             worktree_path: primary.worktree_path.clone(),
@@ -1551,7 +1681,11 @@ async fn run_decision_stage(state: &Arc<HubState>, run_id: &str) {
         Ok(d) => {
             update_run(state, run_id, |r| r.decision_summary = Some(d));
         }
-        Err(err) => add_warning(state, run_id, format!("Decision summary unavailable: {err}")),
+        Err(err) => add_warning(
+            state,
+            run_id,
+            format!("Decision summary unavailable: {err}"),
+        ),
     }
     if let Some(wt) = primary.worktree_path.clone() {
         match crate::worktree::preflight_worktree(
@@ -1590,7 +1724,12 @@ fn post_run_summary(state: &HubState, run_id: &str) {
     let passed = run
         .subtasks
         .iter()
-        .filter(|s| matches!(s.status, OrchestrationSubtaskStatus::Verified | OrchestrationSubtaskStatus::Done))
+        .filter(|s| {
+            matches!(
+                s.status,
+                OrchestrationSubtaskStatus::Verified | OrchestrationSubtaskStatus::Done
+            )
+        })
         .count();
     let line1 = format!(
         "{} Orchestration `{}` → {} ({})",
@@ -1605,7 +1744,10 @@ fn post_run_summary(state: &HubState, run_id: &str) {
         run.mode,
         run.lever_results.iter().filter(|l| l.passed).count(),
         run.lever_results.len(),
-        run.adversarial_result.as_ref().map(|a| a.status.as_str()).unwrap_or("skipped"),
+        run.adversarial_result
+            .as_ref()
+            .map(|a| a.status.as_str())
+            .unwrap_or("skipped"),
     );
     let line3 = match run.phase {
         OrchestrationPhase::ReadyToLand => {
@@ -1619,7 +1761,7 @@ fn post_run_summary(state: &HubState, run_id: &str) {
             "Failed: {}",
             run.error.clone().unwrap_or_else(|| "see subtasks".to_string())
         ),
-        _ => "Cancelled; leases released.".to_string(),
+        _ => "Cancelled; workers stopped.".to_string(),
     };
     let related = run.focus_paths.first().cloned();
     let msg = state.post_board_message_with_meta(
@@ -1637,7 +1779,7 @@ fn post_run_summary(state: &HubState, run_id: &str) {
     update_run(state, run_id, |r| r.board_message_id = Some(msg.id));
 }
 
-/// Stop the pipeline at `phase`, release leases, and post the board summary.
+/// Stop the pipeline at `phase`, stop workers, and post the board summary.
 fn finish_run(state: &HubState, run_id: &str, phase: OrchestrationPhase, note: Option<String>) {
     if phase == OrchestrationPhase::Failed {
         if let Some(n) = note.clone() {
@@ -1649,7 +1791,6 @@ fn finish_run(state: &HubState, run_id: &str, phase: OrchestrationPhase, note: O
         }
     }
     let applied = set_phase(state, run_id, phase, note);
-    cleanup_run(state, run_id);
     if applied {
         post_run_summary(state, run_id);
     }
@@ -1663,11 +1804,12 @@ enum DriveMode {
 }
 
 /// The pipeline body. Runs inside its own task so panics are caught by the caller.
-async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, note: Option<String>) {
-    let _guard = RunCleanupGuard {
-        state: state.clone(),
-        run_id: run_id.clone(),
-    };
+async fn drive_pipeline(
+    state: Arc<HubState>,
+    run_id: String,
+    drive: DriveMode,
+    note: Option<String>,
+) {
     let Some(run) = get_run(&state, &run_id) else {
         return;
     };
@@ -1685,14 +1827,22 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
         set_phase(&state, &run_id, OrchestrationPhase::Plan, None);
         let cfg = state.config.read().expect("config lock poisoned").clone();
         let plan = build_plan(&cfg, &run);
-        *state.active_playbook.write().expect("active_playbook lock poisoned") = Some(plan.playbook_name.clone());
+        *state
+            .active_playbook
+            .write()
+            .expect("active_playbook lock poisoned") = Some(plan.playbook_name.clone());
 
         let mut lever_plan = plan.playbook.required_levers.clone();
         lever_plan.dedup();
         update_run(&state, &run_id, |r| r.lever_plan = lever_plan);
 
         if cfg.git.auto_branch && !plan.read_only {
-            match crate::worktree::ensure_feature_branch(&state.workspace_root(), &cfg.git, None, Some(&run.goal)) {
+            match crate::worktree::ensure_feature_branch(
+                &state.workspace_root(),
+                &cfg.git,
+                None,
+                Some(&run.goal),
+            ) {
                 Ok(res) => {
                     let branch = res.branch.clone();
                     update_run(&state, &run_id, |r| r.branch = Some(branch));
@@ -1704,16 +1854,29 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
         // Small pools: 0 workers -> hand the plan back to the calling agent.
         let workers = eligible_workers(&state);
         if workers.is_empty() {
-            add_warning(&state, &run_id, "No Standby worker available; returning the plan to the calling agent");
+            add_warning(
+                &state,
+                &run_id,
+                "No Standby worker available; returning the plan to the calling agent",
+            );
             if let Some(r) = get_run(&state, &run_id) {
                 let handoff = render_agent_handoff(&r);
                 update_run(&state, &run_id, |r| r.agent_handoff = Some(handoff));
             }
-            finish_run(&state, &run_id, OrchestrationPhase::AwaitingApproval, Some("no workers: agent hand-off".to_string()));
+            finish_run(
+                &state,
+                &run_id,
+                OrchestrationPhase::AwaitingApproval,
+                Some("no workers: agent hand-off".to_string()),
+            );
             return;
         }
         if run.mode == ExecutionMode::Race && pick_race_workers(&state, false).len() < 2 {
-            add_warning(&state, &run_id, "Race needs at least 2 workers; downgraded to single");
+            add_warning(
+                &state,
+                &run_id,
+                "Race needs at least 2 workers; downgraded to single",
+            );
             update_run(&state, &run_id, |r| r.mode = ExecutionMode::Single);
         }
     }
@@ -1725,7 +1888,7 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
     let plan = Arc::new(build_plan(&cfg, &run));
 
     // --- Execute ---
-    claim_run_leases(&state, &run);
+    warn_protected_paths(&state, &run);
     set_phase(&state, &run_id, OrchestrationPhase::Execute, note);
 
     let targets: Vec<usize> = match drive {
@@ -1735,7 +1898,12 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
                 .subtasks
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| !matches!(s.status, OrchestrationSubtaskStatus::Verified | OrchestrationSubtaskStatus::Done))
+                .filter(|(_, s)| {
+                    !matches!(
+                        s.status,
+                        OrchestrationSubtaskStatus::Verified | OrchestrationSubtaskStatus::Done
+                    )
+                })
                 .map(|(i, _)| i)
                 .collect();
             if failed.is_empty() && drive == DriveMode::Escalate {
@@ -1774,13 +1942,27 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
             } else {
                 execute_subtask(state.clone(), plan.clone(), idx, SubtaskStart::Fresh).await
             };
-            let passed = if !passed && plan.policy != EscalationPolicy::FailFast && !is_cancelled(&state, &run_id) {
+            let passed = if !passed
+                && plan.policy != EscalationPolicy::FailFast
+                && !is_cancelled(&state, &run_id)
+            {
                 let log = get_run(&state, &run_id)
                     .and_then(|r| r.subtasks.get(idx).cloned())
                     .map(|s| escalation_log(&s))
                     .unwrap_or_default();
-                set_phase(&state, &run_id, OrchestrationPhase::Escalating, Some(format!("race subtask {} failed", idx + 1)));
-                execute_subtask(state.clone(), plan.clone(), idx, SubtaskStart::Escalate { failure_log: log }).await
+                set_phase(
+                    &state,
+                    &run_id,
+                    OrchestrationPhase::Escalating,
+                    Some(format!("race subtask {} failed", idx + 1)),
+                );
+                execute_subtask(
+                    state.clone(),
+                    plan.clone(),
+                    idx,
+                    SubtaskStart::Escalate { failure_log: log },
+                )
+                .await
             } else {
                 passed
             };
@@ -1794,7 +1976,11 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
         let parallel = plan.mode == ExecutionMode::ParallelSubtasks && targets.len() > 1;
         let start_for = |idx: usize| match drive {
             DriveMode::Escalate => SubtaskStart::Escalate {
-                failure_log: run.subtasks.get(idx).map(&escalation_log).unwrap_or_default(),
+                failure_log: run
+                    .subtasks
+                    .get(idx)
+                    .map(&escalation_log)
+                    .unwrap_or_default(),
             },
             _ => SubtaskStart::Fresh,
         };
@@ -1819,9 +2005,12 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
             }
         } else {
             for idx in targets {
-                let passed = execute_subtask(state.clone(), plan.clone(), idx, start_for(idx)).await;
+                let passed =
+                    execute_subtask(state.clone(), plan.clone(), idx, start_for(idx)).await;
                 ok &= passed;
-                if !passed && (plan.policy == EscalationPolicy::FailFast || is_cancelled(&state, &run_id)) {
+                if !passed
+                    && (plan.policy == EscalationPolicy::FailFast || is_cancelled(&state, &run_id))
+                {
                     break;
                 }
             }
@@ -1836,23 +2025,41 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
         return;
     };
     let all_passed = all_passed
-        && after_exec
-            .subtasks
-            .iter()
-            .all(|s| matches!(s.status, OrchestrationSubtaskStatus::Verified | OrchestrationSubtaskStatus::Done));
+        && after_exec.subtasks.iter().all(|s| {
+            matches!(
+                s.status,
+                OrchestrationSubtaskStatus::Verified | OrchestrationSubtaskStatus::Done
+            )
+        });
     if !all_passed {
         let failed: Vec<String> = after_exec
             .subtasks
             .iter()
             .enumerate()
             .filter(|(_, s)| s.status == OrchestrationSubtaskStatus::Failed)
-            .map(|(i, s)| format!("#{} {}", i + 1, head_chars(s.error.as_deref().unwrap_or("failed"), 160)))
+            .map(|(i, s)| {
+                format!(
+                    "#{} {}",
+                    i + 1,
+                    head_chars(s.error.as_deref().unwrap_or("failed"), 160)
+                )
+            })
             .collect();
         finish_run(
             &state,
             &run_id,
-            OrchestrationPhase::Failed,
-            Some(format!("Subtasks failed after escalation ({}): {}", plan.policy, failed.join("; "))),
+            if after_exec.subtasks.iter().any(|s| {
+                s.consecutive_failures >= cfg.orchestration.thrashing_failure_threshold.max(1)
+            }) {
+                OrchestrationPhase::AwaitingApproval
+            } else {
+                OrchestrationPhase::Failed
+            },
+            Some(format!(
+                "Subtasks failed after escalation ({}): {}",
+                plan.policy,
+                failed.join("; ")
+            )),
         );
         return;
     }
@@ -1863,17 +2070,35 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
     let levers_ok = run_verify_stage(&state, &run_id).await;
     if !levers_ok {
         if plan.policy == EscalationPolicy::FailFast {
-            finish_run(&state, &run_id, OrchestrationPhase::Failed, Some("Verification lever failed (fail_fast)".to_string()));
+            finish_run(
+                &state,
+                &run_id,
+                OrchestrationPhase::Failed,
+                Some("Verification lever failed (fail_fast)".to_string()),
+            );
             return;
         }
         add_warning(&state, &run_id, "A required verification lever failed");
         needs_approval = true;
     }
-    if after_exec.subtasks.iter().any(|s| s.diff_stat.as_ref().is_some_and(|d| d.blast_radius_warning)) {
-        add_warning(&state, &run_id, "Diff exceeds max_diff_lines (blast radius)");
+    if after_exec
+        .subtasks
+        .iter()
+        .any(|s| s.diff_stat.as_ref().is_some_and(|d| d.blast_radius_warning))
+    {
+        add_warning(
+            &state,
+            &run_id,
+            "Diff exceeds max_diff_lines (blast radius)",
+        );
         needs_approval = true;
     }
-    if plan.read_only && after_exec.subtasks.iter().any(|s| !s.changed_files.is_empty()) {
+    if plan.read_only
+        && after_exec
+            .subtasks
+            .iter()
+            .any(|s| !s.changed_files.is_empty())
+    {
         add_warning(&state, &run_id, "Read-only playbook but files changed");
         needs_approval = true;
     }
@@ -1903,8 +2128,13 @@ async fn drive_pipeline(state: Arc<HubState>, run_id: String, drive: DriveMode, 
     finish_run(&state, &run_id, final_phase, None);
 }
 
-/// Spawn the pipeline and convert a panic into a Failed run (leases are released by the guard).
-async fn spawn_and_supervise(state: Arc<HubState>, run_id: String, drive: DriveMode, note: Option<String>) {
+/// Spawn the pipeline and convert a panic into a Failed run (worker processes retain cancellation guards).
+async fn spawn_and_supervise(
+    state: Arc<HubState>,
+    run_id: String,
+    drive: DriveMode,
+    note: Option<String>,
+) {
     let handle = tokio::spawn(drive_pipeline(state.clone(), run_id.clone(), drive, note));
     if let Err(join_err) = handle.await {
         let reason = if join_err.is_panic() {
@@ -1912,7 +2142,6 @@ async fn spawn_and_supervise(state: Arc<HubState>, run_id: String, drive: DriveM
         } else {
             "orchestration pipeline aborted".to_string()
         };
-        cleanup_run(&state, &run_id);
         if !is_cancelled(&state, &run_id) {
             finish_run(&state, &run_id, OrchestrationPhase::Failed, Some(reason));
         }
@@ -1952,9 +2181,14 @@ pub async fn run_orchestration(
         .into_iter()
         .enumerate()
         .map(|(i, s)| OrchestrationSubtask {
+            consecutive_failures: 0,
+            pending_instructions: Vec::new(),
             subtask_id: format!("{run_id}-{}", i + 1),
             task: s.task.trim().to_string(),
-            related_path: s.related_path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
+            related_path: s
+                .related_path
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty()),
             status: OrchestrationSubtaskStatus::Pending,
             worker_id: None,
             tier: None,
@@ -1991,7 +2225,10 @@ pub async fn run_orchestration(
             .filter(|p| !p.is_empty())
             .collect(),
         verify_cmd: req.verify_cmd.clone().filter(|v| !v.trim().is_empty()),
-        acceptance_criteria: req.acceptance_criteria.clone().filter(|v| !v.trim().is_empty()),
+        acceptance_criteria: req
+            .acceptance_criteria
+            .clone()
+            .filter(|v| !v.trim().is_empty()),
         requested_by: req.requested_by.clone(),
         branch: None,
         orient_summary: None,
@@ -2002,7 +2239,6 @@ pub async fn run_orchestration(
         preflight: None,
         agent_handoff: None,
         warnings: Vec::new(),
-        lease_ids: Vec::new(),
         board_message_id: None,
         error: None,
         approved: false,
@@ -2036,9 +2272,13 @@ pub async fn escalate_subtask(
     subtask_id: &str,
     failure_log: Option<String>,
 ) -> Result<OrchestrationSubtask, String> {
-    let run = get_run(&state, run_id).ok_or_else(|| format!("unknown orchestration run: {run_id}"))?;
+    let run =
+        get_run(&state, run_id).ok_or_else(|| format!("unknown orchestration run: {run_id}"))?;
     if !run.phase.is_stopped() {
-        return Err(format!("Run {run_id} is still executing ({})", run.phase.as_str()));
+        return Err(format!(
+            "Run {run_id} is still executing ({})",
+            run.phase.as_str()
+        ));
     }
     let idx = run
         .subtasks
@@ -2051,19 +2291,31 @@ pub async fn escalate_subtask(
         .or_else(|| run.subtasks[idx].error.clone())
         .unwrap_or_else(|| "User requested escalation".to_string());
     state.orchestration_cancelled.remove(run_id);
-    let _guard = RunCleanupGuard {
-        state: state.clone(),
-        run_id: run_id.to_string(),
-    };
-    claim_run_leases(&state, &run);
-    set_phase(&state, run_id, OrchestrationPhase::Escalating, Some(format!("manual escalation of {subtask_id}")));
-    let passed = execute_subtask(state.clone(), plan, idx, SubtaskStart::Escalate { failure_log: log }).await;
+    warn_protected_paths(&state, &run);
+    set_phase(
+        &state,
+        run_id,
+        OrchestrationPhase::Escalating,
+        Some(format!("manual escalation of {subtask_id}")),
+    );
+    let passed = execute_subtask(
+        state.clone(),
+        plan,
+        idx,
+        SubtaskStart::Escalate { failure_log: log },
+    )
+    .await;
     let next = if passed {
         OrchestrationPhase::AwaitingApproval
     } else {
         OrchestrationPhase::Failed
     };
-    finish_run(&state, run_id, next, Some(format!("escalation of {subtask_id} finished")));
+    finish_run(
+        &state,
+        run_id,
+        next,
+        Some(format!("escalation of {subtask_id} finished")),
+    );
     get_run(&state, run_id)
         .and_then(|r| r.subtasks.get(idx).cloned())
         .ok_or_else(|| "subtask vanished".to_string())
@@ -2077,27 +2329,38 @@ pub async fn resume_orchestration(
     run_id: &str,
     req: OrchestrationActionRequest,
 ) -> Result<OrchestrationRun, String> {
-    let run = get_run(&state, run_id).ok_or_else(|| format!("unknown orchestration run: {run_id}"))?;
-    let note = req.note.clone().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let run =
+        get_run(&state, run_id).ok_or_else(|| format!("unknown orchestration run: {run_id}"))?;
+    let note = req
+        .note
+        .clone()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
     match req.action {
+        OrchestrationAction::Steer => {
+            if matches!(run.phase, OrchestrationPhase::Cancelled | OrchestrationPhase::ReadyToLand) { return Err("Run no longer accepts steering".into()); }
+            let target = req.target_subtask_id.as_deref().ok_or("target_subtask_id is required")?;
+            let instruction = req.instruction.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or("instruction is required")?;
+            if instruction.len() > 16000 { return Err("instruction is too long".into()); }
+            let idx = run.subtasks.iter().position(|s| s.subtask_id == target).ok_or("Unknown subtask")?;
+            update_subtask(&state, run_id, idx, |s| { s.pending_instructions.push(instruction.to_string()); s.consecutive_failures = 0; });
+            state.post_board_message_with_meta("user",run.subtasks[idx].worker_id.clone(),instruction.to_string(),run.subtasks[idx].related_path.clone(),Some(json!({"kind":"orchestration_steer","run_id":run_id,"target_subtask_id":target,"instruction":instruction,"timestamp":Utc::now()})));
+            get_run(&state,run_id).ok_or_else(||"run vanished".into())
+        }
         OrchestrationAction::Cancel => {
             if run.phase == OrchestrationPhase::Cancelled {
                 return Ok(run);
             }
             state.orchestration_cancelled.insert(run_id.to_string(), ());
-            for st in &run.subtasks {
-                if st.status != OrchestrationSubtaskStatus::Running {
-                    continue;
-                }
-                let stream = st
-                    .job_id
-                    .as_deref()
-                    .and_then(|j| state.worker_jobs.get(j).and_then(|job| job.stream_run_id.clone()));
-                if let Some(sid) = stream {
-                    if state.streams.get(&sid).is_some_and(|s| s.status == StreamStatus::Running) {
-                        let _ = crate::stream::cancel_stream(state.clone(), &sid).await;
-                    }
-                }
+            let identity=orchestrator_agent_id(run_id);
+            let mut stream_ids=std::collections::HashSet::new();
+            for job in state.worker_jobs.iter().filter(|job|job.requested_by.as_deref()==Some(identity.as_str()) && matches!(job.status,crate::models::WorkerJobStatus::Running|crate::models::WorkerJobStatus::Verifying)) {
+                stream_ids.extend(job.stream_run_id.clone());
+                stream_ids.extend(job.verify_stream_id.clone());
+                if let Some(worker)=state.workers.get(&job.worker_id) {stream_ids.extend(worker.last_stream_id.clone());}
+            }
+            for id in stream_ids {
+                if state.streams.get(&id).is_some_and(|s|s.status==StreamStatus::Running) {let _=crate::stream::cancel_stream(state.clone(),&id).await;}
             }
             update_run(&state, run_id, |r| {
                 for st in r.subtasks.iter_mut() {
@@ -2111,6 +2374,9 @@ pub async fn resume_orchestration(
         }
         OrchestrationAction::Approve => match run.phase {
             OrchestrationPhase::AwaitingApproval | OrchestrationPhase::ReadyToLand => {
+                if run.subtasks.iter().any(|s| s.status == OrchestrationSubtaskStatus::Failed) || run.adversarial_result.as_ref().is_some_and(|a|a.findings.iter().any(|f|f.triage==crate::models::FindingTriage::MustFix)) {
+                    return Err("Verification is unresolved. Escalate, steer, or cancel before approval.".into());
+                }
                 update_run(&state, run_id, |r| r.approved = true);
                 if run.phase == OrchestrationPhase::AwaitingApproval {
                     set_phase(
@@ -2120,7 +2386,6 @@ pub async fn resume_orchestration(
                         Some(note.unwrap_or_else(|| "approved by user".to_string())),
                     );
                 }
-                cleanup_run(&state, run_id);
                 let worktrees: Vec<String> = run.subtasks.iter().filter_map(|s| s.worktree_path.clone()).collect();
                 state.post_board_message_with_meta(
                     "orchestrator",
@@ -2155,6 +2420,7 @@ pub async fn resume_orchestration(
             update_run(&state, run_id, |r| {
                 r.error = None;
                 r.approved = false;
+                for s in &mut r.subtasks { s.consecutive_failures = 0; }
             });
             let drive = if req.action == OrchestrationAction::Retry {
                 DriveMode::Retry
@@ -2182,7 +2448,12 @@ pub fn render_active_run_section(state: &HubState) -> String {
             let passed = run
                 .subtasks
                 .iter()
-                .filter(|s| matches!(s.status, OrchestrationSubtaskStatus::Verified | OrchestrationSubtaskStatus::Done))
+                .filter(|s| {
+                    matches!(
+                        s.status,
+                        OrchestrationSubtaskStatus::Verified | OrchestrationSubtaskStatus::Done
+                    )
+                })
                 .count();
             out.push_str(&format!(
                 "- Active run: `{}` phase=`{}` playbook=`{}` mode=`{}` subtasks={}/{} goal=\"{}\"\n",
@@ -2273,8 +2544,7 @@ mod tests {
                 variant: None,
                 cwd: None,
             }],
-            ui_uri: None,
-            ui_html: None,
+
             kind: BurstWidgetKind::Lever,
             updated_at: chrono::Utc::now(),
         });
@@ -2291,7 +2561,9 @@ mod tests {
 
         assert_eq!(source, "generated+custom");
         assert!(active.is_none());
-        assert!(content.contains("Orient -> Coordinate -> Tiered Delegation -> Verify & Escalate -> Closeout"));
+        assert!(content.contains(
+            "Orient -> Coordinate -> Tiered Delegation -> Verify & Escalate -> Closeout"
+        ));
         assert!(content.contains("coder-fast"));
         assert!(content.contains("tier=`fast`"));
         assert!(content.contains("unit-tests"));
@@ -2307,8 +2579,11 @@ mod tests {
     fn render_orchestrate_prompt_sets_active_playbook_and_loads_external_skill() {
         let tmp = std::env::temp_dir().join(format!("pineburst-orch-ext-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join("SKILL.md"), "# Custom Team Skill\nNever push to main directly.\n")
-            .unwrap();
+        std::fs::write(
+            tmp.join("SKILL.md"),
+            "# Custom Team Skill\nNever push to main directly.\n",
+        )
+        .unwrap();
 
         let mut cfg = PineburstConfig::default();
         cfg.orchestration.external_skill_path = Some("SKILL.md".to_string());
@@ -2341,7 +2616,8 @@ mod tests {
 
     use crate::models::{
         EscalationPolicy, ExecutionMode, OrchestrationAction, OrchestrationActionRequest,
-        OrchestrationPhase, OrchestrationRunRequest, OrchestrationSubtaskStatus, WorktreeLandStatus,
+        OrchestrationPhase, OrchestrationRunRequest, OrchestrationSubtaskStatus,
+        WorktreeLandStatus,
     };
     use std::sync::Arc;
 
@@ -2361,7 +2637,12 @@ mod tests {
             max_diff_lines: None,
             runner: WorkerRunnerConfig::Cli {
                 command: "sh".to_string(),
-                args: vec!["-c".to_string(), script.to_string(), "sh".to_string(), "{{prompt}}".to_string()],
+                args: vec![
+                    "-c".to_string(),
+                    script.to_string(),
+                    "sh".to_string(),
+                    "{{prompt}}".to_string(),
+                ],
                 cwd: None,
             },
         }
@@ -2379,8 +2660,16 @@ mod tests {
 
     fn init_git(dir: &std::path::Path) {
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
-            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         git(&["init", "-b", "main"]);
         git(&["config", "user.email", "test@example.com"]);
@@ -2390,16 +2679,14 @@ mod tests {
         git(&["commit", "-m", "init"]);
     }
 
-    async fn run_with_timeout(state: Arc<HubState>, req: OrchestrationRunRequest) -> crate::models::OrchestrationRun {
+    async fn run_with_timeout(
+        state: Arc<HubState>,
+        req: OrchestrationRunRequest,
+    ) -> crate::models::OrchestrationRun {
         tokio::time::timeout(Duration::from_secs(90), run_orchestration(state, req))
             .await
             .expect("orchestration run timed out")
             .expect("orchestration run errored")
-    }
-
-    fn orchestrator_leases(state: &HubState, run_id: &str) -> usize {
-        let agent = orchestrator_agent_id(run_id);
-        state.leases.iter().filter(|l| l.value().agent_id == agent).count()
     }
 
     #[test]
@@ -2417,7 +2704,10 @@ mod tests {
         assert_eq!(bugfix.prefer_minimal_diff, Some(true));
         let refactor = &pbs["refactor"];
         assert_eq!(refactor.preferred_impl_tier, Some(WorkerTier::Heavy));
-        assert_eq!(refactor.required_levers, vec!["lever:arch-guard".to_string()]);
+        assert_eq!(
+            refactor.required_levers,
+            vec!["lever:arch-guard".to_string()]
+        );
         let review = &pbs["review"];
         assert_eq!(review.read_only, Some(true));
         assert_eq!(review.force_worktree, Some(false));
@@ -2433,10 +2723,20 @@ mod tests {
         );
         let (name, merged) = cfg.orchestration.resolve_playbook("feature").unwrap();
         assert_eq!(name, "Feature");
-        assert_eq!(merged.preferred_impl_tier, Some(WorkerTier::Heavy), "user key overrides");
+        assert_eq!(
+            merged.preferred_impl_tier,
+            Some(WorkerTier::Heavy),
+            "user key overrides"
+        );
         assert_eq!(merged.force_worktree, Some(true), "built-in fields survive");
-        assert_eq!(infer_playbook_from_goal("Fix the crash in the parser"), Some("bugfix"));
-        assert_eq!(infer_playbook_from_goal("Refactor the hub"), Some("refactor"));
+        assert_eq!(
+            infer_playbook_from_goal("Fix the crash in the parser"),
+            Some("bugfix")
+        );
+        assert_eq!(
+            infer_playbook_from_goal("Refactor the hub"),
+            Some("refactor")
+        );
         assert_eq!(infer_playbook_from_goal("Add a settings page"), None);
     }
 
@@ -2445,6 +2745,7 @@ mod tests {
     #[tokio::test]
     async fn default_playbook_routes_to_standard_and_auto_dispatch_honors_active_playbook() {
         let dir = temp_dir("route");
+        init_git(&dir);
         let mut cfg = PineburstConfig::default();
         cfg.worker_pool.workers = vec![
             sh_worker("w-fast", WorkerTier::Fast, "local", "echo fast-done"),
@@ -2467,13 +2768,26 @@ mod tests {
         assert_eq!(run.subtasks[0].tier, Some(WorkerTier::Standard));
         assert_eq!(run.phase, OrchestrationPhase::ReadyToLand);
         let phases: Vec<OrchestrationPhase> = run.history.iter().map(|h| h.phase).collect();
-        for p in [OrchestrationPhase::Orient, OrchestrationPhase::Plan, OrchestrationPhase::Execute, OrchestrationPhase::Verify, OrchestrationPhase::Decision] {
+        for p in [
+            OrchestrationPhase::Orient,
+            OrchestrationPhase::Plan,
+            OrchestrationPhase::Execute,
+            OrchestrationPhase::Verify,
+            OrchestrationPhase::Decision,
+        ] {
             assert!(phases.contains(&p), "missing phase {p:?} in {phases:?}");
         }
-        assert_eq!(state.active_playbook.read().unwrap().as_deref(), Some("feature"));
+        assert_eq!(
+            state.active_playbook.read().unwrap().as_deref(),
+            Some("feature")
+        );
 
         // worker_id="auto" follows the active playbook's preferred tier.
-        for (playbook, expected) in [("refactor", "w-heavy"), ("bugfix", "w-fast"), ("feature", "w-std")] {
+        for (playbook, expected) in [
+            ("refactor", "w-heavy"),
+            ("bugfix", "w-fast"),
+            ("feature", "w-std"),
+        ] {
             *state.active_playbook.write().unwrap() = Some(playbook.to_string());
             let resp = crate::worker_pool::dispatch_worker(
                 state.clone(),
@@ -2496,9 +2810,15 @@ mod tests {
     #[tokio::test]
     async fn bugfix_escalates_fast_to_standard_with_failure_log() {
         let dir = temp_dir("escalate");
+        init_git(&dir);
         let mut cfg = PineburstConfig::default();
         cfg.worker_pool.workers = vec![
-            sh_worker("w-fast", WorkerTier::Fast, "local", "echo 'assertion failed: parser_handles_empty' >&2; exit 3"),
+            sh_worker(
+                "w-fast",
+                WorkerTier::Fast,
+                "local",
+                "echo 'assertion failed: parser_handles_empty' >&2; exit 3",
+            ),
             sh_worker(
                 "w-std",
                 WorkerTier::Standard,
@@ -2531,19 +2851,22 @@ mod tests {
         assert_eq!(tiers[1].1, WorkerTier::Standard);
         assert_eq!(tiers[1].2, "done");
         assert_eq!(st.status, OrchestrationSubtaskStatus::Done);
-        assert!(run.history.iter().any(|h| h.phase == OrchestrationPhase::Escalating));
+        assert!(run
+            .history
+            .iter()
+            .any(|h| h.phase == OrchestrationPhase::Escalating));
         assert_eq!(run.phase, OrchestrationPhase::ReadyToLand);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// (3) Leases are released on failure and on cancel.
+    /// Failure stops safely; cancellation cannot resurrect a run.
     #[tokio::test]
-    async fn leases_released_on_failure_and_cancel() {
+    async fn failed_and_cancelled_runs_stop_workers() {
         // Failure (fail_fast)
         let dir = temp_dir("lease-fail");
+        init_git(&dir);
         let mut cfg = PineburstConfig::default();
-        cfg.gatekeeper.enabled = true;
         cfg.orchestration.default_escalation_policy = EscalationPolicy::FailFast;
         cfg.worker_pool.workers = vec![sh_worker("w-std", WorkerTier::Standard, "local", "exit 1")];
         let state = engine_state(dir.clone(), cfg);
@@ -2558,16 +2881,23 @@ mod tests {
         .await;
         assert_eq!(run.phase, OrchestrationPhase::Failed);
         assert!(run.error.is_some());
-        assert_eq!(run.subtasks[0].attempts.len(), 1, "fail_fast must not escalate");
-        assert_eq!(orchestrator_leases(&state, &run.run_id), 0, "leases leaked on failure");
-        assert!(run.lease_ids.is_empty());
+        assert_eq!(
+            run.subtasks[0].attempts.len(),
+            1,
+            "fail_fast must not escalate"
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         // Cancel while a worker is running
         let dir = temp_dir("lease-cancel");
+        init_git(&dir);
         let mut cfg = PineburstConfig::default();
-        cfg.gatekeeper.enabled = true;
-        cfg.worker_pool.workers = vec![sh_worker("w-std", WorkerTier::Standard, "local", "sleep 20; echo late")];
+        cfg.worker_pool.workers = vec![sh_worker(
+            "w-std",
+            WorkerTier::Standard,
+            "local",
+            "sleep 20; echo late",
+        )];
         let state = engine_state(dir.clone(), cfg);
         let started = run_orchestration(
             state.clone(),
@@ -2584,16 +2914,26 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             let run = get_run(&state, &run_id).unwrap();
-            if run.subtasks[0].status == OrchestrationSubtaskStatus::Running && orchestrator_leases(&state, &run_id) > 0 {
+            if run.subtasks[0].status == OrchestrationSubtaskStatus::Running
+                && state
+                    .workers
+                    .get("w-std")
+                    .is_some_and(|w| w.active_job_id.is_some())
+            {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "run never started executing");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "run never started executing"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let cancelled = resume_orchestration(
             state.clone(),
             &run_id,
             OrchestrationActionRequest {
+                target_subtask_id: None,
+                instruction: None,
                 action: OrchestrationAction::Cancel,
                 note: None,
                 wait_for_result: None,
@@ -2602,13 +2942,117 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cancelled.phase, OrchestrationPhase::Cancelled);
-        assert_eq!(orchestrator_leases(&state, &run_id), 0, "leases leaked on cancel");
+        let stopped_by = std::time::Instant::now() + Duration::from_secs(3);
+        while state
+            .workers
+            .get("w-std")
+            .is_some_and(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Verifying))
+        {
+            assert!(
+                std::time::Instant::now() < stopped_by,
+                "cancel left the worker process running"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.worker_jobs.iter().all(|j| !matches!(
+            j.status,
+            crate::models::WorkerJobStatus::Running | crate::models::WorkerJobStatus::Verifying
+        )));
+
         // The pipeline must not resurrect a cancelled run once the worker stops.
         tokio::time::sleep(Duration::from_millis(500)).await;
         let after = get_run(&state, &run_id).unwrap();
         assert_eq!(after.phase, OrchestrationPhase::Cancelled);
-        assert_eq!(orchestrator_leases(&state, &run_id), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_running_and_queued_verification() {
+        for queued in [false, true] {
+            let dir = temp_dir("cancel-verification");
+            init_git(&dir);
+            let mut cfg = PineburstConfig::default();
+            cfg.worker_pool.workers = vec![sh_worker(
+                "w-std",
+                WorkerTier::Standard,
+                "local",
+                "echo ready",
+            )];
+            let state = engine_state(dir.clone(), cfg);
+            let held_slot = if queued {
+                Some(state.build_slots.clone().acquire_owned().await.unwrap())
+            } else {
+                None
+            };
+            let run = run_orchestration(
+                state.clone(),
+                OrchestrationRunRequest {
+                    goal: "Add caching layer".into(),
+                    focus_paths: vec!["src/cache.rs".into()],
+                    verify_cmd: Some("touch verification-started; sleep 20".into()),
+                    wait_for_result: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let verification = state
+                    .worker_jobs
+                    .iter()
+                    .find(|job| job.verify_stream_id.is_some())
+                    .map(|job| job.clone());
+                if let Some(job) = verification {
+                    let marker =
+                        PathBuf::from(job.worktree_path.unwrap()).join("verification-started");
+                    if queued || marker.exists() {
+                        break;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "verification never started"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            resume_orchestration(
+                state.clone(),
+                &run.run_id,
+                OrchestrationActionRequest {
+                    action: OrchestrationAction::Cancel,
+                    target_subtask_id: None,
+                    instruction: None,
+                    note: None,
+                    wait_for_result: None,
+                },
+            )
+            .await
+            .unwrap();
+            let stopped_by = std::time::Instant::now() + Duration::from_secs(3);
+            while state.workers.get("w-std").is_some_and(|worker| {
+                matches!(
+                    worker.status,
+                    WorkerStatus::Running | WorkerStatus::Verifying
+                )
+            }) {
+                assert!(
+                    std::time::Instant::now() < stopped_by,
+                    "cancel left verification running or queued"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(state
+                .streams
+                .iter()
+                .all(|stream| stream.status != StreamStatus::Running));
+            assert_eq!(
+                get_run(&state, &run.run_id).unwrap().phase,
+                OrchestrationPhase::Cancelled
+            );
+            drop(held_slot);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// (4a) 0 workers: the run returns Orient + Plan + lever plan for the calling agent.
@@ -2661,20 +3105,56 @@ mod tests {
         )
         .await;
 
-        assert_eq!(run.mode, ExecutionMode::Single, "race downgraded with one worker");
-        assert!(run.warnings.iter().any(|w| w.contains("downgraded to single")), "{:?}", run.warnings);
-        assert!(run.warnings.iter().any(|w| w.contains("Adversarial skipped")), "{:?}", run.warnings);
-        assert_eq!(run.phase, OrchestrationPhase::ReadyToLand, "warnings: {:?} error: {:?}", run.warnings, run.error);
+        assert_eq!(
+            run.mode,
+            ExecutionMode::Single,
+            "race downgraded with one worker"
+        );
+        assert!(
+            run.warnings
+                .iter()
+                .any(|w| w.contains("downgraded to single")),
+            "{:?}",
+            run.warnings
+        );
+        assert!(
+            run.warnings
+                .iter()
+                .any(|w| w.contains("Adversarial skipped")),
+            "{:?}",
+            run.warnings
+        );
+        assert_eq!(
+            run.phase,
+            OrchestrationPhase::ReadyToLand,
+            "warnings: {:?} error: {:?}",
+            run.warnings,
+            run.error
+        );
         assert!(!run.approved);
         assert!(run.decision_summary.is_some());
         assert!(run.board_message_id.is_some());
 
         let st = &run.subtasks[0];
-        let wt = st.worktree_path.clone().expect("feature playbook forces a worktree");
-        assert!(std::fs::read_to_string(std::path::Path::new(&wt).join("target.txt")).unwrap().contains("line 25"));
+        let wt = st
+            .worktree_path
+            .clone()
+            .expect("feature playbook forces a worktree");
+        assert!(
+            std::fs::read_to_string(std::path::Path::new(&wt).join("target.txt"))
+                .unwrap()
+                .contains("line 25")
+        );
         // Nothing landed: the main checkout is untouched and the job is not marked landed.
-        assert_eq!(std::fs::read_to_string(dir.join("target.txt")).unwrap(), "initial\n");
-        let job = state.worker_jobs.get(st.job_id.as_deref().unwrap()).unwrap().clone();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("target.txt")).unwrap(),
+            "initial\n"
+        );
+        let job = state
+            .worker_jobs
+            .get(st.job_id.as_deref().unwrap())
+            .unwrap()
+            .clone();
         assert_ne!(job.land_status, Some(WorktreeLandStatus::Landed));
 
         // Approve marks the run approved but still does not land.
@@ -2682,6 +3162,8 @@ mod tests {
             state.clone(),
             &run.run_id,
             OrchestrationActionRequest {
+                target_subtask_id: None,
+                instruction: None,
                 action: OrchestrationAction::Approve,
                 note: Some("looks good".to_string()),
                 wait_for_result: None,
@@ -2691,15 +3173,22 @@ mod tests {
         .unwrap();
         assert!(approved.approved);
         assert_eq!(approved.phase, OrchestrationPhase::ReadyToLand);
-        assert_eq!(std::fs::read_to_string(dir.join("target.txt")).unwrap(), "initial\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("target.txt")).unwrap(),
+            "initial\n"
+        );
         assert!(Path::new(&wt).exists(), "worktree must not be discarded");
 
         // Approving a run that is not stopped at an approval phase is refused.
-        update_run(&state, &run.run_id, |r| r.phase = OrchestrationPhase::Failed);
+        update_run(&state, &run.run_id, |r| {
+            r.phase = OrchestrationPhase::Failed
+        });
         assert!(resume_orchestration(
             state.clone(),
             &run.run_id,
             OrchestrationActionRequest {
+                target_subtask_id: None,
+                instruction: None,
                 action: OrchestrationAction::Approve,
                 note: None,
                 wait_for_result: None,
@@ -2714,4 +3203,186 @@ mod tests {
             .output();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn thrashing_stops_at_budget_and_cleans_failed_hypothesis() {
+        let root = temp_dir("thrashing-rollback");
+        init_git(&root);
+        let mut cfg = PineburstConfig::default();
+        cfg.worker_pool.enabled = true;
+        let mut worker=sh_worker("named",WorkerTier::Fast,"test","printf wrong > target.txt; printf noise > failed.tmp; git add target.txt; printf failed-hypothesis");
+        worker.max_verify_retries = 10;
+        cfg.worker_pool.workers = vec![worker];
+        cfg.orchestration.thrashing_failure_threshold = 3;
+        cfg.orchestration.playbooks.insert(
+            "bugfix".into(),
+            PlaybookConfig {
+                run_adversarial: Some(false),
+                ..Default::default()
+            },
+        );
+        let state = engine_state(root.clone(), cfg);
+        let run = run_with_timeout(
+            state.clone(),
+            OrchestrationRunRequest {
+                goal: "fix target".into(),
+                task_type: Some("bugfix".into()),
+                verify_cmd: Some("grep -q correct target.txt".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(run.phase, OrchestrationPhase::AwaitingApproval);
+        assert_eq!(run.subtasks[0].consecutive_failures, 3);
+        let wt = Path::new(run.subtasks[0].worktree_path.as_deref().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(wt.join("target.txt")).unwrap(),
+            "initial\n"
+        );
+        assert!(!wt.join("failed.tmp").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("target.txt")).unwrap(),
+            "initial\n"
+        );
+        assert!(run.warnings.iter().any(|w| w.contains("3 consecutive")));
+        let error = resume_orchestration(
+            state,
+            &run.run_id,
+            OrchestrationActionRequest {
+                action: OrchestrationAction::Approve,
+                note: None,
+                wait_for_result: None,
+                target_subtask_id: None,
+                instruction: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Verification is unresolved"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn running_worker_consumes_steering_and_records_timestamp() {
+        let root = temp_dir("steer");
+        init_git(&root);
+        let mut cfg = PineburstConfig::default();
+        cfg.worker_pool.enabled = true;
+        cfg.worker_pool.workers=vec![sh_worker("named",WorkerTier::Standard,"test","sleep 0.3; case \"$1\" in *STEER_SENTINEL*) printf correct > target.txt;; *) printf initial > target.txt;; esac; printf done")];
+        cfg.orchestration.playbooks.insert(
+            "feature".into(),
+            PlaybookConfig {
+                run_adversarial: Some(false),
+                ..Default::default()
+            },
+        );
+        let state = engine_state(root.clone(), cfg);
+        let started = run_orchestration(
+            state.clone(),
+            OrchestrationRunRequest {
+                goal: "change target".into(),
+                verify_cmd: Some("grep -q correct target.txt".into()),
+                wait_for_result: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if state
+                .workers
+                .get("named")
+                .is_some_and(|w| w.status == WorkerStatus::Running)
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let steered = resume_orchestration(
+            state.clone(),
+            &started.run_id,
+            OrchestrationActionRequest {
+                action: OrchestrationAction::Steer,
+                target_subtask_id: Some(started.subtasks[0].subtask_id.clone()),
+                instruction: Some("STEER_SENTINEL: write correct".into()),
+                note: None,
+                wait_for_result: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(steered.run_id, started.run_id);
+        let finished = loop {
+            let run = get_run(&state, &started.run_id).unwrap();
+            if run.phase.is_stopped() {
+                break run;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(finished.phase, OrchestrationPhase::ReadyToLand);
+        let wt = Path::new(finished.subtasks[0].worktree_path.as_deref().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(wt.join("target.txt")).unwrap(),
+            "correct"
+        );
+        assert!(state
+            .board
+            .read()
+            .unwrap()
+            .iter()
+            .any(|m| m.metadata.as_ref().is_some_and(|meta| meta["kind"]
+                == "orchestration_steer"
+                && meta["timestamp"].is_string())));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// Consume user steering at the next worker turn; the timestamped Board entry remains durable.
+pub fn take_worker_instructions(state: &HubState, worker_id: &str) -> String {
+    let mut messages = Vec::new();
+    let ids: Vec<String> = state
+        .orchestration_runs
+        .iter()
+        .filter(|r| {
+            !matches!(
+                r.phase,
+                OrchestrationPhase::Cancelled | OrchestrationPhase::ReadyToLand
+            )
+        })
+        .map(|r| r.run_id.clone())
+        .collect();
+    for id in ids {
+        update_run(state, &id, |r| {
+            for st in &mut r.subtasks {
+                if st.worker_id.as_deref() == Some(worker_id) {
+                    messages.append(&mut st.pending_instructions);
+                }
+            }
+        });
+    }
+    messages.join("\n")
+}
+
+pub fn remaining_failure_budget(state: &HubState, worker_id: &str) -> u32 {
+    let threshold = state
+        .config
+        .read()
+        .unwrap()
+        .orchestration
+        .thrashing_failure_threshold
+        .max(1);
+    state
+        .orchestration_runs
+        .iter()
+        .filter(|r| !r.phase.is_stopped())
+        .flat_map(|r| r.subtasks.clone())
+        .find(|s| {
+            s.worker_id.as_deref() == Some(worker_id)
+                && s.status == OrchestrationSubtaskStatus::Running
+        })
+        .map(|s| threshold.saturating_sub(s.consecutive_failures).max(1))
+        .unwrap_or(threshold)
 }

@@ -16,7 +16,7 @@
                     Board Highlights (Verified ✓ / Failed ✗ + Blast Radius)
                                       │
                                       ▼
-                Diff · 인라인 리뷰 확인 ──▶ 워크트리 반영 (Squash / Patch / PR)
+                Diff 확인 · Steer / Teach ──▶ 워크트리 반영 (Squash / Patch / PR)
 ```
 
 ---
@@ -27,13 +27,13 @@
 여러 CLI 에이전트(`claude`, `codex`, `opencode`, `cursor`, `aider`)와 로컬/원격 모델을 서로의 파일을 건드리지 않고 동시에 실행합니다. `auto_worktree: true`가 설정된 워커는 격리된 `.pineburst-worktrees/<id>` 브랜치에서 작업하며, 충돌 사전 점검 후 **Squash Merge**, **Apply Patch**, 또는 **Push Branch & Open PR**로 깔끔하게 반영합니다.
 
 ### 2. 증거 기반 검증 게이트 (Evidence-Based Verification Gate)
-워커 작업 완료 시 지정된 검증 명령(`verify_cmd` 또는 풀 `default_verify_cmd`)을 자동 실행하고 실패 시 자가 수정 재시도(`max_verify_retries`)를 수행합니다. 결과는 **Board > Highlights**에 `Verified ✓` / `Failed ✗` 증거 카드로 남으며, `max_diff_lines` 초과 시 **Blast Radius Guard** 경고를 표시하고 반복 검증 명령은 **Verification Levers**(`kind: "lever"`)로 영구 고정할 수 있습니다.
+워커 작업 완료 시 지정된 검증 명령(`verify_cmd` 또는 풀 `default_verify_cmd`)을 자동 실행하고 실패 시 자가 수정 재시도(`max_verify_retries`)를 수행합니다. 결과는 **Board**에 `Verified ✓` / `Failed ✗` 증거 카드로 남으며, `max_diff_lines` 초과 시 **Blast Radius Guard** 경고를 표시하고 반복 검증 명령은 **Verification Levers**(`kind: "lever"`)로 영구 고정할 수 있습니다.
 
 ### 3. 자동 폴백 워커 풀 (Auto-Fallback Worker Pool)
 CLI 에이전트와 OpenAI 호환 HTTP 엔드포인트(`Ollama`, `LM Studio`, `vLLM`)를 유휴 비용 없는 **Standby Workers**(`heavy` / `standard` / `fast` 티어)로 등록할 수 있습니다. HTTP `429` 또는 할당량 소진을 감지하면 `Exhausted` 상태로 전환하고 순환 참조 없이 `fallback_worker_id`로 자동 위임합니다.
 
 ### 4. 읽기 전용 Ask & Diff 리뷰 (Read-Only Ask & Diff Review)
-**Ask**(`Cmd/Ctrl + K`)를 사용하면 파일 수정이나 워크트리 생성 없이 엄격한 읽기 전용 모드(`--permission-mode plan` / `--sandbox read-only`)로 코드나 선택 영역에 대해 질문할 수 있습니다. 워크트리별 Diff 확인, 인라인 리뷰 코멘트(`pine_review_pull` / `pine_review_resolve`), **Copy for Agent**(`Cmd/Ctrl + Shift + C`)를 지원합니다.
+**Ask**(`Cmd/Ctrl + K`)를 사용하면 파일 수정이나 워크트리 생성 없이 엄격한 읽기 전용 모드(`--permission-mode plan` / `--sandbox read-only`)로 코드나 선택 영역에 대해 질문할 수 있습니다. 워크트리별 Diff 확인, 선택 코드의 Steer / Fix 지시, **Copy for Agent**(`Cmd/Ctrl + Shift + C`)를 지원합니다.
 
 ---
 
@@ -128,9 +128,11 @@ pine call pine_dispatch_worker '{"worker_id":"codex-reviewer","task":"Diff 리�
 
 ## 문서
 
-- [고급 및 선택 활성화(Opt-in) 모듈 (`docs/advanced.md`)](docs/advanced.md) — Project Librarian, Research (`docs/research`), Architecture Guard, Resource Gatekeeper, Orchestration Layer, Proactive Companion, Branch 심볼 그래프, 실시간 Pulse 훅.
+- [고급 및 선택 활성화(Opt-in) 모듈 (`docs/advanced.md`)](docs/advanced.md) — Project Librarian, Research (`docs/research`), Architecture Guard, 자동 빌드 안전장치, 오케스트레이션, Branch 심볼 그래프, 실시간 Pulse 훅.
 - [MCP 도구 · 리소스 · 프롬프트 레퍼런스 (`docs/mcp-reference.md`)](docs/mcp-reference.md) — 전체 29종 MCP 도구(Core 18종 vs Opt-in 11종), 비활성 모듈 응답 형식, `pine://` 및 `ui://` 리소스, `pine_orchestrate` 프롬프트.
 - [설정 예시 (`.pineburst.example.json`)](.pineburst.example.json) — 워커, 검증 레버, Opt-in 모듈을 포함한 전체 `.pineburst.json` 예시.
 - [기여 가이드 (`CONTRIBUTING.md`)](CONTRIBUTING.md)
 - [보안 정책 (`SECURITY.md`)](SECURITY.md)
 - [라이선스 (`LICENSE`)](LICENSE) — MIT
+
+현재 제품 범위와 UI는 [통합 명세](docs/pineburst-integrated-spec.md)를 따릅니다.

@@ -31,8 +31,8 @@ Use the manual steps below for small single-step work, or when the user asks for
    - For non-trivial diffs, invoke `pine_adversarial_verify` to spawn a cross-model-family Breaker worker that tries to break the diff before landing.
    - Generate a 10-second executive review summary (Top 3 Decisions + Behavioral Proof) via `pine_decision_card`.
 4. **Reviews & Taste Compilation**:
-   - Pull open comments with `pine_review_pull` and resolve them with `pine_review_resolve`.
-   - Periodically compile recurring preferences from reviews, edits, and race selections via `pine_taste_compile`.
+   - Send selected-code feedback directly through `pine_orchestrate_resume` (`action: "steer"`, `target_subtask_id`, `instruction`) or `pine_board_post`.
+   - Keep explicit architecture rules in `architecture_guard` / `orchestration.custom_rules`; save reusable findings with `pine_research_save`.
 
 For large arguments use standard input:
 

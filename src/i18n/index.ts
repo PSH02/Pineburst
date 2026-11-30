@@ -1,16 +1,12 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback,useSyncExternalStore } from "react";
 import en from "./locales/en.json";
-import ja from "./locales/ja.json";
 import ko from "./locales/ko.json";
-import zh from "./locales/zh.json";
 
-export type LocaleCode = "en" | "ko" | "zh" | "ja";
+export type LocaleCode = "en" | "ko";
 
 export const LOCALE_LABELS: Record<LocaleCode, string> = {
   en: "English",
   ko: "한국어",
-  zh: "中文",
-  ja: "日本語",
 };
 
 const LOCALE_STORAGE_KEY = "pineburst-locale";
@@ -29,20 +25,16 @@ export type TranslationVars = Record<string, string | number>;
 const LOCALE_BUNDLES: Record<LocaleCode, LocaleMessages> = {
   en,
   ko,
-  zh,
-  ja,
 };
 
 function isLocaleCode(value: string | null | undefined): value is LocaleCode {
-  return value === "en" || value === "ko" || value === "zh" || value === "ja";
+  return value === "en" || value === "ko";
 }
 
 function matchLocaleTag(tag: string): LocaleCode | null {
   const normalized = tag.trim().toLowerCase();
   if (!normalized) return null;
   if (normalized === "ko" || normalized.startsWith("ko-")) return "ko";
-  if (normalized === "zh" || normalized.startsWith("zh-")) return "zh";
-  if (normalized === "ja" || normalized.startsWith("ja-")) return "ja";
   if (normalized === "en" || normalized.startsWith("en-")) return "en";
   return null;
 }

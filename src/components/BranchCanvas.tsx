@@ -1,12 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type FormEvent,
-} from "react";
+import { layout as dagreLayout, graphlib } from "@dagrejs/dagre";
 import {
   Background,
   BackgroundVariant,
@@ -26,16 +18,17 @@ import {
   type NodeTypes,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { graphlib, layout as dagreLayout } from "@dagrejs/dagre";
 import {
+  ArrowLeft,
+  ArrowRight,
   ArrowRightLeft,
   Clock,
-  Layers,
   Copy,
+  Crosshair,
   ExternalLink,
   FileText,
-  FlaskConical,
   GitBranch,
+  Layers,
   Loader2,
   Maximize2,
   Pause,
@@ -45,14 +38,22 @@ import {
   SkipForward,
   X,
 } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { useTranslation } from "../i18n";
 import { queryBranch } from "../lib/api";
-import { SemanticTreeCanvas } from "./SemanticTreeCanvas";
 import type {
   AgentSession,
   BranchGraph,
   BranchNode,
   CatalogEntry,
+  SemanticNode,
   TrajectoryEvent,
   TrajectoryKind,
 } from "../types/pineburst";
@@ -68,6 +69,7 @@ import {
   statusToFruitExpression,
   type FruitKind,
 } from "./FruitIcons";
+import { SemanticTreeCanvas } from "./SemanticTreeCanvas";
 
 export interface BranchCanvasProps {
   graph: BranchGraph | null;
@@ -80,9 +82,25 @@ export interface BranchCanvasProps {
   includeDocs?: boolean;
   catalogEntries?: CatalogEntry[];
   changedPaths?: string[];
+  requestedSemanticNode?: { id: string; nonce: number } | null;
+  onAskSemanticNode?: (node: SemanticNode) => void;
 }
 
 type LayoutDirection = "LR" | "TB";
+
+interface BranchHistoryEntry {
+  path: string;
+  symbol: string;
+  depth: 1 | 2;
+  includeDocs: boolean;
+}
+
+const MAX_BRANCH_HISTORY = 30;
+
+function isNonSymbolBranchNode(node: BranchNode): boolean {
+  const nodeType = (node.node_type || node.kind || "").toLowerCase();
+  return nodeType === "doc" || nodeType === "docs" || nodeType === "research";
+}
 
 export interface ReplayNodeBadge {
   fruit: FruitKind;
@@ -97,13 +115,14 @@ type SymbolNodeData = {
   direction: LayoutDirection;
   isReplayActive?: boolean;
   replayBadge?: ReplayNodeBadge;
+  isDimmed?: boolean;
   onCopyNode?: (node: BranchNode) => void;
 };
 
 type SymbolFlowNode = Node<SymbolNodeData, "symbolNode">;
 
 const NODE_WIDTH = 240;
-const NODE_HEIGHT = 82;
+const NODE_HEIGHT = 62;
 
 function fileBasename(filePath: string): string {
   const parts = filePath.split(/[\\/]/);
@@ -175,8 +194,7 @@ function resolveEventVisuals(
     ev.agent_id,
     ev.agent_avatar || session?.avatar,
   );
-  const color =
-    ev.agent_color || session?.color || getFruitPastelColor(fruit);
+  const color = ev.agent_color || session?.color || getFruitPastelColor(fruit);
   const agentName = ev.agent_name || session?.name || ev.agent_id;
   return { fruit, color, agentName };
 }
@@ -348,181 +366,41 @@ function getArchStatusMeta(
 }
 
 function SymbolNodeCard({ data, selected }: NodeProps<SymbolFlowNode>) {
-  const { t } = useTranslation();
-  const { branchNode, direction, isReplayActive, replayBadge, onCopyNode } =
-    data;
-  const isRoot = branchNode.is_root;
-  const isSelected = Boolean(selected);
-  const targetPos = direction === "LR" ? Position.Left : Position.Top;
-  const sourcePos = direction === "LR" ? Position.Right : Position.Bottom;
-
-  const nodeType = (branchNode.node_type || branchNode.kind || "").toLowerCase();
-  const isDocNode = nodeType === "doc" || nodeType === "docs";
-  const isResearchNode = nodeType === "research";
-  const archMeta = getArchStatusMeta(branchNode.arch_status, t);
-
-  let cardClass = isDocNode
-    ? "border-dashed border-sky-500/45 bg-sky-500/[0.06] shadow-[var(--pb-shadow-sm)] hover:border-sky-500/70"
-    : isResearchNode
-      ? "border-dashed border-amber-500/45 bg-amber-500/[0.06] shadow-[var(--pb-shadow-sm)] hover:border-amber-500/70"
-      : "border-[var(--pb-border-strong)] bg-[var(--pb-elevated)] shadow-[var(--pb-shadow-sm)] hover:border-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)]";
-  let cardInlineStyle: CSSProperties = {
-    width: NODE_WIDTH,
-    minHeight: NODE_HEIGHT,
-  };
-
-  if (replayBadge) {
-    if (replayBadge.isCurrent) {
-      cardClass = "bg-[var(--pb-elevated)] shadow-[var(--pb-shadow-md)]";
-      cardInlineStyle = {
-        ...cardInlineStyle,
-        borderColor: replayBadge.color,
-        boxShadow: `0 0 0 2px ${replayBadge.color}55, 0 6px 20px ${replayBadge.color}28`,
-      };
-    } else {
-      cardClass = "bg-[var(--pb-elevated)] shadow-[var(--pb-shadow-sm)]";
-      cardInlineStyle = {
-        ...cardInlineStyle,
-        borderColor: `${replayBadge.color}99`,
-        boxShadow: `0 0 0 1px ${replayBadge.color}30`,
-      };
-    }
-  } else if (isRoot && !isReplayActive) {
-    cardClass =
-      "border-[var(--pb-accent)] bg-[var(--pb-elevated)] shadow-[0_0_0_1px_var(--pb-accent-soft),var(--pb-shadow-sm)]";
-  } else if (isSelected) {
-    cardClass =
-      "border-[var(--pb-text-muted)] bg-[var(--pb-elevated)] ring-1 ring-[var(--pb-border-strong)] shadow-[var(--pb-shadow-md)]";
-  } else if (isReplayActive) {
-    cardClass =
-      "border-[var(--pb-border)] bg-[var(--pb-surface)] opacity-75 hover:opacity-100 hover:border-[var(--pb-border-strong)]";
-  }
-
+  const {
+    branchNode: node,
+    direction,
+    isReplayActive,
+    replayBadge,
+    isDimmed,
+  } = data;
+  const accent =
+    replayBadge?.color ??
+    (node.is_root || selected ? "var(--pb-accent)" : "var(--pb-border-strong)");
   return (
     <div
-      title={`${branchNode.path}:${branchNode.start_line}-${branchNode.end_line}`}
-      className={`group relative cursor-pointer rounded-xl border px-3 py-2.5 transition-all ${cardClass}`}
-      style={cardInlineStyle}
+      title={`${node.path}:${node.start_line}-${node.end_line}`}
+      className={`pb-symbol-node relative cursor-pointer rounded-lg bg-[var(--pb-elevated)] px-3 py-2.5 shadow-[var(--pb-shadow-sm)] ${isDimmed && !isReplayActive ? "opacity-[0.18] hover:opacity-100" : ""} ${selected ? "ring-1 ring-[var(--pb-accent)]/35" : ""}`}
+      style={{
+        width: NODE_WIDTH,
+        minHeight: NODE_HEIGHT,
+        borderLeft: `2.5px solid ${accent}`,
+      }}
     >
       <Handle
         type="target"
-        position={targetPos}
-        className="!h-2 !w-2 !border-[var(--pb-border-strong)] !bg-[var(--pb-text-faint)]"
+        position={direction === "LR" ? Position.Left : Position.Top}
+        className="!h-1.5 !w-1.5 !border-0 !bg-[var(--pb-text-faint)]"
       />
-
-      <div className="flex items-start justify-between gap-2">
-        <span className="flex min-w-0 items-center gap-1.5">
-          {isDocNode && (
-            <FileText className="h-3.5 w-3.5 shrink-0 text-sky-500" />
-          )}
-          {isResearchNode && (
-            <FlaskConical className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-          )}
-          <span className="truncate font-mono text-xs font-semibold text-[var(--pb-text)]">
-            {branchNode.label}
-          </span>
-        </span>
-        <div className="flex shrink-0 items-center gap-1">
-          {onCopyNode && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onCopyNode(branchNode);
-              }}
-              title={t("copy.forAgent")}
-              aria-label={t("copy.forAgent")}
-              className={`rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] p-0.5 text-[var(--pb-text-muted)] transition-all hover:border-[var(--pb-border-strong)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95 ${
-                isSelected ? "opacity-100" : "opacity-0 group-hover:opacity-100"
-              }`}
-            >
-              <Copy className="h-2.5 w-2.5" />
-            </button>
-          )}
-          <span
-            className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] leading-none ${
-              isDocNode
-                ? "border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-300"
-                : isResearchNode
-                  ? "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-300"
-                  : "border-[var(--pb-border)] bg-[var(--pb-subtle)] text-[var(--pb-text-muted)]"
-            }`}
-          >
-            {branchNode.kind || "sym"}
-          </span>
-        </div>
+      <div className="truncate text-[12.5px] font-medium text-[var(--pb-text)]">
+        {node.label}
       </div>
-
-      <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-[var(--pb-text-faint)]">
-        <span className="truncate">
-          {fileBasename(branchNode.path)}:{branchNode.start_line}
-        </span>
-        <div className="flex shrink-0 items-center gap-1">
-          {archMeta && (
-            <span
-              className={`rounded border px-1.5 py-0.5 font-sans text-[9.5px] font-medium leading-none ${archMeta.className}`}
-            >
-              {archMeta.label}
-            </span>
-          )}
-          {isRoot && (
-            <span
-              className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider ${
-                isReplayActive && !replayBadge
-                  ? "bg-[var(--pb-subtle)] text-[var(--pb-text-faint)]"
-                  : "bg-[var(--pb-accent-soft)] text-[var(--pb-accent)]"
-              }`}
-            >
-              root
-            </span>
-          )}
-        </div>
+      <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--pb-text-muted)]">
+        {fileBasename(node.path)}:{node.start_line}
       </div>
-
-      {replayBadge && (
-        <div className="mt-2 flex items-center justify-end">
-          <span
-            className="inline-flex max-w-full items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] leading-none text-[var(--pb-text)]"
-            style={{
-              borderColor: replayBadge.isCurrent
-                ? replayBadge.color
-                : `${replayBadge.color}88`,
-              backgroundColor: replayBadge.isCurrent
-                ? `${replayBadge.color}28`
-                : `${replayBadge.color}16`,
-            }}
-          >
-            {replayBadge.isCurrent && (
-              <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-                <span
-                  className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-80"
-                  style={{ backgroundColor: replayBadge.color }}
-                />
-                <span
-                  className="relative inline-flex h-1.5 w-1.5 rounded-full"
-                  style={{ backgroundColor: replayBadge.color }}
-                />
-              </span>
-            )}
-            <FruitAvatar
-              fruit={replayBadge.fruit}
-              size={12}
-              expression={statusToFruitExpression(
-                replayBadge.isCurrent ? replayBadge.action : "idle",
-              )}
-              className="shrink-0"
-            />
-            <span className="truncate font-medium">
-              {replayBadge.agentName} · {replayBadge.action}
-            </span>
-          </span>
-        </div>
-      )}
-
       <Handle
         type="source"
-        position={sourcePos}
-        className="!h-2 !w-2 !border-[var(--pb-border-strong)] !bg-[var(--pb-text-faint)]"
+        position={direction === "LR" ? Position.Right : Position.Bottom}
+        className="!h-1.5 !w-1.5 !border-0 !bg-[var(--pb-text-faint)]"
       />
     </div>
   );
@@ -633,6 +511,8 @@ function BranchCanvasInner({
   includeDocs: includeDocsProp = false,
   catalogEntries = [],
   changedPaths = [],
+  requestedSemanticNode = null,
+  onAskSemanticNode,
 }: BranchCanvasProps) {
   const { t } = useTranslation();
   const { fitView } = useReactFlow();
@@ -656,6 +536,44 @@ function BranchCanvasInner({
   const [localGraph, setLocalGraph] = useState<BranchGraph | null>(null);
   const effectiveGraph = localGraph ?? graph;
   const [viewMode, setViewMode] = useState<"symbol" | "semantic">("symbol");
+  const [historyStack, setHistoryStack] = useState<BranchHistoryEntry[]>([]);
+  const [historyIndex, setHistoryIndex] = useState<number>(-1);
+  const historyIndexRef = useRef(historyIndex);
+  historyIndexRef.current = historyIndex;
+  const historyStackRef = useRef(historyStack);
+  historyStackRef.current = historyStack;
+
+  const pushHistoryEntry = useCallback((entry: BranchHistoryEntry) => {
+    setHistoryStack((prev) => {
+      const currentIdx = historyIndexRef.current;
+      const current = prev[currentIdx];
+      if (
+        current &&
+        current.path === entry.path &&
+        current.symbol === entry.symbol &&
+        current.depth === entry.depth &&
+        current.includeDocs === entry.includeDocs
+      ) {
+        return prev;
+      }
+      const trimmed = prev.slice(0, currentIdx + 1);
+      trimmed.push(entry);
+      const next =
+        trimmed.length > MAX_BRANCH_HISTORY
+          ? trimmed.slice(trimmed.length - MAX_BRANCH_HISTORY)
+          : trimmed;
+      const nextIdx = next.length - 1;
+      historyIndexRef.current = nextIdx;
+      setHistoryIndex(nextIdx);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (requestedSemanticNode && requestedSemanticNode.nonce > 0) {
+      setViewMode("semantic");
+    }
+  }, [requestedSemanticNode]);
 
   const [pathInput, setPathInput] = useState<string>(
     () => graph?.path ?? activeFilePath ?? "",
@@ -696,8 +614,7 @@ function BranchCanvasInner({
       : hasTrajectory
         ? trajectory.length - 1
         : null;
-  const readoutStep =
-    readoutIndex !== null ? trajectory[readoutIndex] : null;
+  const readoutStep = readoutIndex !== null ? trajectory[readoutIndex] : null;
 
   useEffect(() => {
     if (!hasTrajectory && (replayIndex !== null || isPlaying)) {
@@ -748,9 +665,16 @@ function BranchCanvasInner({
       setLocalGraph(null);
       setPathInput(graph.path);
       setSymbolInput(graph.root_symbol);
-      setDepthInput(graph.depth === 2 ? 2 : 1);
+      const nextDepth: 1 | 2 = graph.depth === 2 ? 2 : 1;
+      setDepthInput(nextDepth);
+      pushHistoryEntry({
+        path: graph.path,
+        symbol: graph.root_symbol,
+        depth: nextDepth,
+        includeDocs: includeDocsProp,
+      });
     }
-  }, [graph]);
+  }, [graph, includeDocsProp, pushHistoryEntry]);
 
   useEffect(() => {
     if (!effectiveGraph || effectiveGraph.nodes.length === 0) {
@@ -859,6 +783,17 @@ function BranchCanvasInner({
   const handleCopyNodeRef = useRef(handleCopyNodeForAgent);
   handleCopyNodeRef.current = handleCopyNodeForAgent;
 
+  const focusedNodeIds = useMemo(() => {
+    if (!selectedNodeId || isReplayActive) return null;
+    const rel = nodeRelationsById.get(selectedNodeId);
+    const set = new Set<string>([selectedNodeId]);
+    if (rel) {
+      for (const c of rel.callers) set.add(c.id);
+      for (const c of rel.callees) set.add(c.id);
+    }
+    return set;
+  }, [selectedNodeId, isReplayActive, nodeRelationsById]);
+
   const [nodes, setNodes, onNodesChange] = useNodesState<SymbolFlowNode>(
     layouted.nodes,
   );
@@ -873,12 +808,35 @@ function BranchCanvasInner({
           ...node.data,
           isReplayActive: isReplayActiveRef.current,
           replayBadge: replayDataRef.current.badgesByNodeId.get(node.id),
+          isDimmed: Boolean(focusedNodeIds && !focusedNodeIds.has(node.id)),
           onCopyNode: (n) => handleCopyNodeRef.current(n),
         },
       })),
     );
-    setEdges(layouted.edges);
-  }, [layouted.nodes, layouted.edges, setNodes, setEdges, selectedNodeId]);
+    setEdges(
+      layouted.edges.map((edge) => {
+        if (!focusedNodeIds || !selectedNodeId) return edge;
+        const isAdjacent =
+          edge.source === selectedNodeId || edge.target === selectedNodeId;
+        return {
+          ...edge,
+          label: isAdjacent ? edge.label : undefined,
+          zIndex: isAdjacent ? 5 : 0,
+          style: {
+            ...edge.style,
+            opacity: isAdjacent ? 1 : 0.18,
+          },
+        };
+      }),
+    );
+  }, [
+    layouted.nodes,
+    layouted.edges,
+    setNodes,
+    setEdges,
+    selectedNodeId,
+    focusedNodeIds,
+  ]);
 
   useEffect(() => {
     setNodes((prev) =>
@@ -888,10 +846,11 @@ function BranchCanvasInner({
           ...node.data,
           isReplayActive,
           replayBadge: replayData.badgesByNodeId.get(node.id),
+          isDimmed: Boolean(focusedNodeIds && !focusedNodeIds.has(node.id)),
         },
       })),
     );
-  }, [isReplayActive, replayData, setNodes]);
+  }, [isReplayActive, replayData, focusedNodeIds, setNodes]);
 
   useEffect(() => {
     if (!effectiveGraph || effectiveGraph.nodes.length === 0) return;
@@ -953,28 +912,113 @@ function BranchCanvasInner({
     setReplayIndex(bounded);
   };
 
-  const runBranchQuery = async (
-    targetPath: string,
-    targetSymbol: string,
-    targetDepth: 1 | 2,
-    nextIncludeDocs: boolean,
-  ) => {
-    setLoading(true);
-    setQueryError(null);
-    try {
-      const result = await queryBranch({
-        path: targetPath,
-        symbol_name: targetSymbol,
-        depth: targetDepth,
-        includeDocs: nextIncludeDocs,
-      });
-      setLocalGraph(result);
-    } catch (err: unknown) {
-      setQueryError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
+  const runBranchQuery = useCallback(
+    async (
+      targetPath: string,
+      targetSymbol: string,
+      targetDepth: 1 | 2,
+      nextIncludeDocs: boolean,
+      pushHistory = true,
+    ) => {
+      setLoading(true);
+      setQueryError(null);
+      try {
+        const result = await queryBranch({
+          path: targetPath,
+          symbol_name: targetSymbol,
+          depth: targetDepth,
+          includeDocs: nextIncludeDocs,
+        });
+        setLocalGraph(result);
+        if (pushHistory) {
+          pushHistoryEntry({
+            path: targetPath,
+            symbol: targetSymbol,
+            depth: targetDepth,
+            includeDocs: nextIncludeDocs,
+          });
+        }
+      } catch (err: unknown) {
+        setQueryError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [pushHistoryEntry],
+  );
+
+  const handleRecenterNode = useCallback(
+    (node: BranchNode) => {
+      if (isNonSymbolBranchNode(node)) {
+        onSelectNode?.(node);
+        return;
+      }
+      setPathInput(node.path);
+      setSymbolInput(node.label);
+      void runBranchQuery(node.path, node.label, depthInput, includeDocs, true);
+    },
+    [depthInput, includeDocs, onSelectNode, runBranchQuery],
+  );
+
+  const canGoBack = historyIndex > 0;
+  const canGoForward =
+    historyIndex >= 0 && historyIndex < historyStack.length - 1;
+
+  const handleHistoryNavigate = useCallback(
+    (delta: -1 | 1) => {
+      const stack = historyStackRef.current;
+      const nextIdx = historyIndexRef.current + delta;
+      if (nextIdx < 0 || nextIdx >= stack.length) return;
+      const entry = stack[nextIdx];
+      historyIndexRef.current = nextIdx;
+      setHistoryIndex(nextIdx);
+      setPathInput(entry.path);
+      setSymbolInput(entry.symbol);
+      setDepthInput(entry.depth);
+      setIncludeDocs(entry.includeDocs);
+      void runBranchQuery(
+        entry.path,
+        entry.symbol,
+        entry.depth,
+        entry.includeDocs,
+        false,
+      );
+    },
+    [runBranchQuery],
+  );
+
+  useEffect(() => {
+    if (viewMode !== "symbol") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.metaKey || e.ctrlKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.code === "BracketLeft" || e.key === "[") {
+        if (historyIndexRef.current > 0) {
+          e.preventDefault();
+          handleHistoryNavigate(-1);
+        }
+      } else if (e.code === "BracketRight" || e.key === "]") {
+        if (
+          historyIndexRef.current >= 0 &&
+          historyIndexRef.current < historyStackRef.current.length - 1
+        ) {
+          e.preventDefault();
+          handleHistoryNavigate(1);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [viewMode, handleHistoryNavigate]);
 
   const handleTraceSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -1101,6 +1145,8 @@ function BranchCanvasInner({
       <SemanticTreeCanvas
         theme={theme}
         toolbarLead={viewModeToggle}
+        focusNodeRequest={requestedSemanticNode}
+        onAskNode={onAskSemanticNode}
         onOpenEvidence={(ev) =>
           onSelectNode?.({
             id: ev.symbol_id,
@@ -1134,10 +1180,34 @@ function BranchCanvasInner({
   }
 
   return (
-    <div className="flex h-full w-full flex-col bg-[var(--pb-bg)]">
+    <div className="relative flex h-full w-full flex-col bg-[var(--pb-bg)]">
       {/* Top search + graph metadata strip */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--pb-border)] bg-[var(--pb-surface)] px-3 py-2">
-        {viewModeToggle}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {viewModeToggle}
+          <div className="inline-flex shrink-0 items-center rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] p-0.5">
+            <button
+              type="button"
+              onClick={() => handleHistoryNavigate(-1)}
+              disabled={!canGoBack || loading}
+              title={t("branch.historyBack")}
+              aria-label={t("branch.historyBack")}
+              className="rounded-md p-1 text-[var(--pb-text-muted)] transition-all hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-35"
+            >
+              <ArrowLeft className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleHistoryNavigate(1)}
+              disabled={!canGoForward || loading}
+              title={t("branch.historyForward")}
+              aria-label={t("branch.historyForward")}
+              className="rounded-md p-1 text-[var(--pb-text-muted)] transition-all hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-35"
+            >
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
         <form
           onSubmit={(e) => void handleTraceSubmit(e)}
           className="flex min-w-[min(100%,320px)] flex-1 flex-nowrap items-center gap-1.5"
@@ -1278,6 +1348,10 @@ function BranchCanvasInner({
             setSelectedNodeId(rfNode.data.branchNode.id);
             onSelectNode?.(rfNode.data.branchNode);
           }}
+          onNodeDoubleClick={(_event, rfNode) => {
+            handleRecenterNode(rfNode.data.branchNode);
+          }}
+          onPaneClick={() => setSelectedNodeId(null)}
           colorMode={theme}
           fitView
           fitViewOptions={{ padding: isCompactCanvas ? 0.14 : 0.22 }}
@@ -1299,6 +1373,7 @@ function BranchCanvasInner({
           {hasGraph && (
             <>
               <Controls
+                style={{ bottom: hasTrajectory ? 100 : 50 }}
                 showInteractive={false}
                 className={`${
                   isCompactCanvas
@@ -1310,7 +1385,11 @@ function BranchCanvasInner({
                 <MiniMap
                   pannable
                   zoomable
-                  style={{ width: 112, height: 72 }}
+                  style={{
+                    width: 112,
+                    height: 72,
+                    bottom: hasTrajectory ? 100 : 50,
+                  }}
                   bgColor={theme === "light" ? "#F7F7F8" : "#111114"}
                   maskColor={
                     theme === "light"
@@ -1334,7 +1413,7 @@ function BranchCanvasInner({
 
         {/* Selected Node Floating Metadata & Agent Copy Bar */}
         {hasGraph && selectedNode && (
-          <div className="pointer-events-auto absolute top-2.5 left-2.5 z-10 flex max-w-[calc(100%-20px)] flex-wrap items-center gap-2 rounded-xl border border-[var(--pb-border-strong)] bg-[var(--pb-elevated)]/95 px-2.5 py-1.5 text-[11px] shadow-[var(--pb-shadow-md)] backdrop-blur-sm">
+          <div className="pb-glass pointer-events-auto absolute top-2.5 left-2.5 z-10 flex max-w-[calc(100%-20px)] flex-wrap items-center gap-2 rounded-xl px-2.5 py-1.5 text-[11px] shadow-[var(--pb-shadow-md)] backdrop-blur-sm">
             <span className="truncate font-mono font-semibold text-[var(--pb-text)]">
               {selectedNode.label}
             </span>
@@ -1353,6 +1432,17 @@ function BranchCanvasInner({
               {t("branch.callees")}: {selectedRelations.callees.length}
             </span>
             <div className="flex items-center gap-1">
+              {!isNonSymbolBranchNode(selectedNode) && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleRecenterNode(selectedNode)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-accent)]/35 bg-[var(--pb-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--pb-accent)] transition-all hover:brightness-110 active:scale-95 disabled:opacity-50"
+                >
+                  <Crosshair className="h-3 w-3" />
+                  <span>{t("branch.traceHere")}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => handleCopyNodeForAgent(selectedNode)}
@@ -1420,8 +1510,8 @@ function BranchCanvasInner({
         )}
       </div>
 
-      {/* Bottom Timeline Replay Scrubber Dock */}
-      <div className="shrink-0 border-t border-[var(--pb-border)] bg-[var(--pb-surface)] px-3 py-2">
+      {/* Floating replay controls keep the graph at full canvas height. */}
+      <div className="pb-glass absolute right-3 bottom-3 left-3 z-20 rounded-xl px-3 py-2">
         {!hasTrajectory ? (
           <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--pb-text-faint)]">
             <div className="flex items-center gap-2">
@@ -1494,9 +1584,7 @@ function BranchCanvasInner({
                 <button
                   type="button"
                   onClick={handleTogglePlay}
-                  aria-label={
-                    isPlaying ? t("branch.pause") : t("branch.play")
-                  }
+                  aria-label={isPlaying ? t("branch.pause") : t("branch.play")}
                   title={isPlaying ? t("branch.pause") : t("branch.play")}
                   className="rounded-md bg-[var(--pb-primary-bg)] p-1.5 text-[var(--pb-primary-text)] shadow-[var(--pb-shadow-sm)] transition-all hover:bg-[var(--pb-primary-hover)] active:scale-95"
                 >
@@ -1639,7 +1727,9 @@ function BranchCanvasInner({
                   {readoutStep.branch_name && (
                     <span className="inline-flex items-center gap-1 truncate rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-text-muted)]">
                       <GitBranch className="h-2.5 w-2.5 shrink-0" />
-                      <span className="truncate">{readoutStep.branch_name}</span>
+                      <span className="truncate">
+                        {readoutStep.branch_name}
+                      </span>
                     </span>
                   )}
                 </div>

@@ -149,7 +149,10 @@ pub fn is_destructive_request(
         || matches_destructive_pattern(interpolated_command, &custom_patterns)
 }
 
-pub async fn run_command(state: Arc<HubState>, req: RunCommandRequest) -> Result<StreamRun, String> {
+pub async fn run_command(
+    state: Arc<HubState>,
+    req: RunCommandRequest,
+) -> Result<StreamRun, String> {
     let interpolated = interpolate_command(&req.command, req.inputs.as_ref());
 
     if is_destructive_request(&state, &req.command, &interpolated, req.destructive)
@@ -163,6 +166,12 @@ pub async fn run_command(state: Arc<HubState>, req: RunCommandRequest) -> Result
         None => state.workspace_root(),
     };
 
+    let build_slot = state
+        .build_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| e.to_string())?;
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(&interpolated)
@@ -199,13 +208,7 @@ pub async fn run_command(state: Arc<HubState>, req: RunCommandRequest) -> Result
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = watch::channel(false);
-    active_streams().insert(
-        run_id.clone(),
-        ActiveStreamHandle {
-            cancel_tx,
-            done_rx,
-        },
-    );
+    active_streams().insert(run_id.clone(), ActiveStreamHandle { cancel_tx, done_rx });
 
     state.start_stream(run.clone());
 
@@ -215,6 +218,7 @@ pub async fn run_command(state: Arc<HubState>, req: RunCommandRequest) -> Result
     let task_run_id = run_id.clone();
 
     tokio::spawn(async move {
+        let _build_slot = build_slot;
         let out_state = task_state.clone();
         let out_run_id = task_run_id.clone();
         let stdout_task = tokio::spawn(async move {
@@ -362,19 +366,34 @@ mod tests {
         let custom = vec!["terraform destroy".to_string()];
         assert!(matches_destructive_pattern("rm -rf /tmp/foo", &custom));
         assert!(matches_destructive_pattern("rm  -FR ./build", &custom));
-        assert!(matches_destructive_pattern("git reset --hard HEAD~1", &custom));
+        assert!(matches_destructive_pattern(
+            "git reset --hard HEAD~1",
+            &custom
+        ));
         assert!(matches_destructive_pattern("git clean -fd", &custom));
-        assert!(matches_destructive_pattern("git push --force origin main", &custom));
+        assert!(matches_destructive_pattern(
+            "git push --force origin main",
+            &custom
+        ));
         assert!(matches_destructive_pattern("git push -f", &custom));
         assert!(matches_destructive_pattern("DROP TABLE users;", &custom));
         assert!(matches_destructive_pattern("drop database prod;", &custom));
         assert!(matches_destructive_pattern("TRUNCATE TABLE logs;", &custom));
         assert!(matches_destructive_pattern("mkfs.ext4 /dev/sda1", &custom));
-        assert!(matches_destructive_pattern("dd if=/dev/zero of=/dev/sda", &custom));
+        assert!(matches_destructive_pattern(
+            "dd if=/dev/zero of=/dev/sda",
+            &custom
+        ));
         assert!(matches_destructive_pattern(":(){ :|:& };:", &custom));
-        assert!(matches_destructive_pattern("chmod -R 777 /var/www", &custom));
+        assert!(matches_destructive_pattern(
+            "chmod -R 777 /var/www",
+            &custom
+        ));
         assert!(matches_destructive_pattern("sudo apt update", &custom));
-        assert!(matches_destructive_pattern("terraform destroy -auto-approve", &custom));
+        assert!(matches_destructive_pattern(
+            "terraform destroy -auto-approve",
+            &custom
+        ));
 
         assert!(!matches_destructive_pattern("cargo test --lib", &custom));
         assert!(!matches_destructive_pattern("git status", &custom));

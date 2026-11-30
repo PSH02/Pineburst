@@ -7,51 +7,37 @@ import type {
   BoardMessage,
   BoardPostRequest,
   BranchGraph,
-  SemanticGraph,
-  SemanticLevel,
   BriefingPackage,
-  BurstWidget,
   CatalogSnapshot,
   CliInstallStatus,
   CodeLocation,
-  CostSavingsReport,
-  CreateReviewRequest,
   DecisionCardRequest,
   DecisionSummary,
-  ReviewItem,
-  ReviewQuery,
-  ResolveReviewRequest,
   DispatchWorkerRequest,
   DispatchWorkerResponse,
   EnvironmentDetectResult,
   FilePayload,
   HubEvent,
   HubStateSnapshot,
+  OrchestrationActionRequest,
+  OrchestrationRun,
+  OrchestrationRunRequest,
   PineburstConfig,
-  ProactiveStatus,
-  ProactiveTriggerId,
   ProjectRegistrySnapshot,
   QaEntry,
   RaceDispatchRequest,
   RaceSelectWinnerRequest,
   RaceSession,
-  RecordTasteSignalRequest,
   RerunVerifyRequest,
   ResearchDoc,
-  ResourceLease,
   RunCommandRequest,
   RunLeverRequest,
   RunLeverResponse,
-  SpeculativeItem,
+  SemanticGraph,
+  SemanticLevel,
   StreamRun,
-  TasteCompileReport,
-  TasteRule,
-  TasteRuleDecisionRequest,
-  TasteSignal,
-  TidyPlan,
   ToggleWorkerRequest,
   TrajectoryEvent,
-  TriggerSpeculativeRequest,
   UpdateStatusPayload,
   WorkerConfig,
   WorkerJob,
@@ -65,9 +51,6 @@ import type {
   WorktreeLandStatus,
   WorktreePreflightRequest,
   WorktreePreflightResponse,
-  OrchestrationActionRequest,
-  OrchestrationRun,
-  OrchestrationRunRequest,
 } from "../types/pineburst";
 
 const DEFAULT_HUB_PORT = "47831";
@@ -96,10 +79,7 @@ export function getHubBaseUrl(): string {
   return `http://127.0.0.1:${getHubPort()}`;
 }
 
-async function httpRequest<T>(
-  path: string,
-  init?: RequestInit,
-): Promise<T> {
+async function httpRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${getHubBaseUrl()}${path}`, {
     ...init,
     headers: {
@@ -122,32 +102,6 @@ export async function getSnapshot(): Promise<HubStateSnapshot> {
     return invoke<HubStateSnapshot>("get_snapshot");
   }
   return httpRequest<HubStateSnapshot>("/api/snapshot");
-}
-
-export function listReviews(query: ReviewQuery = {}): Promise<ReviewItem[]> {
-  if (isTauri()) return invoke("list_reviews", { query });
-  const params = new URLSearchParams();
-  if (query.status) params.set("status", query.status);
-  if (query.path) params.set("path", query.path);
-  if (query.job_id) params.set("job_id", query.job_id);
-  return httpRequest(`/api/reviews?${params}`);
-}
-
-export function createReview(request: CreateReviewRequest): Promise<ReviewItem> {
-  if (isTauri()) return invoke("create_review", { request });
-  return httpRequest("/api/reviews", { method: "POST", body: JSON.stringify(request) });
-}
-
-export function resolveReview(id: string, request: ResolveReviewRequest = {}): Promise<ReviewItem> {
-  if (isTauri()) return invoke("resolve_review", { id, request });
-  return httpRequest(`/api/reviews/${encodeURIComponent(id)}/resolve`, {
-    method: "POST", body: JSON.stringify(request),
-  });
-}
-
-export function deleteReview(id: string): Promise<boolean> {
-  if (isTauri()) return invoke("delete_review", { id });
-  return httpRequest(`/api/reviews/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function getFile(
@@ -311,41 +265,6 @@ export async function clearBurst(widgetId: string): Promise<void> {
   });
 }
 
-export async function saveBurstPreset(
-  widget: BurstWidget,
-  name?: string,
-): Promise<PineburstConfig> {
-  if (isTauri()) {
-    return invoke<PineburstConfig>("save_burst_preset", { widget, name });
-  }
-  return httpRequest<PineburstConfig>("/api/presets", {
-    method: "POST",
-    body: JSON.stringify({ widget, name }),
-  });
-}
-
-export async function applyBurstPreset(presetId: string): Promise<BurstWidget> {
-  if (isTauri()) {
-    return invoke<BurstWidget>("apply_burst_preset", { presetId });
-  }
-  return httpRequest<BurstWidget>(
-    `/api/presets/${encodeURIComponent(presetId)}/apply`,
-    { method: "POST" },
-  );
-}
-
-export async function deleteBurstPreset(
-  presetId: string,
-): Promise<PineburstConfig> {
-  if (isTauri()) {
-    return invoke<PineburstConfig>("delete_burst_preset", { presetId });
-  }
-  return httpRequest<PineburstConfig>(
-    `/api/presets/${encodeURIComponent(presetId)}`,
-    { method: "DELETE" },
-  );
-}
-
 export async function updateConfig(
   config: PineburstConfig,
 ): Promise<PineburstConfig> {
@@ -473,9 +392,7 @@ export async function listQaHistory(query?: string): Promise<QaEntry[]> {
   if (isTauri()) {
     return invoke<QaEntry[]>("list_qa_history", { query: query ?? null });
   }
-  const qs = query?.trim()
-    ? `?q=${encodeURIComponent(query.trim())}`
-    : "";
+  const qs = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
   return httpRequest<QaEntry[]>(`/api/ask/history${qs}`);
 }
 
@@ -542,38 +459,6 @@ export async function switchProject(
   });
 }
 
-export async function pinProject(
-  id: string,
-  pinned: boolean,
-): Promise<ProjectRegistrySnapshot> {
-  if (isTauri()) {
-    return invoke<ProjectRegistrySnapshot>("pin_project", { id, pinned });
-  }
-  return httpRequest<ProjectRegistrySnapshot>(
-    `/api/projects/${encodeURIComponent(id)}/pin`,
-    {
-      method: "POST",
-      body: JSON.stringify({ pinned }),
-    },
-  );
-}
-
-export async function hideProject(
-  id: string,
-  hidden: boolean,
-): Promise<ProjectRegistrySnapshot> {
-  if (isTauri()) {
-    return invoke<ProjectRegistrySnapshot>("hide_project", { id, hidden });
-  }
-  return httpRequest<ProjectRegistrySnapshot>(
-    `/api/projects/${encodeURIComponent(id)}/hide`,
-    {
-      method: "POST",
-      body: JSON.stringify({ hidden }),
-    },
-  );
-}
-
 export async function getCatalog(refresh?: boolean): Promise<CatalogSnapshot> {
   if (isTauri()) {
     return invoke<CatalogSnapshot>("get_catalog", {
@@ -621,82 +506,23 @@ export async function listResearch(
   return httpRequest<ResearchDoc[]>(`/api/research${qs}`);
 }
 
-export async function listLeases(): Promise<ResourceLease[]> {
-  if (isTauri()) {
-    return invoke<ResourceLease[]>("list_leases");
-  }
-  return httpRequest<ResourceLease[]>("/api/leases");
+export interface SaveResearchPayload {
+  topic: string;
+  findings?: string;
+  related_paths?: string[];
+  tags?: string[];
+  decision?: string;
 }
 
-export async function releaseLease(leaseId: string): Promise<boolean> {
+export async function saveResearch(
+  request: SaveResearchPayload,
+): Promise<ResearchDoc> {
   if (isTauri()) {
-    return invoke<boolean>("release_lease", { leaseId });
+    return invoke<ResearchDoc>("save_research", { request });
   }
-  return httpRequest<boolean>(`/api/leases/${encodeURIComponent(leaseId)}`, {
-    method: "DELETE",
-  });
-}
-
-export async function approveTidyPlan(
-  planId: string,
-  approved: boolean,
-): Promise<TidyPlan> {
-  if (isTauri()) {
-    return invoke<TidyPlan>("approve_tidy_plan", { planId, approved });
-  }
-  return httpRequest<TidyPlan>(
-    `/api/tidy/${encodeURIComponent(planId)}/approve`,
-    {
-      method: "POST",
-      body: JSON.stringify({ approved }),
-    },
-  );
-}
-
-export async function getProactiveStatus(): Promise<ProactiveStatus> {
-  if (isTauri()) {
-    return invoke<ProactiveStatus>("get_proactive_status");
-  }
-  return httpRequest<ProactiveStatus>("/api/proactive/status");
-}
-
-export async function toggleProactive(
-  enabled: boolean,
-): Promise<ProactiveStatus> {
-  if (isTauri()) {
-    return invoke<ProactiveStatus>("toggle_proactive", { enabled });
-  }
-  return httpRequest<ProactiveStatus>("/api/proactive/toggle", {
+  return httpRequest<ResearchDoc>("/api/research", {
     method: "POST",
-    body: JSON.stringify({ enabled }),
-  });
-}
-
-export async function snoozeProactive(
-  minutes: number,
-): Promise<ProactiveStatus> {
-  if (isTauri()) {
-    return invoke<ProactiveStatus>("snooze_proactive", { minutes });
-  }
-  return httpRequest<ProactiveStatus>("/api/proactive/snooze", {
-    method: "POST",
-    body: JSON.stringify({ minutes }),
-  });
-}
-
-export async function muteProactiveTrigger(
-  triggerId: ProactiveTriggerId,
-  muted: boolean,
-): Promise<ProactiveStatus> {
-  if (isTauri()) {
-    return invoke<ProactiveStatus>("mute_proactive_trigger", {
-      triggerId,
-      muted,
-    });
-  }
-  return httpRequest<ProactiveStatus>("/api/proactive/mute", {
-    method: "POST",
-    body: JSON.stringify({ trigger_id: triggerId, muted }),
+    body: JSON.stringify(request),
   });
 }
 
@@ -733,11 +559,19 @@ function worktreeRequest<T>(
 }
 
 export function getWorktreeAvailability(req: WorktreePreflightRequest) {
-  return worktreeRequest<WorktreeAvailability>("worktree_availability", "availability", req);
+  return worktreeRequest<WorktreeAvailability>(
+    "worktree_availability",
+    "availability",
+    req,
+  );
 }
 
 export function preflightWorktree(req: WorktreePreflightRequest) {
-  return worktreeRequest<WorktreePreflightResponse>("preflight_worktree", "preflight", req);
+  return worktreeRequest<WorktreePreflightResponse>(
+    "preflight_worktree",
+    "preflight",
+    req,
+  );
 }
 
 export function landWorktree(req: WorktreeLandRequest) {
@@ -745,10 +579,16 @@ export function landWorktree(req: WorktreeLandRequest) {
 }
 
 export function discardWorktree(req: WorktreeDiscardRequest) {
-  return worktreeRequest<WorktreeLandStatus>("discard_worktree", "discard", req);
+  return worktreeRequest<WorktreeLandStatus>(
+    "discard_worktree",
+    "discard",
+    req,
+  );
 }
 
-export function subscribeEvents(onEvent: (event: HubEvent) => void): () => void {
+export function subscribeEvents(
+  onEvent: (event: HubEvent) => void,
+): () => void {
   if (isTauri()) {
     let active = true;
     let unlisten: UnlistenFn | null = null;
@@ -877,7 +717,9 @@ export async function listOrchestrationRuns(): Promise<OrchestrationRun[]> {
   return httpRequest<OrchestrationRun[]>("/api/orchestration/runs");
 }
 
-export async function getOrchestrationRun(runId: string): Promise<OrchestrationRun> {
+export async function getOrchestrationRun(
+  runId: string,
+): Promise<OrchestrationRun> {
   if (isTauri()) {
     return invoke<OrchestrationRun>("get_orchestration_run", { runId });
   }
@@ -961,89 +803,13 @@ export async function runAdversarialVerify(
   });
 }
 
-export async function listTasteRules(): Promise<TasteRule[]> {
-  if (isTauri()) {
-    return invoke<TasteRule[]>("list_taste_rules");
-  }
-  return httpRequest<TasteRule[]>("/api/taste/rules");
-}
-
-export async function compileTasteRules(
-  minOccurrences?: number,
-): Promise<TasteCompileReport> {
-  if (isTauri()) {
-    return invoke<TasteCompileReport>("compile_taste_rules", {
-      minOccurrences: minOccurrences ?? null,
-    });
-  }
-  return httpRequest<TasteCompileReport>("/api/taste/compile", {
-    method: "POST",
-    body: JSON.stringify({ min_occurrences: minOccurrences }),
-  });
-}
-
-export async function decideTasteRule(
-  id: string,
-  req: TasteRuleDecisionRequest,
-): Promise<TasteRule> {
-  if (isTauri()) {
-    return invoke<TasteRule>("decide_taste_rule", { id, req });
-  }
-  return httpRequest<TasteRule>(
-    `/api/taste/rules/${encodeURIComponent(id)}/decision`,
-    {
-      method: "POST",
-      body: JSON.stringify(req),
-    },
-  );
-}
-
-export async function recordTasteSignal(
-  req: RecordTasteSignalRequest,
-): Promise<TasteSignal> {
-  if (isTauri()) {
-    return invoke<TasteSignal>("record_taste_signal", { req });
-  }
-  return httpRequest<TasteSignal>("/api/taste/signals", {
-    method: "POST",
-    body: JSON.stringify(req),
-  });
-}
-
-export async function listSpeculativeInbox(): Promise<SpeculativeItem[]> {
-  if (isTauri()) {
-    return invoke<SpeculativeItem[]>("list_speculative_inbox");
-  }
-  return httpRequest<SpeculativeItem[]>("/api/speculative/inbox");
-}
-
-export async function triggerSpeculative(
-  req: TriggerSpeculativeRequest,
-): Promise<SpeculativeItem | null> {
-  if (isTauri()) {
-    return invoke<SpeculativeItem | null>("trigger_speculative", { req });
-  }
-  return httpRequest<SpeculativeItem | null>("/api/speculative/trigger", {
-    method: "POST",
-    body: JSON.stringify(req),
-  });
-}
-
-export async function discardSpeculativeItem(id: string): Promise<boolean> {
-  if (isTauri()) {
-    return invoke<boolean>("discard_speculative_item", { id });
-  }
-  return httpRequest<boolean>(
-    `/api/speculative/${encodeURIComponent(id)}/discard`,
-    { method: "POST" },
-  );
-}
-
-export async function getSemanticGraph(params: {
-  scope?: string;
-  level?: SemanticLevel;
-  focus?: string;
-} = {}): Promise<SemanticGraph | null> {
+export async function getSemanticGraph(
+  params: {
+    scope?: string;
+    level?: SemanticLevel;
+    focus?: string;
+  } = {},
+): Promise<SemanticGraph | null> {
   if (isTauri()) {
     return invoke<SemanticGraph | null>("get_semantic_graph", {
       scope: params.scope ?? null,
@@ -1065,12 +831,14 @@ export async function getSemanticGraph(params: {
   }
 }
 
-export async function buildSemanticGraph(req: {
-  scope?: string;
-  node_ids?: string[];
-  summarize?: boolean;
-  force?: boolean;
-} = {}): Promise<SemanticGraph> {
+export async function buildSemanticGraph(
+  req: {
+    scope?: string;
+    node_ids?: string[];
+    summarize?: boolean;
+    force?: boolean;
+  } = {},
+): Promise<SemanticGraph> {
   if (isTauri()) {
     return invoke<SemanticGraph>("build_semantic_graph", { req });
   }
@@ -1092,11 +860,4 @@ export async function expandSemanticNode(
     method: "POST",
     body: JSON.stringify(req),
   });
-}
-
-export async function getCostSavings(): Promise<CostSavingsReport> {
-  if (isTauri()) {
-    return invoke<CostSavingsReport>("get_cost_savings");
-  }
-  return httpRequest<CostSavingsReport>("/api/cost-savings");
 }

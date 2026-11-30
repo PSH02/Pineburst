@@ -1,15 +1,10 @@
 import {
-  Fragment,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type FormEvent,
-  type KeyboardEvent,
-  type ReactNode,
-} from "react";
-import {
+  BookMarked,
+  Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
+  CornerDownRight,
   FileCode2,
   GitBranch,
   Loader2,
@@ -20,6 +15,16 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "../i18n";
 import type { JumpToLocationParams } from "../store/useHubStore";
 import type {
@@ -29,7 +34,11 @@ import type {
   WorkerView,
 } from "../types/pineburst";
 import { copyToClipboardForAgent, formatQaForAgent } from "../utils/agentCopy";
-import { FruitAvatar, PineappleMascot, type FruitExpression } from "./FruitIcons";
+import {
+  FruitAvatar,
+  PineappleMascot,
+  type FruitExpression,
+} from "./FruitIcons";
 
 interface AskPanelProps {
   qaHistory: QaEntry[];
@@ -41,14 +50,41 @@ interface AskPanelProps {
   onPinQa: (id: string, pinned: boolean) => Promise<unknown> | void;
   onDeleteQa: (id: string) => Promise<unknown> | void;
   onJumpToLocation: (params: JumpToLocationParams) => void;
+  onSaveAsResearch?: (qa: QaEntry) => Promise<void>;
+}
+
+const MODE_GUIDANCE = {
+  how: "Explain the execution flow step by step, with file and line references.",
+  why: "Explain the design intent, alternatives, and tradeoffs grounded in the code.",
+  teach:
+    "Teach the core changes in this diff, their effects, and the evidence that verifies them.",
+};
+
+export function displayQuestion(question: string): string {
+  const guidance = Object.values(MODE_GUIDANCE).find((prefix) =>
+    question.startsWith(prefix + "\n\n"),
+  );
+  const body = guidance ? question.slice(guidance.length).trim() : question;
+  return body.startsWith("[Follow-up context]")
+    ? body
+        .slice(
+          body.lastIndexOf("Follow-up question:") +
+            "Follow-up question:".length,
+        )
+        .trim()
+    : body;
+}
+
+export interface AnswerPathRef {
+  label: string;
+  path: string;
+  start_line: number;
+  end_line: number;
 }
 
 function pickDefaultAskWorker(workers: WorkerView[]): WorkerView | null {
   const ready = workers.filter(
-    (w) =>
-      w.enabled &&
-      w.status !== "disabled" &&
-      w.status !== "exhausted",
+    (w) => w.enabled && w.status !== "disabled" && w.status !== "exhausted",
   );
   if (ready.length === 0) return null;
   return (
@@ -91,6 +127,30 @@ function qaStatusToExpression(status: QaEntry["status"]): FruitExpression {
 
 const PATH_REF_RE =
   /@((?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+|[a-zA-Z0-9_-]+\.[a-zA-Z0-9]+)(?::(\d+)(?:-(\d+))?)?/g;
+
+export function extractAnswerPathRefs(answer: string): AnswerPathRef[] {
+  const refs: AnswerPathRef[] = [];
+  const seen = new Set<string>();
+  const re = new RegExp(PATH_REF_RE.source, "g");
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(answer)) !== null) {
+    const filePath = match[1];
+    const startLine = match[2] ? Math.max(1, Number(match[2])) : 1;
+    const endLine = match[3]
+      ? Math.max(startLine, Number(match[3]))
+      : startLine;
+    const key = `${filePath}:${startLine}-${endLine}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    refs.push({
+      label: match[0],
+      path: filePath,
+      start_line: startLine,
+      end_line: endLine,
+    });
+  }
+  return refs;
+}
 
 const INLINE_TOKEN_RE =
   /(`[^`]+`|\*\*[^*]+\*\*|@(?:(?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+|[a-zA-Z0-9_-]+\.[a-zA-Z0-9]+)(?::\d+(?:-\d+)?)?)/g;
@@ -168,8 +228,7 @@ function renderMarkdownAnswer(
       const inner = segment.slice(3, -3);
       const newlineIdx = inner.indexOf("\n");
       const lang = newlineIdx >= 0 ? inner.slice(0, newlineIdx).trim() : "";
-      const code =
-        newlineIdx >= 0 ? inner.slice(newlineIdx + 1) : inner;
+      const code = newlineIdx >= 0 ? inner.slice(newlineIdx + 1) : inner;
       return (
         <pre
           key={`code-${segIdx}`}
@@ -251,6 +310,7 @@ export function AskPanel({
   onPinQa,
   onDeleteQa,
   onJumpToLocation,
+  onSaveAsResearch,
 }: AskPanelProps) {
   const { t, locale } = useTranslation();
   const [question, setQuestion] = useState("");
@@ -260,8 +320,22 @@ export function AskPanel({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
+  const [mode, setMode] = useState<"how" | "why" | "teach">("how");
+  const [followUpTarget, setFollowUpTarget] = useState<QaEntry | null>(null);
+  const [stepIndexByQaId, setStepIndexByQaId] = useState<
+    Record<string, number>
+  >({});
+  const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
+  const [savedNoteIds, setSavedNoteIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (askContext?.mode) setMode(askContext.mode);
+    if (askContext?.prompt) setQuestion(askContext.prompt);
+  }, [askContext]);
 
   const defaultWorker = useMemo(() => pickDefaultAskWorker(workers), [workers]);
 
@@ -315,13 +389,30 @@ export function AskPanel({
     setSubmitting(true);
     setSubmitError(null);
     try {
+      let finalQuestion = trimmed;
+      if (followUpTarget) {
+        const trimmedAnswer =
+          followUpTarget.answer.length > 1200
+            ? `${followUpTarget.answer.slice(0, 1200)}…`
+            : followUpTarget.answer;
+        finalQuestion = [
+          "[Follow-up context]",
+          `Previous question: ${displayQuestion(followUpTarget.question)}`,
+          trimmedAnswer ? `Previous answer:\n${trimmedAnswer}` : "",
+          "",
+          `Follow-up question: ${trimmed}`,
+        ]
+          .filter(Boolean)
+          .join("\n");
+      }
       await onAsk({
-        question: trimmed,
+        question: `${MODE_GUIDANCE[mode]}\n\n${finalQuestion}`,
         worker_id: effectiveWorkerId,
-        context: askContext ?? null,
+        context: followUpTarget?.context ?? askContext ?? null,
         language: locale,
       });
       setQuestion("");
+      setFollowUpTarget(null);
     } catch (err: unknown) {
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -420,6 +511,45 @@ export function AskPanel({
           </div>
         )}
 
+        {/* Removable Follow-up Target Chip */}
+        {followUpTarget && (
+          <div className="flex items-center justify-between gap-1.5 rounded-lg border border-[var(--pb-accent)]/35 bg-[var(--pb-accent-soft)] px-2 py-1 text-[10.5px] text-[var(--pb-accent)]">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <CornerDownRight className="h-3 w-3 shrink-0" />
+              <span className="truncate font-medium">
+                {t("ask.replyingTo", {
+                  summary:
+                    displayQuestion(followUpTarget.question).length > 48
+                      ? `${displayQuestion(followUpTarget.question).slice(0, 48)}…`
+                      : displayQuestion(followUpTarget.question),
+                })}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setFollowUpTarget(null)}
+              aria-label={t("common.close")}
+              className="shrink-0 rounded p-0.5 text-[var(--pb-accent)]/80 transition-colors hover:bg-[var(--pb-accent)]/15 hover:text-[var(--pb-accent)]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
+        <div className="flex gap-1" role="group" aria-label="Question mode">
+          {(["how", "why", "teach"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              title={t(`refactor.${m}`)}
+              aria-pressed={mode === m}
+              onClick={() => setMode(m)}
+              className={`rounded-md px-2 py-1 text-[11px] ${mode === m ? "bg-[var(--pb-accent-soft)] text-[var(--pb-accent)]" : "text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)]"}`}
+            >
+              {m[0].toUpperCase() + m.slice(1)}
+            </button>
+          ))}
+        </div>
         {/* Question Form */}
         <form onSubmit={handleSubmit} className="space-y-1.5">
           <div className="flex items-end gap-1.5">
@@ -512,6 +642,31 @@ export function AskPanel({
             const responderName = qa.responder_name?.trim() || qa.responder;
             const expression = qaStatusToExpression(qa.status);
             const isBusy = busyEntryId === qa.id;
+            const answerRefs = qa.answer
+              ? extractAnswerPathRefs(qa.answer)
+              : [];
+            const rawStepIdx = stepIndexByQaId[qa.id] ?? 0;
+            const currentStepIdx =
+              answerRefs.length > 0
+                ? Math.min(Math.max(0, rawStepIdx), answerRefs.length - 1)
+                : 0;
+            const currentRef = answerRefs[currentStepIdx] ?? null;
+            const isSavedNote = savedNoteIds.has(qa.id);
+            const isSavingNote = savingNoteId === qa.id;
+
+            const jumpToStep = (nextIdx: number) => {
+              if (answerRefs.length === 0) return;
+              const wrapped =
+                ((nextIdx % answerRefs.length) + answerRefs.length) %
+                answerRefs.length;
+              setStepIndexByQaId((prev) => ({ ...prev, [qa.id]: wrapped }));
+              const ref = answerRefs[wrapped];
+              onJumpToLocation({
+                path: ref.path,
+                start_line: ref.start_line,
+                end_line: ref.end_line,
+              });
+            };
 
             return (
               <article
@@ -550,7 +705,7 @@ export function AskPanel({
                 </div>
 
                 <p className="pl-[24px] text-[12px] font-medium leading-snug text-[var(--pb-text)]">
-                  {qa.question}
+                  {displayQuestion(qa.question)}
                 </p>
 
                 {qa.context && (
@@ -587,6 +742,42 @@ export function AskPanel({
                   </p>
                 )}
 
+                {answerRefs.length >= 2 && currentRef && (
+                  <div className="pl-[24px]">
+                    <div className="flex items-center gap-1 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-elevated)] px-1.5 py-1 text-[10.5px]">
+                      <button
+                        type="button"
+                        onClick={() => jumpToStep(currentStepIdx - 1)}
+                        title={t("ask.stepPrev")}
+                        aria-label={t("ask.stepPrev")}
+                        className="rounded p-0.5 text-[var(--pb-text-muted)] transition-colors hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95"
+                      >
+                        <ChevronLeft className="h-3 w-3" />
+                      </button>
+                      <span className="shrink-0 rounded bg-[var(--pb-accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-[var(--pb-accent)]">
+                        {currentStepIdx + 1} / {answerRefs.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => jumpToStep(currentStepIdx)}
+                        title={`${currentRef.path}:${currentRef.start_line}${currentRef.end_line > currentRef.start_line ? `-${currentRef.end_line}` : ""}`}
+                        className="min-w-0 flex-1 truncate text-left font-mono text-[10.5px] text-[var(--pb-text)] hover:text-[var(--pb-accent)] hover:underline"
+                      >
+                        {currentRef.label}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => jumpToStep(currentStepIdx + 1)}
+                        title={t("ask.stepNext")}
+                        aria-label={t("ask.stepNext")}
+                        className="rounded p-0.5 text-[var(--pb-text-muted)] transition-colors hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95"
+                      >
+                        <ChevronRight className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-1 pt-0.5 pl-[24px]">
                   <button
                     type="button"
@@ -612,7 +803,7 @@ export function AskPanel({
                     onClick={() => {
                       const target = qa.context
                         ? formatContextRef(qa.context)
-                        : qa.question.slice(0, 32);
+                        : displayQuestion(qa.question).slice(0, 32);
                       void copyToClipboardForAgent(
                         formatQaForAgent(qa),
                         target,
@@ -624,6 +815,62 @@ export function AskPanel({
                     <Copy className="h-2.5 w-2.5" />
                     <span>{t("copy.forAgent")}</span>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFollowUpTarget(qa);
+                      requestAnimationFrame(() => inputRef.current?.focus());
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-transform active:scale-95 ${
+                      followUpTarget?.id === qa.id
+                        ? "border-[var(--pb-accent)]/35 bg-[var(--pb-accent-soft)] text-[var(--pb-accent)]"
+                        : "border-[var(--pb-border)] bg-[var(--pb-subtle)] text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                    }`}
+                  >
+                    <CornerDownRight className="h-2.5 w-2.5" />
+                    <span>{t("ask.followUp")}</span>
+                  </button>
+
+                  {onSaveAsResearch && qa.status === "done" && (
+                    <button
+                      type="button"
+                      disabled={isSavingNote || isSavedNote}
+                      onClick={() => {
+                        setSavingNoteId(qa.id);
+                        void onSaveAsResearch(qa)
+                          .then(() => {
+                            setSavedNoteIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(qa.id);
+                              return next;
+                            });
+                          })
+                          .catch((err: unknown) => {
+                            setSubmitError(
+                              err instanceof Error ? err.message : String(err),
+                            );
+                          })
+                          .finally(() => setSavingNoteId(null));
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-transform active:scale-95 disabled:cursor-default ${
+                        isSavedNote
+                          ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                          : "border-[var(--pb-border)] bg-[var(--pb-subtle)] text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                      }`}
+                    >
+                      {isSavingNote ? (
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      ) : isSavedNote ? (
+                        <Check className="h-2.5 w-2.5" />
+                      ) : (
+                        <BookMarked className="h-2.5 w-2.5" />
+                      )}
+                      <span>
+                        {isSavedNote ? t("ask.savedNote") : t("ask.saveNote")}
+                      </span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
