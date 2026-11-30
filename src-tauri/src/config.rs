@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::models::{
-    BurstWidget, BurstWidgetKind, LspServerConfig, PineburstConfig, ProjectRegistry,
+    BurstWidget, BurstWidgetKind, LspServerConfig, ModelPreset, PineburstConfig, ProjectRegistry,
     VerificationLever,
 };
 use crate::state::HubState;
@@ -188,6 +188,72 @@ pub fn save_project_registry(registry: &ProjectRegistry) -> Result<(), String> {
     let path = projects_registry_path()
         .ok_or_else(|| "unable to determine home directory for projects.json".to_string())?;
     save_project_registry_to(&path, registry)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ModelRegistryFile {
+    #[serde(default)]
+    pub models: Vec<ModelPreset>,
+}
+
+pub fn models_registry_path() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("PINEBURST_MODELS_FILE") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".pineburst").join("models.json"))
+}
+
+pub fn load_models_registry_from(path: &Path) -> Vec<ModelPreset> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<ModelRegistryFile>(&raw) {
+            Ok(reg) => reg.models,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to parse models.json; using an empty model registry"
+                );
+                Vec::new()
+            }
+        },
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn save_models_registry_to(path: &Path, models: &[ModelPreset]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid models registry path: {}", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    let registry = ModelRegistryFile {
+        models: models.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&registry).map_err(|e| e.to_string())?;
+    let tmp_path = parent.join(format!("models.json.tmp.{}", Uuid::new_v4()));
+    std::fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+pub fn load_global_models() -> Vec<ModelPreset> {
+    match models_registry_path() {
+        Some(path) => load_models_registry_from(&path),
+        None => Vec::new(),
+    }
+}
+
+pub fn save_global_models(models: &[ModelPreset]) -> Result<(), String> {
+    let path = models_registry_path()
+        .ok_or_else(|| "unable to determine home directory for models.json".to_string())?;
+    save_models_registry_to(&path, models)
 }
 
 pub fn lsp_override(config: &PineburstConfig, language: &str) -> Option<LspServerConfig> {

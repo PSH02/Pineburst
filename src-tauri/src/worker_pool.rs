@@ -16,12 +16,12 @@ use crate::config;
 use crate::models::{
     AdversarialFinding, AdversarialGateResult, AdversarialVerifyRequest, AvailableWorkerInfo,
     BoardMessage, BurstComponent, DecisionCardRequest, DecisionSeverity, DiffStat,
-    DispatchWorkerRequest, DispatchWorkerResponse, HubEvent, RaceCandidateScore,
-    RaceDispatchRequest, RaceSelectWinnerRequest, RaceSession, RaceSessionStatus,
-    RerunVerifyRequest, RunLeverRequest, RunLeverResponse, StreamChunk, StreamRun, StreamSource,
-    StreamStatus, WorkerConfig, WorkerJob, WorkerJobStatus, WorkerPoolSnapshot, WorkerRunnerConfig,
-    WorkerStatus, WorkerTestResult, WorkerTier, WorkerView, WorktreeDiscardRequest,
-    WorktreeLandMode, WorktreeLandRequest,
+    DispatchWorkerRequest, DispatchWorkerResponse, HubEvent, ModelPreset, ModelSource, ModelView,
+    RaceCandidateScore, RaceDispatchRequest, RaceSelectWinnerRequest, RaceSession,
+    RaceSessionStatus, RerunVerifyRequest, RunLeverRequest, RunLeverResponse, StreamChunk,
+    StreamRun, StreamSource, StreamStatus, WorkerConfig, WorkerJob, WorkerJobStatus, WorkerOrigin,
+    WorkerPoolSnapshot, WorkerRunnerConfig, WorkerStatus, WorkerTestResult, WorkerTier, WorkerView,
+    WorktreeDiscardRequest, WorktreeLandMode, WorktreeLandRequest,
 };
 use crate::state::HubState;
 
@@ -104,11 +104,129 @@ pub fn estimate_tier_cost_usd(tier: WorkerTier) -> f64 {
     }
 }
 
+/// Merge the global model registry with the workspace-local overrides.
+/// A workspace model with the same id replaces the global one.
+pub fn merged_models(pool: &crate::models::WorkerPoolConfig) -> Vec<ModelView> {
+    merge_model_views(config::load_global_models(), &pool.models)
+}
+
+pub(crate) fn merge_model_views(
+    global: Vec<ModelPreset>,
+    workspace: &[ModelPreset],
+) -> Vec<ModelView> {
+    let mut merged: std::collections::BTreeMap<String, ModelView> =
+        std::collections::BTreeMap::new();
+
+    for preset in global {
+        if merged.contains_key(&preset.id) {
+            tracing::warn!(model_id = %preset.id, "duplicate global model id; keeping the first entry");
+            continue;
+        }
+        merged.insert(
+            preset.id.clone(),
+            ModelView {
+                preset,
+                source: ModelSource::Global,
+            },
+        );
+    }
+
+    for preset in workspace {
+        if merged
+            .get(&preset.id)
+            .is_some_and(|existing| existing.source == ModelSource::Workspace)
+        {
+            tracing::warn!(model_id = %preset.id, "duplicate workspace model id; keeping the first entry");
+            continue;
+        }
+        merged.insert(
+            preset.id.clone(),
+            ModelView {
+                preset: preset.clone(),
+                source: ModelSource::Workspace,
+            },
+        );
+    }
+
+    merged.into_values().collect()
+}
+
+pub(crate) struct ResolvedWorker {
+    pub runner: WorkerRunnerConfig,
+    pub model_id: Option<String>,
+    pub tier: WorkerTier,
+    pub model_family: Option<String>,
+    pub verify_cmd: Option<String>,
+    pub max_verify_retries: u32,
+    pub model_enabled: bool,
+}
+
+pub(crate) fn resolve_worker_config(
+    cfg: &WorkerConfig,
+    models: &[ModelView],
+) -> Result<ResolvedWorker, String> {
+    let model_id = cfg
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+
+    match (model_id, cfg.runner.as_ref()) {
+        (Some(id), Some(_)) => Err(format!(
+            "worker '{}' sets both model_id '{}' and an inline runner",
+            cfg.id, id
+        )),
+        (Some(id), None) => {
+            let model = models
+                .iter()
+                .find(|m| m.preset.id == id)
+                .ok_or_else(|| {
+                    format!("worker '{}' references unknown model '{}'", cfg.id, id)
+                })?;
+            Ok(ResolvedWorker {
+                runner: model.preset.runner.clone(),
+                model_id: Some(id.to_string()),
+                tier: cfg.tier.unwrap_or(model.preset.default_tier),
+                model_family: cfg
+                    .model_family
+                    .clone()
+                    .or_else(|| model.preset.model_family.clone()),
+                verify_cmd: cfg
+                    .verify_cmd
+                    .clone()
+                    .or_else(|| model.preset.verify_cmd.clone()),
+                max_verify_retries: if cfg.max_verify_retries > 0 {
+                    cfg.max_verify_retries
+                } else {
+                    model.preset.max_verify_retries
+                },
+                model_enabled: model.preset.enabled,
+            })
+        }
+        (None, Some(runner)) => Ok(ResolvedWorker {
+            runner: runner.clone(),
+            model_id: None,
+            tier: cfg.tier.unwrap_or_default(),
+            model_family: cfg.model_family.clone(),
+            verify_cmd: cfg.verify_cmd.clone(),
+            max_verify_retries: cfg.max_verify_retries,
+            model_enabled: true,
+        }),
+        (None, None) => Err(format!(
+            "worker '{}' needs either model_id or an inline runner",
+            cfg.id
+        )),
+    }
+}
+
 pub fn build_worker_view(
     cfg: &WorkerConfig,
+    models: &[ModelView],
     pool_enabled: bool,
     existing: Option<&WorkerView>,
-) -> WorkerView {
+) -> Result<WorkerView, String> {
+    let resolved = resolve_worker_config(cfg, models)?;
+
     let avatar = cfg
         .fruit_icon
         .as_deref()
@@ -117,7 +235,7 @@ pub fn build_worker_view(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| HubState::avatar_for_agent(&cfg.id));
 
-    let status = if !pool_enabled || !cfg.enabled {
+    let status = if !pool_enabled || !cfg.enabled || !resolved.model_enabled {
         match existing.map(|e| e.status) {
             Some(WorkerStatus::Running) => WorkerStatus::Running,
             Some(WorkerStatus::Verifying) => WorkerStatus::Verifying,
@@ -132,9 +250,10 @@ pub fn build_worker_view(
         }
     };
 
-    let inferred_family = infer_model_family(cfg.model_family.as_deref(), &cfg.id, &cfg.runner);
+    let inferred_family =
+        infer_model_family(resolved.model_family.as_deref(), &cfg.id, &resolved.runner);
 
-    WorkerView {
+    Ok(WorkerView {
         id: cfg.id.clone(),
         display_name: cfg.display_name.clone(),
         role: cfg.role.clone(),
@@ -142,12 +261,12 @@ pub fn build_worker_view(
         enabled: cfg.enabled,
         auto_worktree: cfg.auto_worktree,
         fallback_worker_id: cfg.fallback_worker_id.clone(),
-        tier: cfg.tier,
+        tier: resolved.tier,
         model_family: Some(inferred_family),
-        verify_cmd: cfg.verify_cmd.clone(),
-        max_verify_retries: cfg.max_verify_retries,
+        verify_cmd: resolved.verify_cmd,
+        max_verify_retries: resolved.max_verify_retries,
         max_diff_lines: cfg.max_diff_lines,
-        runner: cfg.runner.clone(),
+        runner: resolved.runner,
         status,
         color: HubState::color_for_agent(&cfg.id),
         avatar,
@@ -156,7 +275,10 @@ pub fn build_worker_view(
         last_run_at: existing.and_then(|e| e.last_run_at),
         last_stream_id: existing.and_then(|e| e.last_stream_id.clone()),
         total_runs: existing.map_or(0, |e| e.total_runs),
-    }
+        origin: WorkerOrigin::Configured,
+        model_id: resolved.model_id,
+        expires_at: None,
+    })
 }
 
 pub fn sync_workers_from_config(state: &HubState) {
@@ -166,6 +288,8 @@ pub fn sync_workers_from_config(state: &HubState) {
         .expect("config lock poisoned")
         .worker_pool
         .clone();
+    let models = merged_models(&pool_cfg);
+    *state.models.write().expect("models lock poisoned") = models.clone();
 
     *state
         .worker_pool_enabled
@@ -173,12 +297,20 @@ pub fn sync_workers_from_config(state: &HubState) {
         .expect("worker_pool_enabled lock poisoned") = pool_cfg.enabled;
 
     let configured_ids: HashSet<String> = pool_cfg.workers.iter().map(|w| w.id.clone()).collect();
-    state.workers.retain(|id, _| configured_ids.contains(id));
+    state
+        .workers
+        .retain(|id, worker| worker.origin == WorkerOrigin::Configured && configured_ids.contains(id));
 
     for cfg in &pool_cfg.workers {
         let existing = state.workers.get(&cfg.id).map(|e| e.value().clone());
-        let view = build_worker_view(cfg, pool_cfg.enabled, existing.as_ref());
-        state.workers.insert(cfg.id.clone(), view);
+        match build_worker_view(cfg, &models, pool_cfg.enabled, existing.as_ref()) {
+            Ok(view) => {
+                state.workers.insert(cfg.id.clone(), view);
+            }
+            Err(err) => {
+                tracing::warn!(worker_id = %cfg.id, error = %err, "skipping invalid worker configuration");
+            }
+        }
     }
 
     state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
@@ -277,6 +409,15 @@ pub fn register_worker(state: &HubState, mut cfg: WorkerConfig) -> Result<Worker
             *vc = trimmed;
         }
     }
+    if cfg
+        .fallback_worker_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("ephemeral:"))
+    {
+        return Err("fallback_worker_id cannot reference an ephemeral worker".to_string());
+    }
+    let models = merged_models(&full_cfg.worker_pool);
+    resolve_worker_config(&cfg, &models)?;
 
     if let Some(existing) = full_cfg
         .worker_pool
@@ -2193,6 +2334,8 @@ fn start_worker_job(
         land_status: None,
         job_id: job_id.clone(),
         worker_id: worker.id.clone(),
+        model_id: worker.model_id.clone(),
+        worker_display_name: Some(worker.display_name.clone()),
         requested_by: req.requested_by.clone(),
         delegated_from,
         task: req.task.clone(),
@@ -2751,6 +2894,8 @@ async fn dispatch_worker_inner(
         return Ok(DispatchWorkerResponse {
             status: "disabled".to_string(),
             worker_id: req.worker_id,
+            model_id: None,
+            ephemeral: false,
             job_id: None,
             stream_run_id: None,
             delegated_to: None,
@@ -2839,6 +2984,8 @@ async fn dispatch_worker_inner(
             return Ok(DispatchWorkerResponse {
                 status: status_str.to_string(),
                 worker_id: req.worker_id,
+                model_id: None,
+                ephemeral: false,
                 job_id: None,
                 stream_run_id: None,
                 delegated_to: None,
@@ -3126,6 +3273,8 @@ async fn dispatch_worker_inner(
                                 break DispatchWorkerResponse {
                                     status: "exhausted".to_string(),
                                     worker_id: bg_req.worker_id.clone(),
+                                    model_id: None,
+                                    ephemeral: false,
                                     job_id: Some(current_job.job_id.clone()),
                                     stream_run_id: Some(current_stream_id.clone()),
                                     delegated_to: current_delegated_to.clone(),
@@ -3186,6 +3335,8 @@ async fn dispatch_worker_inner(
                     break DispatchWorkerResponse {
                         status: "exhausted".to_string(),
                         worker_id: bg_req.worker_id.clone(),
+                        model_id: None,
+                        ephemeral: false,
                         job_id: Some(current_job.job_id.clone()),
                         stream_run_id: Some(current_stream_id.clone()),
                         delegated_to: current_delegated_to.clone(),
@@ -3341,6 +3492,8 @@ async fn dispatch_worker_inner(
             break DispatchWorkerResponse {
                 status: status_tag.to_string(),
                 worker_id: bg_req.worker_id.clone(),
+                model_id: None,
+                ephemeral: false,
                 job_id: Some(current_job.job_id.clone()),
                 stream_run_id: Some(current_stream_id.clone()),
                 delegated_to: current_delegated_to.clone(),
@@ -3367,6 +3520,8 @@ async fn dispatch_worker_inner(
         Ok(DispatchWorkerResponse {
             status: "running".to_string(),
             worker_id: req.worker_id,
+            model_id: None,
+            ephemeral: false,
             job_id: Some(first_job_id),
             stream_run_id: Some(first_stream_id_ret),
             delegated_to: initial_delegated_to,
@@ -3460,6 +3615,8 @@ pub async fn rerun_worker_verify(
             land_status: None,
             job_id: Uuid::new_v4().to_string(),
             worker_id: worker.id.clone(),
+            model_id: worker.model_id.clone(),
+            worker_display_name: Some(worker.display_name.clone()),
             requested_by: None,
             delegated_from: None,
             task: format!("Manual verification: {effective_verify_cmd}"),
@@ -3935,6 +4092,8 @@ pub fn dispatch_board_mentions(state: Arc<HubState>, msg: &BoardMessage) {
         let st = state.clone();
         let req = DispatchWorkerRequest {
             worker_id: worker_id.clone(),
+            model_id: None,
+            keep_worktree: None,
             task: msg.content.clone(),
             related_path: msg.related_path.clone(),
             wait_for_result: Some(false),
@@ -4419,6 +4578,8 @@ pub async fn run_adversarial_gate(
                 state.clone(),
                 DispatchWorkerRequest {
                     worker_id: builder_worker_id.clone(),
+                    model_id: None,
+                    keep_worktree: None,
                     task: fix_task,
                     related_path: existing_job.as_ref().and_then(|j| j.related_path.clone()),
                     wait_for_result: Some(true),
@@ -4657,6 +4818,8 @@ pub async fn dispatch_race(
                     st.clone(),
                     DispatchWorkerRequest {
                         worker_id: worker.id.clone(),
+                        model_id: None,
+                        keep_worktree: None,
                         task: g,
                         related_path: rel,
                         wait_for_result: Some(true),
@@ -4896,6 +5059,8 @@ pub async fn select_race_winner(
             state.clone(),
             DispatchWorkerRequest {
                 worker_id: winner.worker_id.clone(),
+                model_id: None,
+                keep_worktree: None,
                 task: prompt,
                 related_path: session.related_path.clone(),
                 wait_for_result: Some(true),
@@ -5097,6 +5262,8 @@ mod tests {
                 RaceDispatchRequest {
                     goal: "improve target".into(),
                     worker_ids: vec!["winner".into(), "loser".into()],
+                    model_ids: Vec::new(),
+                    keep_worktree: None,
                     related_path: Some("target.txt".into()),
                     verify_cmd: Some("grep -q base target.txt".into()),
                     run_adversarial: Some(false),
@@ -5196,16 +5363,17 @@ mod tests {
             enabled: true,
             auto_worktree: false,
             fallback_worker_id: None,
-            tier: WorkerTier::Standard,
+            tier: Some(WorkerTier::Standard),
             model_family: None,
             verify_cmd: None,
             max_verify_retries: 0,
             max_diff_lines: None,
-            runner: WorkerRunnerConfig::Cli {
+            model_id: None,
+            runner: Some(WorkerRunnerConfig::Cli {
                 command: cmd.to_string(),
                 args: args.into_iter().map(ToOwned::to_owned).collect(),
                 cwd: None,
-            },
+            }),
         }
     }
 
@@ -5271,6 +5439,8 @@ mod tests {
         let cfg = PineburstConfig {
             worker_pool: WorkerPoolConfig {
                 enabled: true,
+                models: Vec::new(),
+                ephemeral: Default::default(),
                 default_verify_cmd: None,
                 workers: vec![a, b],
             },
@@ -5302,6 +5472,8 @@ mod tests {
         let cfg = PineburstConfig {
             worker_pool: WorkerPoolConfig {
                 enabled: true,
+                models: Vec::new(),
+                ephemeral: Default::default(),
                 default_verify_cmd: None,
                 workers: vec![primary, backup],
             },
@@ -5313,6 +5485,8 @@ mod tests {
             state.clone(),
             DispatchWorkerRequest {
                 worker_id: "primary".to_string(),
+                model_id: None,
+                keep_worktree: None,
                 task: "check-lib".to_string(),
                 related_path: Some("src/lib.rs".to_string()),
                 wait_for_result: Some(true),
@@ -5405,17 +5579,18 @@ mod tests {
             enabled: true,
             auto_worktree: false,
             fallback_worker_id: Some("local-ollama".to_string()),
-            tier: WorkerTier::Heavy,
+            tier: Some(WorkerTier::Heavy),
             model_family: Some("openai".to_string()),
             verify_cmd: None,
             max_verify_retries: 0,
             max_diff_lines: None,
-            runner: WorkerRunnerConfig::OpenaiCompatible {
+            model_id: None,
+            runner: Some(WorkerRunnerConfig::OpenaiCompatible {
                 base_url: base_url.clone(),
                 model: "gpt-4o".to_string(),
                 api_key_env: None,
                 system_prompt: Some("Be concise.".to_string()),
-            },
+            }),
         };
         let local = WorkerConfig {
             id: "local-ollama".to_string(),
@@ -5425,22 +5600,25 @@ mod tests {
             enabled: true,
             auto_worktree: false,
             fallback_worker_id: None,
-            tier: WorkerTier::Fast,
+            tier: Some(WorkerTier::Fast),
             model_family: Some("local".to_string()),
             verify_cmd: None,
             max_verify_retries: 0,
             max_diff_lines: None,
-            runner: WorkerRunnerConfig::OpenaiCompatible {
+            model_id: None,
+            runner: Some(WorkerRunnerConfig::OpenaiCompatible {
                 base_url,
                 model: "qwen2.5-coder".to_string(),
                 api_key_env: None,
                 system_prompt: None,
-            },
+            }),
         };
 
         let cfg = PineburstConfig {
             worker_pool: WorkerPoolConfig {
                 enabled: true,
+                models: Vec::new(),
+                ephemeral: Default::default(),
                 default_verify_cmd: None,
                 workers: vec![paid, local],
             },
@@ -5452,6 +5630,8 @@ mod tests {
             state.clone(),
             DispatchWorkerRequest {
                 worker_id: "paid-api".to_string(),
+                model_id: None,
+                keep_worktree: None,
                 task: "Review code".to_string(),
                 related_path: None,
                 wait_for_result: Some(true),
@@ -5497,6 +5677,8 @@ mod tests {
         let cfg = PineburstConfig {
             worker_pool: WorkerPoolConfig {
                 enabled: true,
+                models: Vec::new(),
+                ephemeral: Default::default(),
                 default_verify_cmd: None,
                 workers: vec![off_worker, ready_worker],
             },
@@ -5508,6 +5690,8 @@ mod tests {
             state.clone(),
             DispatchWorkerRequest {
                 worker_id: "off".to_string(),
+                model_id: None,
+                keep_worktree: None,
                 task: "run check".to_string(),
                 related_path: Some("src/main.rs".to_string()),
                 wait_for_result: Some(false),
@@ -5529,6 +5713,8 @@ mod tests {
             state.clone(),
             DispatchWorkerRequest {
                 worker_id: "ready".to_string(),
+                model_id: None,
+                keep_worktree: None,
                 task: "run check".to_string(),
                 related_path: None,
                 wait_for_result: Some(false),
@@ -5559,6 +5745,8 @@ mod tests {
         let cfg = PineburstConfig {
             worker_pool: WorkerPoolConfig {
                 enabled: true,
+                models: Vec::new(),
+                ephemeral: Default::default(),
                 default_verify_cmd: None,
                 workers: vec![helper],
             },
@@ -5672,7 +5860,7 @@ case "$1" in
 esac
 "#;
         let mut worker = cli_worker("fixer", "sh", vec!["-c", script, "sh", "{{prompt}}"]);
-        worker.tier = WorkerTier::Heavy;
+        worker.tier = Some(WorkerTier::Heavy);
         worker.verify_cmd = Some("grep -q '^good$' target.txt".to_string());
         worker.max_verify_retries = 1;
         worker.max_diff_lines = Some(2);
@@ -5680,6 +5868,8 @@ esac
         let cfg = PineburstConfig {
             worker_pool: WorkerPoolConfig {
                 enabled: true,
+                models: Vec::new(),
+                ephemeral: Default::default(),
                 default_verify_cmd: None,
                 workers: vec![worker],
             },
@@ -5691,6 +5881,8 @@ esac
             state.clone(),
             DispatchWorkerRequest {
                 worker_id: "fixer".to_string(),
+                model_id: None,
+                keep_worktree: None,
                 task: "Update target.txt".to_string(),
                 related_path: Some("target.txt".to_string()),
                 wait_for_result: Some(true),
@@ -5881,22 +6073,118 @@ esac
         );
     }
 
+    fn model_view(
+        id: &str,
+        tier: WorkerTier,
+        family: &str,
+        enabled: bool,
+    ) -> ModelView {
+        ModelView {
+            preset: ModelPreset {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                runner: WorkerRunnerConfig::Cli {
+                    command: "echo".to_string(),
+                    args: vec!["model".to_string()],
+                    cwd: None,
+                },
+                default_tier: tier,
+                model_family: Some(family.to_string()),
+                verify_cmd: Some("cargo test".to_string()),
+                max_verify_retries: 2,
+                enabled,
+            },
+            source: ModelSource::Global,
+        }
+    }
+
+    fn model_worker(id: &str, model_id: &str) -> WorkerConfig {
+        WorkerConfig {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            role: "Reviewer".to_string(),
+            fruit_icon: None,
+            enabled: true,
+            auto_worktree: false,
+            fallback_worker_id: None,
+            tier: None,
+            model_family: None,
+            verify_cmd: None,
+            max_verify_retries: 0,
+            max_diff_lines: None,
+            model_id: Some(model_id.to_string()),
+            runner: None,
+        }
+    }
+
+    #[test]
+    fn model_presets_resolve_runner_tier_and_verify_defaults() {
+        let models = vec![model_view("deepseek-high", WorkerTier::Heavy, "deepseek", true)];
+        let resolved = resolve_worker_config(&model_worker("reviewer", "deepseek-high"), &models)
+            .expect("model worker resolves");
+        assert!(matches!(resolved.runner, WorkerRunnerConfig::Cli { .. }));
+        assert_eq!(resolved.tier, WorkerTier::Heavy);
+        assert_eq!(resolved.model_family.as_deref(), Some("deepseek"));
+        assert_eq!(resolved.verify_cmd.as_deref(), Some("cargo test"));
+        assert_eq!(resolved.max_verify_retries, 2);
+        assert!(resolved.model_enabled);
+    }
+
+    #[test]
+    fn disabled_model_keeps_profile_but_marks_view_disabled() {
+        let models = vec![model_view("deepseek-high", WorkerTier::Fast, "deepseek", false)];
+        let cfg = model_worker("reviewer", "deepseek-high");
+        let view = build_worker_view(&cfg, &models, true, None).expect("view builds");
+        assert_eq!(view.status, WorkerStatus::Disabled);
+        assert_eq!(view.model_id.as_deref(), Some("deepseek-high"));
+    }
+
+    #[test]
+    fn worker_config_rejects_both_model_and_runner_or_neither() {
+        let models = vec![model_view("deepseek-high", WorkerTier::Fast, "deepseek", true)];
+        let mut both = model_worker("both", "deepseek-high");
+        both.runner = Some(WorkerRunnerConfig::Cli {
+            command: "echo".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        });
+        assert!(resolve_worker_config(&both, &models).is_err());
+
+        let mut neither = model_worker("neither", "deepseek-high");
+        neither.model_id = None;
+        assert!(resolve_worker_config(&neither, &models).is_err());
+    }
+
+    #[test]
+    fn workspace_models_override_global_and_duplicate_ids_keep_first() {
+        let global = vec![
+            model_view("shared", WorkerTier::Fast, "global", true).preset,
+            model_view("shared", WorkerTier::Heavy, "duplicate", true).preset,
+        ];
+        let workspace = vec![model_view("shared", WorkerTier::Heavy, "workspace", true).preset];
+        let merged = merge_model_views(global, &workspace);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source, ModelSource::Workspace);
+        assert_eq!(merged[0].preset.model_family.as_deref(), Some("workspace"));
+        assert_eq!(merged[0].preset.default_tier, WorkerTier::Heavy);
+    }
+
     #[test]
     fn resolve_target_worker_supports_auto_tier_and_role_selectors() {
         let mut cfg = PineburstConfig::default();
         let mut fast_w = cli_worker("local-fast", "echo", vec!["ok"]);
-        fast_w.tier = WorkerTier::Fast;
+        fast_w.tier = Some(WorkerTier::Fast);
         fast_w.model_family = Some("local".to_string());
         let mut rev_w = cli_worker("codex-reviewer", "echo", vec!["BATTLE_TESTED"]);
         rev_w.role = "Code Reviewer".to_string();
-        rev_w.tier = WorkerTier::Standard;
+        rev_w.tier = Some(WorkerTier::Standard);
         rev_w.model_family = Some("openai".to_string());
         let mut heavy_w = cli_worker("claude-heavy", "echo", vec!["ok"]);
-        heavy_w.tier = WorkerTier::Heavy;
+        heavy_w.tier = Some(WorkerTier::Heavy);
         heavy_w.model_family = Some("anthropic".to_string());
         cfg.worker_pool.workers = vec![heavy_w, rev_w, fast_w];
 
-        let state = HubState::new(PathBuf::from("/tmp"), 0, cfg);
+        let state = HubState::new_with_registry_opts(PathBuf::from("/tmp"), 0, cfg, false);
 
         // Automatic dispatch stays on standard; retries never downgrade to fast
         let picked_standard =
@@ -5938,10 +6226,10 @@ esac
         cfg.adversarial_gate.min_diff_lines_to_trigger = 0;
         let mut w1 = cli_worker("builder-a", "echo", vec!["implemented A"]);
         w1.model_family = Some("anthropic".to_string());
-        w1.tier = WorkerTier::Standard;
+        w1.tier = Some(WorkerTier::Standard);
         let mut w2 = cli_worker("codex-reviewer", "echo", vec!["BATTLE_TESTED"]);
         w2.model_family = Some("openai".to_string());
-        w2.tier = WorkerTier::Fast;
+        w2.tier = Some(WorkerTier::Fast);
         cfg.worker_pool.workers = vec![w1, w2];
 
         let state = Arc::new(HubState::new_with_registry_opts(dir.clone(), 0, cfg, false));
@@ -5970,6 +6258,8 @@ esac
             RaceDispatchRequest {
                 goal: "Prototype v2 feature".to_string(),
                 worker_ids: vec![],
+                model_ids: Vec::new(),
+                keep_worktree: None,
                 related_path: Some("hello.txt".to_string()),
                 verify_cmd: Some("true".into()),
                 run_adversarial: Some(false),

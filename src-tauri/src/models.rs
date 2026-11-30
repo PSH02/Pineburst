@@ -304,6 +304,55 @@ pub enum WorkerTier {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelPreset {
+    pub id: String,
+    pub display_name: String,
+    pub runner: WorkerRunnerConfig,
+    #[serde(default)]
+    pub default_tier: WorkerTier,
+    #[serde(default)]
+    pub model_family: Option<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub max_verify_retries: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralPolicy {
+    #[serde(default = "default_ephemeral_ttl")]
+    pub ttl_secs: u64,
+    #[serde(default = "default_max_ephemeral")]
+    pub max_instances: usize,
+    #[serde(default = "default_max_per_model")]
+    pub max_per_model: usize,
+}
+
+fn default_ephemeral_ttl() -> u64 {
+    900
+}
+
+fn default_max_ephemeral() -> usize {
+    6
+}
+
+fn default_max_per_model() -> usize {
+    3
+}
+
+impl Default for EphemeralPolicy {
+    fn default() -> Self {
+        Self {
+            ttl_secs: default_ephemeral_ttl(),
+            max_instances: default_max_ephemeral(),
+            max_per_model: default_max_per_model(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerConfig {
     pub id: String,
     pub display_name: String,
@@ -317,8 +366,6 @@ pub struct WorkerConfig {
     #[serde(default)]
     pub fallback_worker_id: Option<String>,
     #[serde(default)]
-    pub tier: WorkerTier,
-    #[serde(default)]
     pub model_family: Option<String>,
     #[serde(default)]
     pub verify_cmd: Option<String>,
@@ -326,7 +373,12 @@ pub struct WorkerConfig {
     pub max_verify_retries: u32,
     #[serde(default)]
     pub max_diff_lines: Option<u32>,
-    pub runner: WorkerRunnerConfig,
+    #[serde(default)]
+    pub tier: Option<WorkerTier>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub runner: Option<WorkerRunnerConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +388,10 @@ pub struct WorkerPoolConfig {
     #[serde(default)]
     pub default_verify_cmd: Option<String>,
     #[serde(default)]
+    pub models: Vec<ModelPreset>,
+    #[serde(default)]
+    pub ephemeral: EphemeralPolicy,
+    #[serde(default)]
     pub workers: Vec<WorkerConfig>,
 }
 
@@ -344,6 +400,8 @@ impl Default for WorkerPoolConfig {
         Self {
             enabled: true,
             default_verify_cmd: None,
+            models: Vec::new(),
+            ephemeral: EphemeralPolicy::default(),
             workers: Vec::new(),
         }
     }
@@ -357,6 +415,14 @@ pub enum WorkerStatus {
     Verifying,
     Disabled,
     Exhausted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerOrigin {
+    #[default]
+    Configured,
+    Ephemeral,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +460,12 @@ pub struct WorkerView {
     pub last_stream_id: Option<String>,
     #[serde(default)]
     pub total_runs: u64,
+    #[serde(default)]
+    pub origin: WorkerOrigin,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -517,6 +589,10 @@ pub struct WorkerJob {
     pub job_id: String,
     pub worker_id: String,
     #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub worker_display_name: Option<String>,
+    #[serde(default)]
     pub requested_by: Option<String>,
     #[serde(default)]
     pub delegated_from: Option<String>,
@@ -567,12 +643,28 @@ pub struct WorkerJob {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    Global,
+    Workspace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelView {
+    #[serde(flatten)]
+    pub preset: ModelPreset,
+    pub source: ModelSource,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerPoolSnapshot {
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub default_verify_cmd: Option<String>,
+    #[serde(default)]
+    pub models: Vec<ModelView>,
     #[serde(default)]
     pub workers: Vec<WorkerView>,
     #[serde(default)]
@@ -584,6 +676,7 @@ impl Default for WorkerPoolSnapshot {
         Self {
             enabled: true,
             default_verify_cmd: None,
+            models: Vec::new(),
             workers: Vec::new(),
             jobs: Vec::new(),
         }
@@ -603,6 +696,10 @@ pub struct AvailableWorkerInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DispatchWorkerRequest {
     pub worker_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub keep_worktree: Option<bool>,
     pub task: String,
     #[serde(default)]
     pub related_path: Option<String>,
@@ -626,6 +723,10 @@ pub struct DispatchWorkerRequest {
 pub struct DispatchWorkerResponse {
     pub status: String,
     pub worker_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
     #[serde(default)]
     pub job_id: Option<String>,
     #[serde(default)]
@@ -2109,6 +2210,10 @@ pub struct RaceDispatchRequest {
     pub goal: String,
     #[serde(default)]
     pub worker_ids: Vec<String>,
+    #[serde(default)]
+    pub model_ids: Vec<String>,
+    #[serde(default)]
+    pub keep_worktree: Option<bool>,
     #[serde(default)]
     pub related_path: Option<String>,
     #[serde(default)]

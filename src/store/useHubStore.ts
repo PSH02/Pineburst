@@ -167,6 +167,7 @@ export interface HubStoreState {
 
 const DEFAULT_WORKER_POOL: WorkerPoolSnapshot = {
   enabled: true,
+  models: [],
   workers: [],
   jobs: [],
 };
@@ -436,6 +437,7 @@ function normalizeWorkerPool(
   return {
     enabled: pool.enabled,
     default_verify_cmd: pool.default_verify_cmd ?? null,
+    models: pool.models ?? [],
     workers: pool.workers,
     jobs: sortAndCapWorkerJobs(pool.jobs),
   };

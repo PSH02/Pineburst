@@ -699,16 +699,17 @@ mod tests {
             enabled: true,
             auto_worktree: true,
             fallback_worker_id: None,
-            tier,
+            tier: Some(tier),
             model_family: None,
             verify_cmd: Some("exit 1".to_string()),
             max_verify_retries: 2,
             max_diff_lines: None,
-            runner: WorkerRunnerConfig::Cli {
+            model_id: None,
+            runner: Some(WorkerRunnerConfig::Cli {
                 command: cmd.to_string(),
                 args: args.into_iter().map(ToOwned::to_owned).collect(),
                 cwd: None,
-            },
+            }),
         }
     }
 
@@ -854,6 +855,8 @@ mod tests {
         let cfg = PineburstConfig {
             worker_pool: WorkerPoolConfig {
                 enabled: true,
+                models: Vec::new(),
+                ephemeral: Default::default(),
                 default_verify_cmd: Some("exit 1".to_string()),
                 workers: vec![heavy, fast],
             },
@@ -952,22 +955,25 @@ mod tests {
             enabled: true,
             auto_worktree: true,
             fallback_worker_id: None,
-            tier: WorkerTier::Standard,
+            tier: Some(WorkerTier::Standard),
             model_family: None,
             verify_cmd: None,
             max_verify_retries: 0,
             max_diff_lines: None,
-            runner: WorkerRunnerConfig::OpenaiCompatible {
+            model_id: None,
+            runner: Some(WorkerRunnerConfig::OpenaiCompatible {
                 base_url: format!("http://127.0.0.1:{port}/v1"),
                 model: "test-model".to_string(),
                 api_key_env: None,
                 system_prompt: None,
-            },
+            }),
         };
 
         let cfg = PineburstConfig {
             worker_pool: WorkerPoolConfig {
                 enabled: true,
+                models: Vec::new(),
+                ephemeral: Default::default(),
                 default_verify_cmd: None,
                 workers: vec![api_worker],
             },

@@ -210,8 +210,12 @@ pub struct PineRegisterWorkerParams {
     pub display_name: String,
     /// Worker role description (e.g. "Code Reviewer", "Test Runner")
     pub role: String,
-    /// Runner configuration ("cli" or "openai_compatible")
-    pub runner: WorkerRunnerConfig,
+    /// Registered model preset id. Use this or `runner`, not both.
+    #[serde(default)]
+    pub model_id: Option<String>,
+    /// Inline runner configuration ("cli" or "openai_compatible"). Use this or `model_id`.
+    #[serde(default)]
+    pub runner: Option<WorkerRunnerConfig>,
     /// Optional fruit icon name (e.g. "orange", "peach", "lemon", "cherry", "apple", "grape", "strawberry", "blueberry")
     #[serde(default)]
     pub fruit_icon: Option<String>,
@@ -1109,11 +1113,12 @@ impl PineburstMcpServer {
             enabled: params.enabled.unwrap_or(true),
             auto_worktree: params.auto_worktree.unwrap_or(false),
             fallback_worker_id: params.fallback_worker_id,
-            tier: params.tier.unwrap_or_default(),
+            tier: params.tier,
             model_family: params.model_family,
             verify_cmd: params.verify_cmd,
             max_verify_retries: params.max_verify_retries.unwrap_or(0),
             max_diff_lines: params.max_diff_lines,
+            model_id: params.model_id,
             runner: params.runner,
         };
         match crate::worker_pool::register_worker(&self.state, cfg) {
@@ -2194,16 +2199,17 @@ mod tests {
             enabled: true,
             auto_worktree: false,
             fallback_worker_id: None,
-            tier: WorkerTier::Fast,
+            tier: Some(WorkerTier::Fast),
             model_family: Some("local".to_string()),
             verify_cmd: None,
             max_verify_retries: 0,
             max_diff_lines: None,
-            runner: WorkerRunnerConfig::Cli {
+            model_id: None,
+            runner: Some(WorkerRunnerConfig::Cli {
                 command: "echo".to_string(),
                 args: vec!["done".to_string()],
                 cwd: None,
-            },
+            }),
         });
 
         let state = Arc::new(HubState::new_with_registry_opts(dir.clone(), 0, cfg, false));

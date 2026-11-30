@@ -997,6 +997,8 @@ mod tests {
                 land_status: None,
                 job_id: "job-running".to_string(),
                 worker_id: "w1".to_string(),
+                model_id: None,
+                worker_display_name: None,
                 requested_by: Some("antigravity".to_string()),
                 delegated_from: None,
                 task: "build".to_string(),

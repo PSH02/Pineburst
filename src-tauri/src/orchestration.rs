@@ -967,6 +967,8 @@ async fn dispatch_attempt(
         }
         let req = DispatchWorkerRequest {
             worker_id: worker.id.clone(),
+            model_id: None,
+            keep_worktree: None,
             task: task_text.clone(),
             related_path: None,
             wait_for_result: Some(true),
@@ -1309,6 +1311,8 @@ async fn execute_subtask_race(
         RaceDispatchRequest {
             goal,
             worker_ids: racers.iter().map(|w| w.id.clone()).collect(),
+            model_ids: Vec::new(),
+            keep_worktree: None,
             related_path: None,
             verify_cmd: plan.verify_cmd.clone(),
             run_adversarial: Some(false),
@@ -2494,16 +2498,17 @@ mod tests {
             enabled: true,
             auto_worktree: true,
             fallback_worker_id: None,
-            tier: WorkerTier::Fast,
+            tier: Some(WorkerTier::Fast),
             model_family: None,
             verify_cmd: Some("cargo check".to_string()),
             max_verify_retries: 1,
             max_diff_lines: Some(120),
-            runner: WorkerRunnerConfig::Cli {
+            model_id: None,
+            runner: Some(WorkerRunnerConfig::Cli {
                 command: "echo".to_string(),
                 args: vec!["ok".to_string()],
                 cwd: None,
-            },
+            }),
         });
         cfg.architecture_guard.canonical.push(CanonicalRule {
             topic: "hub".to_string(),
@@ -2630,12 +2635,13 @@ mod tests {
             enabled: true,
             auto_worktree: false,
             fallback_worker_id: None,
-            tier,
+            tier: Some(tier),
             model_family: Some(family.to_string()),
             verify_cmd: None,
             max_verify_retries: 0,
             max_diff_lines: None,
-            runner: WorkerRunnerConfig::Cli {
+            model_id: None,
+            runner: Some(WorkerRunnerConfig::Cli {
                 command: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
@@ -2644,7 +2650,7 @@ mod tests {
                     "{{prompt}}".to_string(),
                 ],
                 cwd: None,
-            },
+            }),
         }
     }
 

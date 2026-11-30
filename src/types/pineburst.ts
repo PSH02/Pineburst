@@ -196,6 +196,23 @@ export type WorkerRunnerConfig =
 
 export type WorkerTier = "heavy" | "standard" | "fast";
 
+export interface ModelPreset {
+  id: string;
+  display_name: string;
+  runner: WorkerRunnerConfig;
+  default_tier?: WorkerTier;
+  model_family?: string | null;
+  verify_cmd?: string | null;
+  max_verify_retries?: number;
+  enabled?: boolean;
+}
+
+export interface EphemeralPolicy {
+  ttl_secs?: number;
+  max_instances?: number;
+  max_per_model?: number;
+}
+
 export interface WorkerConfig {
   id: string;
   display_name: string;
@@ -204,18 +221,27 @@ export interface WorkerConfig {
   enabled?: boolean;
   auto_worktree?: boolean;
   fallback_worker_id?: string | null;
-  tier?: WorkerTier;
+  tier?: WorkerTier | null;
   model_family?: string | null;
   verify_cmd?: string | null;
   max_verify_retries?: number;
   max_diff_lines?: number | null;
-  runner: WorkerRunnerConfig;
+  model_id?: string | null;
+  runner?: WorkerRunnerConfig | null;
 }
 
 export interface WorkerPoolConfig {
   enabled: boolean;
   default_verify_cmd?: string | null;
+  models?: ModelPreset[];
+  ephemeral?: EphemeralPolicy;
   workers: WorkerConfig[];
+}
+
+export type ModelSource = "global" | "workspace";
+
+export interface ModelView extends ModelPreset {
+  source: ModelSource;
 }
 
 export type WorkerStatus =
@@ -243,6 +269,9 @@ export interface WorkerView {
   last_run_at?: string | null;
   last_stream_id?: string | null;
   total_runs: number;
+  origin?: "configured" | "ephemeral";
+  model_id?: string | null;
+  expires_at?: string | null;
 }
 
 export interface DiffStat {
@@ -325,6 +354,8 @@ export interface WorkerJob {
   land_status?: WorktreeLandStatus | null;
   job_id: string;
   worker_id: string;
+  model_id?: string | null;
+  worker_display_name?: string | null;
   requested_by?: string | null;
   delegated_from?: string | null;
   task: string;
@@ -356,6 +387,7 @@ export interface WorkerJob {
 export interface WorkerPoolSnapshot {
   enabled: boolean;
   default_verify_cmd?: string | null;
+  models: ModelView[];
   workers: WorkerView[];
   jobs: WorkerJob[];
 }
@@ -370,6 +402,8 @@ export interface AvailableWorkerInfo {
 
 export interface DispatchWorkerRequest {
   worker_id: string;
+  model_id?: string | null;
+  keep_worktree?: boolean | null;
   task: string;
   related_path?: string | null;
   wait_for_result?: boolean | null;
@@ -381,6 +415,8 @@ export interface DispatchWorkerRequest {
 export interface DispatchWorkerResponse {
   status: string;
   worker_id: string;
+  model_id?: string | null;
+  ephemeral?: boolean;
   job_id?: string | null;
   stream_run_id?: string | null;
   delegated_to?: string | null;
@@ -1159,6 +1195,8 @@ export interface RaceSession {
 export interface RaceDispatchRequest {
   goal: string;
   worker_ids?: string[];
+  model_ids?: string[];
+  keep_worktree?: boolean | null;
   related_path?: string | null;
   verify_cmd?: string | null;
   run_adversarial?: boolean | null;

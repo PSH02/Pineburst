@@ -52,6 +52,8 @@ export function WorkerSettingsModal({
     };
   }, [open, initialWorkerId, onClose]);
   if (!open) return null;
+  const openaiRunner =
+    draft?.runner?.type === "openai_compatible" ? draft.runner : null;
   const candidates = [
     ...(detected?.cli_agents ?? []).map((a) =>
       buildCliWorkerConfig(a, detected?.suggested_verify_cmd?.command ?? null),
@@ -138,7 +140,7 @@ export function WorkerSettingsModal({
               {t("refactor.tier")}
               <select
                 className={input}
-                value={draft.tier}
+                value={draft.tier ?? "standard"}
                 onChange={(e) =>
                   setDraft({
                     ...draft,
@@ -183,22 +185,21 @@ export function WorkerSettingsModal({
                 }
               />
             </label>
-            {draft.runner.type === "openai_compatible" && (
+            {openaiRunner && (
               <select
                 aria-label="Model"
                 className={input}
-                value={draft.runner.model}
-                onChange={(e) => {
-                  if (draft.runner.type === "openai_compatible")
-                    setDraft({
-                      ...draft,
-                      runner: { ...draft.runner, model: e.target.value },
-                    });
-                }}
+                value={openaiRunner.model}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    runner: { ...openaiRunner, model: e.target.value },
+                  })
+                }
               >
                 {(
                   detected?.local_servers.find((s) => s.id === draft.id)
-                    ?.models ?? [draft.runner.model]
+                    ?.models ?? [openaiRunner.model]
                 ).map((m) => (
                   <option key={m}>{m}</option>
                 ))}

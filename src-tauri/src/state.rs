@@ -167,6 +167,7 @@ pub struct HubState {
     pub(crate) board_auto_dedupe: DashMap<String, chrono::DateTime<Utc>>,
     pub trajectory: RwLock<Vec<TrajectoryEvent>>,
     pub trajectory_seq: AtomicU64,
+    pub models: RwLock<Vec<crate::models::ModelView>>,
     pub workers: DashMap<String, WorkerView>,
     pub worker_jobs: DashMap<String, WorkerJob>,
     pub worker_pool_enabled: RwLock<bool>,
@@ -228,10 +229,21 @@ impl HubState {
     ) -> Self {
         let (events_tx, _) = broadcast::channel(1024);
         let pool_enabled = config.worker_pool.enabled;
+        let models = if load_global_registry {
+            crate::worker_pool::merged_models(&config.worker_pool)
+        } else {
+            crate::worker_pool::merge_model_views(Vec::new(), &config.worker_pool.models)
+        };
         let workers = DashMap::new();
         for w in &config.worker_pool.workers {
-            let view = crate::worker_pool::build_worker_view(w, pool_enabled, None);
-            workers.insert(w.id.clone(), view);
+            match crate::worker_pool::build_worker_view(w, &models, pool_enabled, None) {
+                Ok(view) => {
+                    workers.insert(w.id.clone(), view);
+                }
+                Err(err) => {
+                    tracing::warn!(worker_id = %w.id, error = %err, "skipping invalid worker configuration");
+                }
+            }
         }
         let widgets = DashMap::new();
         for preset in &config.levers {
@@ -313,6 +325,7 @@ impl HubState {
             board_auto_dedupe: DashMap::new(),
             trajectory: RwLock::new(Vec::new()),
             trajectory_seq: AtomicU64::new(0),
+            models: RwLock::new(models),
             workers,
             worker_jobs,
             worker_pool_enabled: RwLock::new(pool_enabled),
@@ -1211,6 +1224,7 @@ impl HubState {
                 .collect();
             (order, cfg.worker_pool.default_verify_cmd.clone())
         };
+        let models = self.models.read().expect("models lock poisoned").clone();
         let mut workers: Vec<WorkerView> = self
             .workers
             .iter()
@@ -1236,6 +1250,7 @@ impl HubState {
         WorkerPoolSnapshot {
             enabled,
             default_verify_cmd,
+            models,
             workers,
             jobs,
         }
@@ -1751,16 +1766,17 @@ mod tests {
             enabled: true,
             auto_worktree: false,
             fallback_worker_id: None,
-            tier: crate::models::WorkerTier::Fast,
+            tier: Some(crate::models::WorkerTier::Fast),
             model_family: None,
             verify_cmd: None,
             max_verify_retries: 0,
             max_diff_lines: None,
-            runner: crate::models::WorkerRunnerConfig::Cli {
+            model_id: None,
+            runner: Some(crate::models::WorkerRunnerConfig::Cli {
                 command: "echo".to_string(),
                 args: vec!["ok".to_string()],
                 cwd: None,
-            },
+            }),
         });
 
         let mut rx = state.subscribe();
@@ -1818,6 +1834,8 @@ mod tests {
                 WorkerJob {
                     job_id: "job-1".to_string(),
                     worker_id: "worker-1".to_string(),
+                    model_id: None,
+                    worker_display_name: None,
                     requested_by: None,
                     delegated_from: None,
                     task: "Do work".to_string(),
@@ -1889,6 +1907,8 @@ mod tests {
             WorkerJob {
                 job_id: "job-a".to_string(),
                 worker_id: "w".to_string(),
+                model_id: None,
+                worker_display_name: None,
                 requested_by: None,
                 delegated_from: None,
                 task: "Task A".to_string(),

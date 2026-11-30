@@ -87,7 +87,7 @@ export function HubSidebar({
   onFocusJob,
   onOpenStream,
   activeFilePath = null,
-  workerPool = { enabled: false, workers: [], jobs: [] },
+  workerPool = { enabled: false, models: [], workers: [], jobs: [] },
   activeTab = "agents",
   qaHistory = [],
   askContext = null,

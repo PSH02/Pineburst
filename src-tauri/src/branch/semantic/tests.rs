@@ -62,12 +62,19 @@ fn enabled_state(ws: &TempWorkspace, workers: Vec<WorkerConfig>) -> Arc<HubState
         },
         worker_pool: WorkerPoolConfig {
             enabled: true,
+            models: Vec::new(),
+            ephemeral: Default::default(),
             default_verify_cmd: None,
             workers,
         },
         ..Default::default()
     };
-    let state = Arc::new(HubState::new(ws.root.clone(), 0, config));
+    let state = Arc::new(HubState::new_with_registry_opts(
+        ws.root.clone(),
+        0,
+        config,
+        false,
+    ));
     crate::worker_pool::sync_workers_from_config(&state);
     state
 }
@@ -449,17 +456,18 @@ fn fast_http_worker(base_url: String) -> WorkerConfig {
         enabled: true,
         auto_worktree: false,
         fallback_worker_id: None,
-        tier: WorkerTier::Fast,
+        tier: Some(WorkerTier::Fast),
         model_family: None,
         verify_cmd: None,
         max_verify_retries: 0,
         max_diff_lines: None,
-        runner: WorkerRunnerConfig::OpenaiCompatible {
+        model_id: None,
+        runner: Some(WorkerRunnerConfig::OpenaiCompatible {
             base_url,
             model: "mock".into(),
             api_key_env: None,
             system_prompt: None,
-        },
+        }),
     }
 }
 
