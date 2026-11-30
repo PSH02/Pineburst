@@ -371,6 +371,12 @@ pub struct RemoveModelRequest {
     pub id: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CleanupWorkerRequest {
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerConfig {
     pub id: String,
@@ -485,6 +491,8 @@ pub struct WorkerView {
     pub model_id: Option<String>,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub keep_worktree: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -16,14 +16,24 @@ use crate::config;
 use crate::models::{
     AdversarialFinding, AdversarialGateResult, AdversarialVerifyRequest, AvailableWorkerInfo,
     BoardMessage, BurstComponent, DecisionCardRequest, DecisionSeverity, DiffStat,
-    DispatchWorkerRequest, DispatchWorkerResponse, HubEvent, ModelPreset, ModelScope, ModelSource,
-    ModelView, RaceCandidateScore, RaceDispatchRequest, RaceSelectWinnerRequest, RaceSession,
-    RaceSessionStatus, RerunVerifyRequest, RunLeverRequest, RunLeverResponse, StreamChunk,
-    StreamRun, StreamSource, StreamStatus, WorkerConfig, WorkerJob, WorkerJobStatus, WorkerOrigin,
-    WorkerPoolSnapshot, WorkerRunnerConfig, WorkerStatus, WorkerTestResult, WorkerTier, WorkerView,
-    WorktreeDiscardRequest, WorktreeLandMode, WorktreeLandRequest,
+    DispatchWorkerRequest, DispatchWorkerResponse, EphemeralPolicy, HubEvent, ModelPreset,
+    ModelScope, ModelSource, ModelView, RaceCandidateScore, RaceDispatchRequest,
+    RaceSelectWinnerRequest, RaceSession, RaceSessionStatus, RerunVerifyRequest, RunLeverRequest,
+    RunLeverResponse, StreamChunk, StreamRun, StreamSource, StreamStatus, WorkerConfig, WorkerJob,
+    WorkerJobStatus, WorkerOrigin, WorkerPoolSnapshot, WorkerRunnerConfig, WorkerStatus,
+    WorkerTestResult, WorkerTier, WorkerView, WorktreeDiscardRequest, WorktreeLandMode,
+    WorktreeLandRequest,
 };
 use crate::state::HubState;
+
+/// Shell used to execute verify commands and stream runs on this platform.
+pub(crate) fn shell_command() -> (&'static str, &'static [&'static str]) {
+    if cfg!(windows) {
+        ("cmd", &["/C"])
+    } else {
+        ("sh", &["-c"])
+    }
+}
 
 const WORKER_CANCELLED: &str = "Worker command cancelled by user.";
 const MAX_BOARD_SUMMARY_CHARS: usize = 280;
@@ -278,6 +288,7 @@ pub fn build_worker_view(
         origin: WorkerOrigin::Configured,
         model_id: resolved.model_id,
         expires_at: None,
+        keep_worktree: false,
     })
 }
 
@@ -1967,8 +1978,9 @@ async fn run_shell_process(
     cwd: &Path,
 ) -> Result<ShellRunResult, String> {
     let started = Instant::now();
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
+    let (shell, shell_args) = shell_command();
+    let mut cmd = Command::new(shell);
+    cmd.args(shell_args)
         .arg(&command)
         .current_dir(cwd)
         .stdout(Stdio::piped())
@@ -2572,6 +2584,16 @@ fn set_worker_finished_status(state: &HubState, worker_id: &str, error: Option<S
                 WorkerStatus::Disabled
             };
         }
+        if entry.origin == WorkerOrigin::Ephemeral {
+            let ttl = state
+                .config
+                .read()
+                .expect("config lock poisoned")
+                .worker_pool
+                .ephemeral
+                .ttl_secs;
+            entry.expires_at = Some(Utc::now() + ChronoDuration::seconds(ttl as i64));
+        }
         entry.last_error = error;
     }
 }
@@ -2823,6 +2845,225 @@ fn start_worker_isolated(
     start_worker_job(state, worker, request, delegated_from, id)
 }
 
+fn ephemeral_policy(state: &HubState) -> EphemeralPolicy {
+    state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .worker_pool
+        .ephemeral
+        .clone()
+}
+
+fn latest_job_for_worker(state: &HubState, worker_id: &str) -> Option<WorkerJob> {
+    state
+        .worker_jobs
+        .iter()
+        .filter(|entry| entry.value().worker_id == worker_id)
+        .map(|entry| entry.value().clone())
+        .max_by_key(|job| job.started_at)
+}
+
+fn ephemeral_pinned(state: &HubState, worker_id: &str) -> bool {
+    let active_job = state.worker_jobs.iter().any(|entry| {
+        let job = entry.value();
+        job.worker_id == worker_id
+            && matches!(
+                job.status,
+                WorkerJobStatus::Running | WorkerJobStatus::Verifying
+            )
+    });
+    if active_job {
+        return true;
+    }
+    state.races.iter().any(|entry| {
+        let race = entry.value();
+        race.status == RaceSessionStatus::Running
+            && race
+                .candidates
+                .iter()
+                .any(|candidate| candidate.worker_id == worker_id)
+    })
+}
+
+fn create_ephemeral_worker(
+    state: &HubState,
+    model_id: &str,
+    keep_worktree: bool,
+    auto_worktree: bool,
+) -> Result<WorkerView, String> {
+    let model = {
+        let models = state.models.read().expect("models lock poisoned");
+        models
+            .iter()
+            .find(|entry| entry.preset.id == model_id)
+            .map(|entry| entry.preset.clone())
+    }
+    .ok_or_else(|| format!("unknown model: {model_id}"))?;
+    if !model.enabled {
+        return Err(format!("model '{model_id}' is disabled"));
+    }
+
+    let policy = ephemeral_policy(state);
+    let ephemeral: Vec<WorkerView> = state
+        .workers
+        .iter()
+        .filter(|entry| entry.value().origin == WorkerOrigin::Ephemeral)
+        .map(|entry| entry.value().clone())
+        .collect();
+    if ephemeral.len() >= policy.max_instances {
+        return Err(format!(
+            "ephemeral instance limit reached ({}/{}); wait for an instance to expire or clean one up",
+            ephemeral.len(),
+            policy.max_instances
+        ));
+    }
+    let per_model = ephemeral
+        .iter()
+        .filter(|worker| worker.model_id.as_deref() == Some(model_id))
+        .count();
+    if per_model >= policy.max_per_model {
+        return Err(format!(
+            "ephemeral instance limit for model '{model_id}' reached ({}/{})",
+            per_model, policy.max_per_model
+        ));
+    }
+
+    let git_ready = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(state.workspace_root())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let auto_worktree = auto_worktree && git_ready;
+
+    let short = &Uuid::new_v4().simple().to_string()[..8];
+    let id = format!("ephemeral:{model_id}:{short}");
+    let display_name = format!("{} · {}", model.display_name, short);
+    let family = infer_model_family(model.model_family.as_deref(), &id, &model.runner);
+    let view = WorkerView {
+        id: id.clone(),
+        display_name,
+        role: "Ephemeral".to_string(),
+        fruit_icon: None,
+        enabled: true,
+        auto_worktree,
+        fallback_worker_id: None,
+        tier: model.default_tier,
+        model_family: Some(family),
+        verify_cmd: model.verify_cmd.clone(),
+        max_verify_retries: model.max_verify_retries,
+        max_diff_lines: None,
+        runner: model.runner.clone(),
+        status: WorkerStatus::Standby,
+        color: HubState::color_for_agent(&id),
+        avatar: HubState::avatar_for_agent(&id),
+        active_job_id: None,
+        last_error: None,
+        last_run_at: None,
+        last_stream_id: None,
+        total_runs: 0,
+        origin: WorkerOrigin::Ephemeral,
+        model_id: Some(model_id.to_string()),
+        expires_at: Some(Utc::now() + ChronoDuration::seconds(policy.ttl_secs as i64)),
+        keep_worktree,
+    };
+    state.workers.insert(id.clone(), view.clone());
+    state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+    Ok(view)
+}
+
+async fn discard_ephemeral_worktree(
+    state: &Arc<HubState>,
+    worker: &WorkerView,
+) -> Result<(), String> {
+    if worker.keep_worktree {
+        return Ok(());
+    }
+    let Some(job) = latest_job_for_worker(state, &worker.id) else {
+        return Ok(());
+    };
+    let Some(path) = job.worktree_path.clone() else {
+        return Ok(());
+    };
+    crate::worktree::discard_worktree(
+        state.clone(),
+        WorktreeDiscardRequest {
+            worktree_path: path,
+            worker_id: Some(worker.id.clone()),
+            job_id: Some(job.job_id),
+            delete_branch: Some(true),
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+/// Remove expired ephemeral instances. Worktrees are discarded unless the job
+/// opted out with `keep_worktree`. Active jobs and race candidates are pinned.
+pub async fn sweep_ephemeral_workers(state: Arc<HubState>) {
+    let now = Utc::now();
+    let expired: Vec<String> = state
+        .workers
+        .iter()
+        .filter(|entry| entry.value().origin == WorkerOrigin::Ephemeral)
+        .filter(|entry| entry.value().active_job_id.is_none())
+        .filter(|entry| entry.value().expires_at.is_some_and(|expires| expires <= now))
+        .map(|entry| entry.key().clone())
+        .collect();
+    if expired.is_empty() {
+        return;
+    }
+
+    let mut removed = false;
+    for id in expired {
+        if ephemeral_pinned(&state, &id) {
+            continue;
+        }
+        let Some(worker) = state.workers.get(&id).map(|entry| entry.value().clone()) else {
+            continue;
+        };
+        if let Err(err) = discard_ephemeral_worktree(&state, &worker).await {
+            if let Some(mut entry) = state.workers.get_mut(&id) {
+                entry.last_error = Some(format!("ephemeral cleanup failed: {err}"));
+            }
+            continue;
+        }
+        state.workers.remove(&id);
+        removed = true;
+    }
+    if removed {
+        state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+    }
+}
+
+pub async fn cleanup_ephemeral_instance(
+    state: Arc<HubState>,
+    worker_id: &str,
+    force: bool,
+) -> Result<bool, String> {
+    let worker = state
+        .workers
+        .get(worker_id)
+        .map(|entry| entry.value().clone())
+        .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+    if worker.origin != WorkerOrigin::Ephemeral {
+        return Err(format!("'{worker_id}' is not an ephemeral worker"));
+    }
+    if worker.active_job_id.is_some() {
+        return Err(format!("worker '{worker_id}' is still running"));
+    }
+    if !force && ephemeral_pinned(&state, worker_id) {
+        return Err(format!("worker '{worker_id}' is pinned by an active race"));
+    }
+    discard_ephemeral_worktree(&state, &worker).await?;
+    state.workers.remove(worker_id);
+    state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
+    Ok(true)
+}
+
 /// Resolve a worker selector: exact ID (case-insensitive), `"auto"` / empty,
 /// tier (`"fast"`, `"standard"`, `"heavy"`), or role (`"reviewer"`, `"breaker"`).
 pub fn resolve_target_worker(
@@ -2854,9 +3095,14 @@ pub fn resolve_target_worker(
         return Err(format!("unknown worker: {raw_worker_id}"));
     }
 
-    let all_workers: Vec<WorkerView> = state.workers.iter().map(|e| e.value().clone()).collect();
+    let all_workers: Vec<WorkerView> = state
+        .workers
+        .iter()
+        .filter(|entry| entry.value().origin == WorkerOrigin::Configured)
+        .map(|e| e.value().clone())
+        .collect();
     if all_workers.is_empty() {
-        return Err("No workers are registered in the Worker Pool".to_string());
+        return Err("No configured workers are registered in the Worker Pool".to_string());
     }
 
     let standby: Vec<WorkerView> = all_workers
@@ -3014,9 +3260,45 @@ async fn dispatch_worker_inner(
         .max_diff_lines
         .or_else(|| active_playbook.as_ref().and_then(|pb| pb.max_diff_lines));
 
-    let mut target = resolve_target_worker(&state, &routed_selector, &req.task)?;
-    apply_dispatch_overrides(&mut target, force_worktree, max_diff_override);
+    let model_selector = req
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let mut target = if let Some(model_id) = model_selector {
+        if !selector_is_auto && !req.worker_id.trim().is_empty() {
+            return Err(
+                "pass model_id with an empty worker_id or 'auto', not both".to_string(),
+            );
+        }
+        sweep_ephemeral_workers(state.clone()).await;
+        let auto_worktree = req.force_worktree.unwrap_or(true)
+            || active_playbook
+                .as_ref()
+                .and_then(|pb| pb.force_worktree)
+                .unwrap_or(false);
+        create_ephemeral_worker(
+            &state,
+            &model_id,
+            req.keep_worktree.unwrap_or(false),
+            auto_worktree,
+        )?
+    } else {
+        resolve_target_worker(&state, &routed_selector, &req.task)?
+    };
+    if target.origin == WorkerOrigin::Ephemeral {
+        if let Some(limit) = max_diff_override {
+            target.max_diff_lines =
+                Some(target.max_diff_lines.map_or(limit, |current| current.min(limit)));
+        }
+    } else {
+        apply_dispatch_overrides(&mut target, force_worktree, max_diff_override);
+    }
     req.worker_id = target.id.clone();
+    req.model_id = target.model_id.clone();
+    let response_model_id = target.model_id.clone();
+    let response_ephemeral = target.origin == WorkerOrigin::Ephemeral;
 
     let pool_enabled = *state
         .worker_pool_enabled
@@ -3045,8 +3327,8 @@ async fn dispatch_worker_inner(
         return Ok(DispatchWorkerResponse {
             status: "disabled".to_string(),
             worker_id: req.worker_id,
-            model_id: None,
-            ephemeral: false,
+            model_id: response_model_id,
+            ephemeral: response_ephemeral,
             job_id: None,
             stream_run_id: None,
             delegated_to: None,
@@ -3135,8 +3417,8 @@ async fn dispatch_worker_inner(
             return Ok(DispatchWorkerResponse {
                 status: status_str.to_string(),
                 worker_id: req.worker_id,
-                model_id: None,
-                ephemeral: false,
+                model_id: response_model_id,
+                ephemeral: response_ephemeral,
                 job_id: None,
                 stream_run_id: None,
                 delegated_to: None,
@@ -3424,8 +3706,8 @@ async fn dispatch_worker_inner(
                                 break DispatchWorkerResponse {
                                     status: "exhausted".to_string(),
                                     worker_id: bg_req.worker_id.clone(),
-                                    model_id: None,
-                                    ephemeral: false,
+                                    model_id: current_worker.model_id.clone(),
+                                    ephemeral: current_worker.origin == WorkerOrigin::Ephemeral,
                                     job_id: Some(current_job.job_id.clone()),
                                     stream_run_id: Some(current_stream_id.clone()),
                                     delegated_to: current_delegated_to.clone(),
@@ -3486,8 +3768,8 @@ async fn dispatch_worker_inner(
                     break DispatchWorkerResponse {
                         status: "exhausted".to_string(),
                         worker_id: bg_req.worker_id.clone(),
-                        model_id: None,
-                        ephemeral: false,
+                        model_id: current_worker.model_id.clone(),
+                        ephemeral: current_worker.origin == WorkerOrigin::Ephemeral,
                         job_id: Some(current_job.job_id.clone()),
                         stream_run_id: Some(current_stream_id.clone()),
                         delegated_to: current_delegated_to.clone(),
@@ -3643,8 +3925,8 @@ async fn dispatch_worker_inner(
             break DispatchWorkerResponse {
                 status: status_tag.to_string(),
                 worker_id: bg_req.worker_id.clone(),
-                model_id: None,
-                ephemeral: false,
+                model_id: current_worker.model_id.clone(),
+                ephemeral: current_worker.origin == WorkerOrigin::Ephemeral,
                 job_id: Some(current_job.job_id.clone()),
                 stream_run_id: Some(current_stream_id.clone()),
                 delegated_to: current_delegated_to.clone(),
@@ -3671,8 +3953,8 @@ async fn dispatch_worker_inner(
         Ok(DispatchWorkerResponse {
             status: "running".to_string(),
             worker_id: req.worker_id,
-            model_id: None,
-            ephemeral: false,
+            model_id: req.model_id,
+            ephemeral: response_ephemeral,
             job_id: Some(first_job_id),
             stream_run_id: Some(first_stream_id_ret),
             delegated_to: initial_delegated_to,
@@ -4852,15 +5134,55 @@ pub async fn dispatch_race(
     if goal.is_empty() {
         return Err("Race goal cannot be empty".to_string());
     }
+    if !req.worker_ids.is_empty() && !req.model_ids.is_empty() {
+        return Err("pass worker_ids or model_ids, not both".to_string());
+    }
 
     let mut selected_workers: Vec<WorkerView> = Vec::new();
-    if req.worker_ids.is_empty() {
+    if !req.model_ids.is_empty() {
+        if req.model_ids.len() > 3 {
+            return Err("a race can have at most 3 candidates".to_string());
+        }
+        let default_verify = state
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .worker_pool
+            .default_verify_cmd
+            .clone();
+        for model_id in &req.model_ids {
+            let worker = create_ephemeral_worker(
+                &state,
+                model_id,
+                req.keep_worktree.unwrap_or(false),
+                true,
+            )?;
+            let has_verify = req
+                .verify_cmd
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+                || worker
+                    .verify_cmd
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                || default_verify
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty());
+            if !has_verify {
+                return Err(format!(
+                    "model_ids races require a verify_cmd; none configured for '{model_id}'"
+                ));
+            }
+            selected_workers.push(worker);
+        }
+    } else if req.worker_ids.is_empty() {
         let mut standby: Vec<WorkerView> = state
             .workers
             .iter()
             .map(|e| e.value().clone())
             .filter(|w| {
-                w.enabled
+                w.origin == WorkerOrigin::Configured
+                    && w.enabled
                     && w.status != WorkerStatus::Disabled
                     && w.status != WorkerStatus::Exhausted
             })
@@ -4954,6 +5276,7 @@ pub async fn dispatch_race(
     let bg_related = req.related_path.clone();
     let bg_verify = req.verify_cmd.clone();
     let bg_force_worktree = Some(req.force_worktree.unwrap_or(true));
+    let bg_keep_worktree = req.keep_worktree.unwrap_or(false);
 
     let race_future = async move {
         let mut set = tokio::task::JoinSet::new();
@@ -4970,7 +5293,7 @@ pub async fn dispatch_race(
                     DispatchWorkerRequest {
                         worker_id: worker.id.clone(),
                         model_id: None,
-                        keep_worktree: None,
+                        keep_worktree: Some(bg_keep_worktree),
                         task: g,
                         related_path: rel,
                         wait_for_result: Some(true),
@@ -6348,6 +6671,172 @@ esac
         assert!(!list_models(&state)
             .iter()
             .any(|model| model.preset.id == "deepseek-high"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn echo_runner() -> WorkerRunnerConfig {
+        if cfg!(windows) {
+            WorkerRunnerConfig::Cli {
+                command: "cmd".to_string(),
+                args: vec![
+                    "/C".to_string(),
+                    "echo".to_string(),
+                    "{{prompt}}".to_string(),
+                ],
+                cwd: None,
+            }
+        } else {
+            WorkerRunnerConfig::Cli {
+                command: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "echo".to_string(),
+                    "{{prompt}}".to_string(),
+                ],
+                cwd: None,
+            }
+        }
+    }
+
+    fn ephemeral_state(label: &str, max_instances: usize) -> (Arc<HubState>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pineburst-ephemeral-{label}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = PineburstConfig::default();
+        cfg.worker_pool.models = vec![ModelPreset {
+            id: "fast-echo".to_string(),
+            display_name: "Fast Echo".to_string(),
+            runner: echo_runner(),
+            default_tier: WorkerTier::Fast,
+            model_family: Some("local".to_string()),
+            verify_cmd: None,
+            max_verify_retries: 0,
+            enabled: true,
+        }];
+        cfg.worker_pool.ephemeral.max_instances = max_instances;
+        let state = Arc::new(HubState::new_with_registry_opts(dir.clone(), 0, cfg, false));
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn model_dispatch_creates_and_cleans_ephemeral_instance() {
+        let (state, dir) = ephemeral_state("dispatch", 4);
+        let response = dispatch_worker(
+            state.clone(),
+            DispatchWorkerRequest {
+                worker_id: "auto".to_string(),
+                model_id: Some("fast-echo".to_string()),
+                task: "hello".to_string(),
+                wait_for_result: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("model dispatch succeeds");
+
+        assert!(response.ephemeral);
+        assert_eq!(response.model_id.as_deref(), Some("fast-echo"));
+        assert!(response.worker_id.starts_with("ephemeral:fast-echo:"));
+        let worker = state
+            .workers
+            .get(&response.worker_id)
+            .expect("instance stays for TTL")
+            .value()
+            .clone();
+        assert_eq!(worker.origin, WorkerOrigin::Ephemeral);
+        assert!(worker.expires_at.is_some());
+
+        assert!(cleanup_ephemeral_instance(state.clone(), &response.worker_id, true)
+            .await
+            .unwrap());
+        assert!(state.workers.get(&response.worker_id).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_instance_limit_is_enforced() {
+        let (state, dir) = ephemeral_state("limit", 0);
+        let err = dispatch_worker(
+            state.clone(),
+            DispatchWorkerRequest {
+                worker_id: "auto".to_string(),
+                model_id: Some("fast-echo".to_string()),
+                task: "hello".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("limit rejects dispatch");
+        assert!(err.contains("limit"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn expired_idle_instance_is_swept() {
+        let (state, dir) = ephemeral_state("sweep", 4);
+        let worker = create_ephemeral_worker(&state, "fast-echo", false, false).unwrap();
+        state
+            .workers
+            .get_mut(&worker.id)
+            .unwrap()
+            .expires_at = Some(Utc::now() - chrono::Duration::seconds(5));
+        sweep_ephemeral_workers(state.clone()).await;
+        assert!(state.workers.get(&worker.id).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn configured_selector_ignores_ephemeral_instances() {
+        let (state, dir) = ephemeral_state("selector", 4);
+        let worker = create_ephemeral_worker(&state, "fast-echo", false, false).unwrap();
+        let err = resolve_target_worker(&state, "auto", "task").unwrap_err();
+        assert!(err.contains("No configured workers"));
+        assert!(state.workers.contains_key(&worker.id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn model_ids_race_requires_a_verify_command() {
+        let (state, dir) = ephemeral_state("race-verify", 4);
+        let err = dispatch_race(
+            state,
+            RaceDispatchRequest {
+                goal: "race".to_string(),
+                worker_ids: Vec::new(),
+                model_ids: vec!["fast-echo".to_string()],
+                keep_worktree: None,
+                related_path: None,
+                verify_cmd: None,
+                run_adversarial: Some(false),
+                wait_for_result: Some(true),
+                force_worktree: None,
+            },
+        )
+        .await
+        .expect_err("missing verify command is rejected");
+        assert!(err.contains("verify_cmd"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn race_rejects_worker_ids_and_model_ids_together() {
+        let (state, dir) = ephemeral_state("race-both", 4);
+        let err = dispatch_race(
+            state,
+            RaceDispatchRequest {
+                goal: "race".to_string(),
+                worker_ids: vec!["one".to_string()],
+                model_ids: vec!["fast-echo".to_string()],
+                keep_worktree: None,
+                related_path: None,
+                verify_cmd: Some("true".to_string()),
+                run_adversarial: Some(false),
+                wait_for_result: Some(true),
+                force_worktree: None,
+            },
+        )
+        .await
+        .expect_err("both selectors are rejected");
+        assert!(err.contains("not both"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "../i18n";
+import { cleanupWorker } from "../lib/api";
 import {
   hubActions,
   useHubStoreSnapshot,
@@ -295,17 +296,36 @@ export function HubSidebar({
               Standby ($0) · {parked.length}
             </summary>
             {parked.map((w) => (
-              <button
-                key={w.id}
-                type="button"
-                onClick={() => onOpenWorkerSettings?.(w.id)}
-                className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-left text-xs hover:bg-[var(--pb-hover)]"
-              >
-                <span>{w.display_name}</span>
-                <span className="font-mono text-[10px] text-[var(--pb-text-faint)]">
-                  {w.status === "standby" ? w.tier : w.status}
-                </span>
-              </button>
+              <div key={w.id} className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    w.origin === "ephemeral"
+                      ? undefined
+                      : onOpenWorkerSettings?.(w.id)
+                  }
+                  className="flex min-w-0 flex-1 items-center justify-between rounded-lg px-2 py-2 text-left text-xs hover:bg-[var(--pb-hover)]"
+                >
+                  <span className="truncate">{w.display_name}</span>
+                  <span className="ml-1 shrink-0 font-mono text-[10px] text-[var(--pb-text-faint)]">
+                    {w.origin === "ephemeral"
+                      ? "instance"
+                      : w.status === "standby"
+                        ? w.tier
+                        : w.status}
+                  </span>
+                </button>
+                {w.origin === "ephemeral" && (
+                  <button
+                    type="button"
+                    title="Cleanup instance"
+                    onClick={() => void cleanupWorker(w.id, true)}
+                    className="rounded px-1.5 py-1 text-[11px] text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-danger)]"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
             ))}
           </details>
           <details className="mt-3" open>

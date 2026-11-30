@@ -646,7 +646,9 @@ export function App() {
 
       <WorkerSettingsModal
         open={workerModalOpen}
-        workers={state.workerPool.workers}
+        workers={state.workerPool.workers.filter(
+          (worker) => (worker.origin ?? "configured") === "configured",
+        )}
         initialWorkerId={editingWorkerId}
         onClose={() => setWorkerModalOpen(false)}
       />

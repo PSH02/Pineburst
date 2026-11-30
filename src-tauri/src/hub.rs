@@ -22,8 +22,9 @@ use crate::config::{self, HubDiscoveryInfo};
 use crate::mcp::PineburstMcpServer;
 use crate::models::{
     AskRequest, BoardMessage, BoardPostRequest, BranchGraph, BriefingPackage, BurstWidget,
-    CatalogSnapshot, CodeLocation, DispatchWorkerRequest, DispatchWorkerResponse, FilePayload,
-    HubStateSnapshot, ModelScope, ModelView, PinQaRequest, PineburstConfig, ProjectRegistrySnapshot,
+    CatalogSnapshot, CleanupWorkerRequest, CodeLocation, DispatchWorkerRequest,
+    DispatchWorkerResponse, FilePayload, HubStateSnapshot, ModelScope, ModelView, PinQaRequest,
+    PineburstConfig, ProjectRegistrySnapshot,
     PulseAction, PulseCursor, PulseRequest, QaEntry, RerunVerifyRequest, ResearchDoc,
     RunCommandRequest, RunLeverRequest, RunLeverResponse, SaveModelRequest, StreamRun,
     SwitchProjectRequest, SwitchWorkspaceRequest, ToggleWorkerRequest, TrajectoryEvent, WorkerConfig,
@@ -61,6 +62,8 @@ pub struct BoardQuery {
 pub struct WorkersQuery {
     #[serde(default)]
     pub include_disabled: Option<bool>,
+    #[serde(default)]
+    pub include_ephemeral: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -266,6 +269,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/workers/{id}", delete(handle_remove_worker))
         .route("/api/workers/{id}/reset", post(handle_reset_worker))
         .route("/api/workers/{id}/test", post(handle_test_worker))
+        .route("/api/workers/{id}/cleanup", post(handle_cleanup_worker))
         .route("/api/workers/{id}/verify", post(handle_rerun_worker_verify))
         .route("/api/workers/jobs/{job_id}", get(handle_get_worker_job))
         .route(
@@ -341,6 +345,19 @@ pub async fn start_hub_server(state: Arc<HubState>, port: u16) -> Result<(), Str
         workspace = %state.workspace_root().display(),
         "Pineburst hub listening on http://127.0.0.1:{bound_port}"
     );
+
+    {
+        let reaper_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                crate::worker_pool::sweep_ephemeral_workers(reaper_state.clone()).await;
+            }
+        });
+    }
 
     axum::serve(listener, app)
         .await
@@ -715,10 +732,15 @@ async fn handle_list_workers(
     State(state): State<Arc<HubState>>,
     Query(query): Query<WorkersQuery>,
 ) -> Json<WorkerPoolSnapshot> {
+    crate::worker_pool::sweep_ephemeral_workers(state.clone()).await;
     let mut snap = state.worker_pool_snapshot();
     if query.include_disabled == Some(false) {
         snap.workers
             .retain(|w| w.enabled && w.status != crate::models::WorkerStatus::Disabled);
+    }
+    if query.include_ephemeral != Some(true) {
+        snap.workers
+            .retain(|w| w.origin == crate::models::WorkerOrigin::Configured);
     }
     Json(snap)
 }
@@ -761,6 +783,17 @@ async fn handle_remove_model(
     AxumPath((scope, id)): AxumPath<(ModelScope, String)>,
 ) -> Result<Json<bool>, ApiError> {
     crate::worker_pool::remove_model(&state, scope, &id)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_cleanup_worker(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CleanupWorkerRequest>,
+) -> Result<Json<bool>, ApiError> {
+    crate::worker_pool::cleanup_ephemeral_instance(state.clone(), &id, req.force.unwrap_or(false))
+        .await
         .map(Json)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
 }

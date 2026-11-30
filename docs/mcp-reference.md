@@ -1,6 +1,6 @@
 # MCP reference
 
-Pineburst는 오케스트레이션과 코드 구조 이해를 위한 27개 도구를 제공한다. 기본 20개, 선택 기능 7개다.
+Pineburst는 오케스트레이션과 코드 구조 이해를 위한 31개 도구를 제공한다. 기본 24개, 선택 기능 7개다.
 
 | 도구 | 활성화 |
 |---|---|
@@ -11,6 +11,10 @@ Pineburst는 오케스트레이션과 코드 구조 이해를 위한 27개 도�
 | `pine_board_post` | 기본 |
 | `pine_board_read` | 기본 |
 | `pine_list_workers` | 기본 |
+| `pine_list_models` | 기본 |
+| `pine_register_model` | 기본 |
+| `pine_remove_model` | 기본 |
+| `pine_cleanup_worker` | 기본 |
 | `pine_register_worker` | 기본 |
 | `pine_remove_worker` | 기본 |
 | `pine_toggle_worker` | 기본 |

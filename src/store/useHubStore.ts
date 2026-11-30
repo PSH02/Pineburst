@@ -1340,7 +1340,7 @@ export const hubActions = {
 
   async removeStandbyWorker(id: string): Promise<boolean> {
     const removed = await removeWorker(id);
-    const pool = await listWorkers(true);
+    const pool = await listWorkers(true, true);
     setStore((prev) => ({
       ...prev,
       workerPool: normalizeWorkerPool(pool),

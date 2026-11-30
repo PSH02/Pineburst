@@ -273,11 +273,16 @@ fn get_trajectory(
 fn list_workers(
     state: tauri::State<'_, Arc<HubState>>,
     include_disabled: Option<bool>,
+    include_ephemeral: Option<bool>,
 ) -> WorkerPoolSnapshot {
     let mut snap = state.worker_pool_snapshot();
     if include_disabled == Some(false) {
         snap.workers
             .retain(|w| w.enabled && w.status != WorkerStatus::Disabled);
+    }
+    if include_ephemeral != Some(true) {
+        snap.workers
+            .retain(|w| w.origin == crate::models::WorkerOrigin::Configured);
     }
     snap
 }
@@ -315,6 +320,16 @@ fn remove_model(
     id: String,
 ) -> Result<bool, String> {
     worker_pool::remove_model(&state, scope, &id)
+}
+
+#[tauri::command]
+async fn cleanup_worker(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: String,
+    force: Option<bool>,
+) -> Result<bool, String> {
+    worker_pool::cleanup_ephemeral_instance(state.inner().clone(), &id, force.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -767,6 +782,7 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             list_models,
             save_model,
             remove_model,
+            cleanup_worker,
             toggle_worker,
             reset_worker,
             test_worker,

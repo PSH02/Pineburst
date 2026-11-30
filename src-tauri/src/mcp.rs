@@ -17,7 +17,7 @@ use crate::models::{
     AdversarialVerifyRequest, AgentSession, AgentStatus, DecisionCardRequest,
     DispatchWorkerRequest, ModelPreset, ModelScope, ModelSource, ModelView, PineburstConfig,
     RaceDispatchRequest, ResearchStatus, RunLeverRequest, TrajectoryKind, WorkerConfig,
-    WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest, WorktreeLandRequest,
+    WorkerOrigin, WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest, WorktreeLandRequest,
     WorktreePreflightRequest,
 };
 use crate::state::HubState;
@@ -200,6 +200,18 @@ pub struct PineListWorkersParams {
     /// Whether to include disabled workers in the response (defaults to true)
     #[serde(default)]
     pub include_disabled: Option<bool>,
+    /// Include ephemeral task instances in the response (defaults to false)
+    #[serde(default)]
+    pub include_ephemeral: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineCleanupWorkerParams {
+    /// Ephemeral worker instance ID
+    pub id: String,
+    /// Force cleanup even when the instance is pinned by a race
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1112,8 +1124,11 @@ impl PineburstMcpServer {
         let _agent = self.ensure_agent_session(&ctx, None);
         let include_disabled = params.include_disabled.unwrap_or(true);
         let default_verify_cmd = self.state.worker_pool_snapshot().default_verify_cmd;
-        let (pool_enabled, workers) =
+        let (pool_enabled, mut workers) =
             crate::worker_pool::list_workers(&self.state, include_disabled);
+        if params.include_ephemeral != Some(true) {
+            workers.retain(|worker| worker.origin == WorkerOrigin::Configured);
+        }
         let content = ContentBlock::json(serde_json::json!({
             "ok": true,
             "pool_enabled": pool_enabled,
@@ -1235,6 +1250,35 @@ impl PineburstMcpServer {
         let _agent = self.ensure_agent_session(&ctx, None);
         let scope = params.scope.unwrap_or(ModelScope::Global);
         match crate::worker_pool::remove_model(&self.state, scope, &params.id) {
+            Ok(removed) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "id": params.id,
+                    "removed": removed,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_cleanup_worker",
+        description = "Clean up an ephemeral worker instance and discard its worktree. Fails while its job is running."
+    )]
+    async fn pine_cleanup_worker(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineCleanupWorkerParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        match crate::worker_pool::cleanup_ephemeral_instance(
+            self.state.clone(),
+            &params.id,
+            params.force.unwrap_or(false),
+        )
+        .await
+        {
             Ok(removed) => {
                 let content = ContentBlock::json(serde_json::json!({
                     "ok": true,

@@ -172,8 +172,9 @@ pub async fn run_command(
         .acquire_owned()
         .await
         .map_err(|e| e.to_string())?;
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
+    let (shell, shell_args) = crate::worker_pool::shell_command();
+    let mut cmd = Command::new(shell);
+    cmd.args(shell_args)
         .arg(&interpolated)
         .current_dir(&working_dir)
         .stdout(Stdio::piped())

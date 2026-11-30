@@ -282,17 +282,35 @@ export async function updateConfig(
 
 export async function listWorkers(
   includeDisabled?: boolean,
+  includeEphemeral = true,
 ): Promise<WorkerPoolSnapshot> {
   if (isTauri()) {
     return invoke<WorkerPoolSnapshot>("list_workers", {
       includeDisabled: includeDisabled ?? null,
+      includeEphemeral,
     });
   }
-  const qs =
-    includeDisabled !== undefined
-      ? `?include_disabled=${String(includeDisabled)}`
-      : "";
-  return httpRequest<WorkerPoolSnapshot>(`/api/workers${qs}`);
+  const params = new URLSearchParams();
+  if (includeDisabled !== undefined)
+    params.set("include_disabled", String(includeDisabled));
+  params.set("include_ephemeral", String(includeEphemeral));
+  return httpRequest<WorkerPoolSnapshot>(`/api/workers?${params.toString()}`);
+}
+
+export async function cleanupWorker(
+  id: string,
+  force = false,
+): Promise<boolean> {
+  if (isTauri()) {
+    return invoke<boolean>("cleanup_worker", { id, force });
+  }
+  return httpRequest<boolean>(
+    `/api/workers/${encodeURIComponent(id)}/cleanup`,
+    {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    },
+  );
 }
 
 export async function registerWorker(

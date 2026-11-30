@@ -273,6 +273,7 @@ export interface WorkerView {
   origin?: "configured" | "ephemeral";
   model_id?: string | null;
   expires_at?: string | null;
+  keep_worktree?: boolean;
 }
 
 export interface DiffStat {

@@ -16,6 +16,31 @@
   "worker_pool": {
     "enabled": true,
     "default_verify_cmd": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
+    "ephemeral": {
+      "ttl_secs": 900,
+      "max_instances": 6,
+      "max_per_model": 3
+    },
+    "models": [
+      {
+        "id": "deepseek-high",
+        "display_name": "DeepSeek 4.1 Flash (High)",
+        "default_tier": "standard",
+        "model_family": "deepseek",
+        "verify_cmd": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
+        "enabled": true,
+        "runner": {
+          "type": "cli",
+          "command": "opencode",
+          "args": [
+            "run",
+            "-m",
+            "opencode-go/deepseek-v4.1-flash#high",
+            "{{prompt}}"
+          ]
+        }
+      }
+    ],
     "workers": [
       {
         "id": "codex-reviewer",
