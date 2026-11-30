@@ -42,6 +42,6 @@ pine call pine_dispatch_worker --agent <self> --stdin <<'JSON'
 JSON
 ```
 
-Keep any additional `pine_board_post` report to three lines covering the outcome, verification, and next action. Share file references with `pine_open` and record decisions with `pine_research_save`.
+Keep any additional `pine_board_post` report to three lines covering the outcome, verification, and next action (share a 1-line plan on non-trivial start, questions when a decision is needed, and outcome + verification status on completion). If any tool response includes `unread_board_mentions`, read and acknowledge them with `pine_board_read` before continuing and reply via `pine_board_post` when needed. Share file references with `pine_open` and record decisions with `pine_research_save`.
 
 If you receive `CONFIRMATION_REQUIRED` or an approval request, ask the user and follow the existing approval flow. For a Hub startup or connectivity failure, report `pine doctor --json` and the connection error.

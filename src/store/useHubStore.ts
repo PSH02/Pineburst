@@ -853,9 +853,11 @@ function applyEvent(event: HubEvent): void {
     case "board_message_updated":
       setStore((prev) => {
         const index = prev.board.findIndex((item) => item.id === event.payload.id);
-        const board = index < 0
-          ? [...prev.board, event.payload]
-          : prev.board.map((item, i) => i === index ? event.payload : item);
+        const board = (
+          index < 0
+            ? [...prev.board, event.payload]
+            : prev.board.map((item, i) => (i === index ? event.payload : item))
+        ).slice(-500);
         return { ...prev, connected: true, board };
       });
       break;
@@ -884,20 +886,11 @@ function applyEvent(event: HubEvent): void {
           prev.proactiveStatus && nextProactiveEnabled !== undefined
             ? { ...prev.proactiveStatus, enabled: nextProactiveEnabled }
             : prev.proactiveStatus;
-        const branchAllowed = Boolean(
-          event.payload.hooks?.enabled ||
-            event.payload.librarian?.enabled ||
-            prev.activeBranch,
-        );
         return {
           ...prev,
           connected: true,
           config: event.payload,
           proactiveStatus: nextProactiveStatus,
-          centerMode:
-            !branchAllowed && prev.centerMode !== "code"
-              ? "code"
-              : prev.centerMode,
         };
       });
       break;
@@ -1218,7 +1211,7 @@ export const hubActions = {
       }
       return {
         ...prev,
-        board: [...prev.board, created],
+        board: [...prev.board, created].slice(-500),
       };
     });
     return created;
@@ -1657,7 +1650,6 @@ export const hubActions = {
     setStore((prev) => ({
       ...prev,
       uiMode: mode,
-      centerMode: mode === "clean" && prev.centerMode !== "code" ? "code" : prev.centerMode,
     }));
   },
 

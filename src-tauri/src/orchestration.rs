@@ -1428,6 +1428,7 @@ async fn run_verify_stage(state: &Arc<HubState>, run_id: &str) -> bool {
                     inputs: None,
                     // Never auto-confirm: destructive levers stop with CONFIRMATION_REQUIRED.
                     confirmed: Some(false),
+                    skip_board_post: Some(true),
                 };
                 match crate::worker_pool::run_lever(state.clone(), req).await {
                     Ok(resp) => OrchestrationLeverResult {

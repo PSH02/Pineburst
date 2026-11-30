@@ -718,6 +718,8 @@ pub struct RunLeverRequest {
     pub inputs: Option<HashMap<String, serde_json::Value>>,
     #[serde(default)]
     pub confirmed: Option<bool>,
+    #[serde(default)]
+    pub skip_board_post: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -797,6 +799,24 @@ fn default_base_branches() -> Vec<String> {
     vec!["main".to_string(), "master".to_string()]
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardConfig {
+    #[serde(default = "default_auto_post_events")]
+    pub auto_post_events: bool,
+}
+
+impl Default for BoardConfig {
+    fn default() -> Self {
+        Self {
+            auto_post_events: default_auto_post_events(),
+        }
+    }
+}
+
+fn default_auto_post_events() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PineburstConfig {
     #[serde(default)]
@@ -821,6 +841,8 @@ pub struct PineburstConfig {
     pub proactive: ProactiveConfig,
     #[serde(default)]
     pub git: GitConfig,
+    #[serde(default)]
+    pub board: BoardConfig,
     #[serde(default)]
     pub adversarial_gate: AdversarialGateConfig,
     #[serde(default)]

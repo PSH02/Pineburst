@@ -761,6 +761,9 @@ export interface PineburstConfig {
   orchestration?: OrchestrationConfig;
   proactive?: ProactiveConfig;
   git?: GitConfig;
+  board?: {
+    auto_post_events?: boolean;
+  };
   adversarial_gate?: AdversarialGateConfig;
   taste_compiler?: TasteCompilerConfig;
   speculative?: SpeculativeConfig;
