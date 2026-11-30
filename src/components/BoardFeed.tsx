@@ -1,4 +1,6 @@
 import { WorktreeActions } from "./WorktreeLandModal";
+import { DecisionCard } from "./DecisionCard";
+import { hubActions } from "../store/useHubStore";
 import {
   Fragment,
   useEffect,
@@ -37,6 +39,7 @@ import type {
   AvailableWorkerInfo,
   BoardMessage,
   BoardPostRequest,
+  DecisionSummary,
   DiffStat,
   DispatchWorkerRequest,
   ProactiveStatus,
@@ -136,6 +139,8 @@ interface WorkerEvidenceMetadata {
   branchName: string | null;
   diffStat: DiffStat | null;
   changedFiles: string[];
+  battleTested: boolean;
+  decisionSummary: DecisionSummary | null;
 }
 
 interface BriefingIssuedMetadata {
@@ -285,6 +290,11 @@ function parseWorkerEvidenceMetadata(
     branchName: nonEmptyString(metadata.branch_name),
     diffStat: parseDiffStat(metadata.diff_stat),
     changedFiles: stringList(metadata.changed_files),
+    battleTested: Boolean(metadata.battle_tested),
+    decisionSummary:
+      metadata.decision_summary && typeof metadata.decision_summary === "object"
+        ? (metadata.decision_summary as DecisionSummary)
+        : null,
   };
 }
 
@@ -792,6 +802,29 @@ function WorkerEvidenceCard({
             </>
           )}
         </div>
+      )}
+
+      {/* 10-Second Executive Review DecisionCard */}
+      {evidence.decisionSummary && (
+        <DecisionCard
+          summary={evidence.decisionSummary}
+          compact
+          onInspectFile={(path, wt) => {
+            if (onViewDiff) {
+              onViewDiff(path, evidence.workerId ?? undefined, wt ?? evidence.worktreePath);
+            } else {
+              onOpenRelatedPath(path, evidence.workerId ?? undefined);
+            }
+          }}
+          onRunBreaker={(wt, wid, jid) =>
+            hubActions.runAdversarialVerify({
+              worktree_path: wt,
+              builder_worker_id: wid,
+              job_id: jid,
+              force: true,
+            })
+          }
+        />
       )}
 
       {/* Clickable Changed Files */}

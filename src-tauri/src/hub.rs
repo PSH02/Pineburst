@@ -325,6 +325,25 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/onboarding/detect", get(handle_onboarding_detect))
         .route("/api/setup/cli-status", get(handle_cli_status))
         .route("/api/setup/install-cli", post(handle_install_cli))
+        .route("/api/decision-card", post(handle_decision_card))
+        .route("/api/races", get(handle_list_races))
+        .route("/api/races/dispatch", post(handle_dispatch_race))
+        .route("/api/races/{race_id}/winner", post(handle_select_race_winner))
+        .route("/api/adversarial/verify", post(handle_adversarial_verify))
+        .route("/api/taste/rules", get(handle_list_taste_rules))
+        .route("/api/taste/compile", post(handle_compile_taste_rules))
+        .route(
+            "/api/taste/rules/{id}/decision",
+            post(handle_decide_taste_rule),
+        )
+        .route("/api/taste/signals", post(handle_record_taste_signal))
+        .route("/api/speculative/inbox", get(handle_list_speculative_inbox))
+        .route("/api/speculative/trigger", post(handle_trigger_speculative))
+        .route(
+            "/api/speculative/{id}/discard",
+            post(handle_discard_speculative),
+        )
+        .route("/api/cost-savings", get(handle_cost_savings))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -650,6 +669,12 @@ async fn handle_pulse(
         tokio::spawn(async move {
             let _ = crate::proactive::record_edit_and_check_hygiene(st, &path, diff_lines).await;
         });
+        crate::worker_pool::maybe_trigger_pulse_auto_breaker(
+            state.clone(),
+            &cursor.agent_id,
+            &cursor.path,
+            diff_lines,
+        );
     }
     Json(cursor)
 }
@@ -1203,6 +1228,124 @@ async fn handle_install_cli() -> Result<Json<CliInstallStatus>, ApiError> {
     crate::setup::install_cli_symlink()
         .map(Json)
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e, false))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CompileTasteHttpRequest {
+    #[serde(default)]
+    min_occurrences: Option<u32>,
+}
+
+async fn handle_decision_card(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<crate::models::DecisionCardRequest>,
+) -> Result<Json<crate::models::DecisionSummary>, ApiError> {
+    crate::reviews::build_decision_summary(&state, &req)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_list_races(
+    State(state): State<Arc<HubState>>,
+) -> Json<Vec<crate::models::RaceSession>> {
+    Json(state.list_races())
+}
+
+async fn handle_dispatch_race(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<crate::models::RaceDispatchRequest>,
+) -> Result<Json<crate::models::RaceSession>, ApiError> {
+    crate::worker_pool::dispatch_race(state, req)
+        .await
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_select_race_winner(
+    State(state): State<Arc<HubState>>,
+    AxumPath(race_id): AxumPath<String>,
+    Json(req): Json<crate::models::RaceSelectWinnerRequest>,
+) -> Result<Json<crate::models::RaceSession>, ApiError> {
+    crate::worker_pool::select_race_winner(state, &race_id, req)
+        .await
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_adversarial_verify(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<crate::models::AdversarialVerifyRequest>,
+) -> Result<Json<crate::models::AdversarialGateResult>, ApiError> {
+    crate::worker_pool::run_adversarial_gate(state, req)
+        .await
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_list_taste_rules(
+    State(state): State<Arc<HubState>>,
+) -> Json<Vec<crate::models::TasteRule>> {
+    Json(state.list_taste_rules())
+}
+
+async fn handle_compile_taste_rules(
+    State(state): State<Arc<HubState>>,
+    body: Option<Json<CompileTasteHttpRequest>>,
+) -> Result<Json<crate::models::TasteCompileReport>, ApiError> {
+    let min_occ = body.and_then(|Json(b)| b.min_occurrences);
+    crate::taste_compiler::compile_taste_rules(&state, min_occ)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e, false))
+}
+
+async fn handle_decide_taste_rule(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<crate::models::TasteRuleDecisionRequest>,
+) -> Result<Json<crate::models::TasteRule>, ApiError> {
+    crate::taste_compiler::decide_taste_rule(&state, &id, req)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_record_taste_signal(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<crate::models::RecordTasteSignalRequest>,
+) -> Result<Json<crate::models::TasteSignal>, ApiError> {
+    crate::taste_compiler::record_signal(&state, req)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_list_speculative_inbox(
+    State(state): State<Arc<HubState>>,
+) -> Json<Vec<crate::models::SpeculativeItem>> {
+    Json(state.list_speculative_inbox())
+}
+
+async fn handle_trigger_speculative(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<crate::models::TriggerSpeculativeRequest>,
+) -> Result<Json<Option<crate::models::SpeculativeItem>>, ApiError> {
+    crate::proactive::trigger_speculative_execution(state, req)
+        .await
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_discard_speculative(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<bool>, ApiError> {
+    crate::proactive::discard_speculative_item(&state, &id)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_cost_savings(
+    State(state): State<Arc<HubState>>,
+) -> Json<crate::models::CostSavingsReport> {
+    Json(state.cost_savings_report())
 }
 
 async fn handle_events(
@@ -2366,8 +2509,12 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 18);
+        assert_eq!(tool_names.len(), 22);
         assert!(tool_names.contains(&"pine_open".to_string()));
+        assert!(tool_names.contains(&"pine_race_dispatch".to_string()));
+        assert!(tool_names.contains(&"pine_adversarial_verify".to_string()));
+        assert!(tool_names.contains(&"pine_decision_card".to_string()));
+        assert!(tool_names.contains(&"pine_taste_compile".to_string()));
         assert!(!tool_names.contains(&"pine_catalog".to_string()));
         assert!(!tool_names.contains(&"pine_claim".to_string()));
         assert!(!tool_names.contains(&"pine_proactive_status".to_string()));

@@ -10,12 +10,12 @@ use uuid::Uuid;
 
 use crate::models::{
     AgentSession, AgentStatus, BoardMessage, BranchGraph, BurstWidget, BurstWidgetKind,
-    CatalogSnapshot, CodeLocation, HubEvent, HubStateSnapshot, InlineNote, LineDiff,
-    PineburstConfig, ProactiveRuntimeState, ProactiveStatus, ProjectAgentBadge,
+    CatalogSnapshot, CodeLocation, CostSavingsReport, HubEvent, HubStateSnapshot, InlineNote,
+    LineDiff, PineburstConfig, ProactiveRuntimeState, ProactiveStatus, ProjectAgentBadge,
     ProjectEntry, ProjectRegistry, ProjectRegistrySnapshot, ProjectView, PulseAction, PulseCursor,
-    PulseRequest, QaEntry, ResourceLease, StreamChunk, StreamRun, StreamStatus, TidyPlan,
-    TrajectoryEvent, TrajectoryKind, WorkerJob, WorkerJobStatus, WorkerPoolSnapshot,
-    WorkerStatus, WorkerView,
+    PulseRequest, QaEntry, RaceSession, ResourceLease, SpeculativeItem, StreamChunk, StreamRun,
+    StreamStatus, TasteRule, TidyPlan, TrajectoryEvent, TrajectoryKind, WorkerJob, WorkerJobStatus,
+    WorkerPoolSnapshot, WorkerStatus, WorkerView,
 };
 
 const AGENT_PALETTE: &[&str] = &[
@@ -172,6 +172,10 @@ pub struct HubState {
     pub proactive_runtime: RwLock<ProactiveRuntimeState>,
     pub active_playbook: RwLock<Option<String>>,
     pub project_registry: RwLock<ProjectRegistry>,
+    pub races: DashMap<String, RaceSession>,
+    pub taste_rules: RwLock<Vec<TasteRule>>,
+    pub speculative_inbox: DashMap<String, SpeculativeItem>,
+    pub cost_savings: RwLock<CostSavingsReport>,
     pub config: RwLock<PineburstConfig>,
     pub events_tx: broadcast::Sender<HubEvent>,
 }
@@ -200,7 +204,7 @@ fn contains_mention(content: &str, target: &str) -> bool {
             content_lower[end..]
                 .chars()
                 .next()
-                .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-')
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
         };
         if prev_ok && next_ok {
             return true;
@@ -282,6 +286,10 @@ impl HubState {
                 let _ = crate::config::save_project_registry(&project_registry);
             }
         }
+        let taste_rules = crate::taste_compiler::load_all_rules(&workspace_root, &config);
+        let mut cost_savings = CostSavingsReport::default();
+        cost_savings.daily_speculative_budget_usd = config.speculative.daily_budget_usd.max(0.0);
+        cost_savings.remaining_speculative_budget_usd = cost_savings.daily_speculative_budget_usd;
         Self {
             workspace_root: RwLock::new(workspace_root),
             hub_port: RwLock::new(hub_port),
@@ -317,6 +325,10 @@ impl HubState {
             proactive_runtime: RwLock::new(ProactiveRuntimeState::default()),
             active_playbook: RwLock::new(None),
             project_registry: RwLock::new(project_registry),
+            races: DashMap::new(),
+            taste_rules: RwLock::new(taste_rules),
+            speculative_inbox: DashMap::new(),
+            cost_savings: RwLock::new(cost_savings),
             config: RwLock::new(config),
             events_tx,
         }
@@ -596,6 +608,64 @@ impl HubState {
             Some(aid) => traj.iter().filter(|e| e.agent_id == aid).cloned().collect(),
             None => traj.clone(),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_agent_activity(
+        &self,
+        agent_id: &str,
+        status: AgentStatus,
+        kind: TrajectoryKind,
+        raw_path: &str,
+        start_line: u32,
+        end_line: u32,
+        title: Option<String>,
+        worktree_override: Option<&str>,
+    ) -> Option<TrajectoryEvent> {
+        let trimmed_agent = agent_id.trim();
+        let trimmed_path = raw_path.trim();
+        if trimmed_agent.is_empty() || trimmed_path.is_empty() {
+            return None;
+        }
+        let (_, norm_path, wt_path, branch_name) =
+            self.resolve_path_for_agent(Some(trimmed_agent), worktree_override, trimmed_path);
+        let start = start_line.max(1);
+        let end = end_line.max(start);
+
+        let agent = self.upsert_agent(
+            trimmed_agent.to_string(),
+            None,
+            None,
+            None,
+            status,
+            Some(norm_path.clone()),
+            Some(start),
+        );
+
+        let now = Utc::now();
+        let is_duplicate = {
+            let traj = self.trajectory.read().expect("trajectory lock poisoned");
+            traj.iter().rev().take(20).any(|ev| {
+                ev.agent_id == agent.id
+                    && ev.kind == kind
+                    && ev.path == norm_path
+                    && (now - ev.timestamp).num_seconds().abs() < 3
+            })
+        };
+        if is_duplicate {
+            return None;
+        }
+
+        Some(self.record_trajectory(
+            &agent,
+            kind,
+            &norm_path,
+            start,
+            end,
+            title,
+            wt_path.or(agent.worktree_path.clone()),
+            branch_name.or(agent.branch_name.clone()),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1164,6 +1234,10 @@ impl HubState {
             .expect("active_playbook lock poisoned")
             .clone();
         let project_registry = self.project_registry_snapshot();
+        let races = self.list_races();
+        let taste_rules = self.list_taste_rules();
+        let speculative_inbox = self.list_speculative_inbox();
+        let cost_savings = self.cost_savings_report();
 
         HubStateSnapshot {
             workspace_root: self.workspace_root().to_string_lossy().to_string(),
@@ -1193,8 +1267,145 @@ impl HubState {
             proactive_status,
             active_playbook,
             project_registry,
+            races,
+            taste_rules,
+            speculative_inbox,
+            cost_savings,
             config,
         }
+    }
+
+    pub fn upsert_race(&self, race: RaceSession) {
+        self.races.insert(race.race_id.clone(), race.clone());
+        self.emit(HubEvent::RaceUpdated(race));
+    }
+
+    pub fn list_races(&self) -> Vec<RaceSession> {
+        let mut races: Vec<RaceSession> = self.races.iter().map(|e| e.value().clone()).collect();
+        races.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        races.truncate(50);
+        races
+    }
+
+    pub fn get_race(&self, race_id: &str) -> Option<RaceSession> {
+        self.races.get(race_id).map(|e| e.value().clone())
+    }
+
+    pub fn list_taste_rules(&self) -> Vec<TasteRule> {
+        self.taste_rules
+            .read()
+            .expect("taste_rules lock poisoned")
+            .clone()
+    }
+
+    pub fn set_taste_rules(&self, rules: Vec<TasteRule>) {
+        *self.taste_rules.write().expect("taste_rules lock poisoned") = rules.clone();
+        self.emit(HubEvent::TasteRulesUpdated(rules));
+    }
+
+    pub fn upsert_speculative_item(&self, item: SpeculativeItem) {
+        self.speculative_inbox.insert(item.id.clone(), item);
+        self.emit(HubEvent::SpeculativeInboxUpdated(
+            self.list_speculative_inbox(),
+        ));
+    }
+
+    pub fn remove_speculative_item(&self, id: &str) -> Option<SpeculativeItem> {
+        let removed = self.speculative_inbox.remove(id).map(|(_, v)| v);
+        if removed.is_some() {
+            self.emit(HubEvent::SpeculativeInboxUpdated(
+                self.list_speculative_inbox(),
+            ));
+        }
+        removed
+    }
+
+    pub fn list_speculative_inbox(&self) -> Vec<SpeculativeItem> {
+        let mut items: Vec<SpeculativeItem> = self
+            .speculative_inbox
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        items.truncate(50);
+        items
+    }
+
+    pub fn cost_savings_report(&self) -> CostSavingsReport {
+        let cap = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .speculative
+            .daily_budget_usd
+            .max(0.0);
+        let mut report = self
+            .cost_savings
+            .read()
+            .expect("cost_savings lock poisoned")
+            .clone();
+        report.daily_speculative_budget_usd = cap;
+        report.remaining_speculative_budget_usd =
+            (cap - report.daily_speculative_spent_usd).max(0.0);
+        report
+    }
+
+    pub fn record_cost_routing_saving(
+        &self,
+        downgraded_retry: bool,
+        saved_usd: f64,
+        saved_hours: f64,
+    ) -> CostSavingsReport {
+        let cap = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .speculative
+            .daily_budget_usd
+            .max(0.0);
+        let report = {
+            let mut cs = self
+                .cost_savings
+                .write()
+                .expect("cost_savings lock poisoned");
+            cs.total_routed_tasks = cs.total_routed_tasks.saturating_add(1);
+            if downgraded_retry {
+                cs.fast_downgraded_retries = cs.fast_downgraded_retries.saturating_add(1);
+            }
+            cs.estimated_saved_usd += saved_usd.max(0.0);
+            cs.estimated_saved_hours += saved_hours.max(0.0);
+            cs.daily_speculative_budget_usd = cap;
+            cs.remaining_speculative_budget_usd =
+                (cap - cs.daily_speculative_spent_usd).max(0.0);
+            cs.updated_at = Utc::now();
+            cs.clone()
+        };
+        self.emit(HubEvent::CostSavingsUpdated(report.clone()));
+        report
+    }
+
+    pub fn record_speculative_spend(&self, spent_usd: f64) -> CostSavingsReport {
+        let cap = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .speculative
+            .daily_budget_usd
+            .max(0.0);
+        let report = {
+            let mut cs = self
+                .cost_savings
+                .write()
+                .expect("cost_savings lock poisoned");
+            cs.daily_speculative_spent_usd += spent_usd.max(0.0);
+            cs.daily_speculative_budget_usd = cap;
+            cs.remaining_speculative_budget_usd =
+                (cap - cs.daily_speculative_spent_usd).max(0.0);
+            cs.updated_at = Utc::now();
+            cs.clone()
+        };
+        self.emit(HubEvent::CostSavingsUpdated(report.clone()));
+        report
     }
 
     pub fn proactive_status(&self) -> ProactiveStatus {
@@ -1234,6 +1445,11 @@ impl HubState {
         self.pulses.clear();
         self.notes.clear();
         self.history.write().expect("history lock poisoned").clear();
+        self.trajectory
+            .write()
+            .expect("trajectory lock poisoned")
+            .clear();
+        self.trajectory_seq.store(0, Ordering::Relaxed);
         *self
             .active_location
             .write()
@@ -1245,12 +1461,19 @@ impl HubState {
         *self.catalog.write().expect("catalog lock poisoned") = None;
         self.tidy_plans.clear();
         self.leases.clear();
+        self.races.clear();
+        self.speculative_inbox.clear();
         *self
             .active_playbook
             .write()
             .expect("active_playbook lock poisoned") = None;
 
         *self.reviews.write().unwrap() = crate::reviews::load(&canon_new);
+        *self
+            .taste_rules
+            .write()
+            .expect("taste_rules lock poisoned") =
+            crate::taste_compiler::load_all_rules(&canon_new, &new_config);
         let reloaded_qa = crate::ask::load_qa_history(&canon_new);
         *self.qa_history.write().expect("qa_history lock poisoned") = reloaded_qa;
         self.worktree_land_status.clear();
@@ -1770,6 +1993,7 @@ mod tests {
             auto_worktree: false,
             fallback_worker_id: None,
             tier: crate::models::WorkerTier::Fast,
+            model_family: None,
             verify_cmd: None,
             max_verify_retries: 0,
             max_diff_lines: None,
@@ -1914,6 +2138,12 @@ mod tests {
                     verified: false,
                     verify_output: None,
                     diff_stat: None,
+                    battle_tested: false,
+                    adversarial_result: None,
+                    decision_summary: None,
+                    estimated_cost_usd: None,
+                    routed_tier: None,
+                    race_id: None,
                     summary: None,
                     error: None,
                     changed_files: Vec::new(),
@@ -1987,6 +2217,12 @@ mod tests {
                 verified: false,
                 verify_output: None,
                 diff_stat: None,
+                battle_tested: false,
+                adversarial_result: None,
+                decision_summary: None,
+                estimated_cost_usd: None,
+                routed_tier: None,
+                race_id: None,
                 summary: None,
                 error: None,
                 changed_files: Vec::new(),
@@ -2005,6 +2241,98 @@ mod tests {
         assert_eq!(board_a.len(), 1);
         assert_eq!(board_a[0].content, "msg in A");
         assert!(state.worker_jobs.contains_key("job-a"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn record_agent_activity_updates_active_file_and_deduplicates() {
+        let base = std::env::temp_dir().join(format!("pineburst-activity-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        let state = HubState::new_with_registry_opts(
+            base.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        );
+
+        let ev1 = state.record_agent_activity(
+            "antigravity",
+            AgentStatus::Editing,
+            TrajectoryKind::Edit,
+            "src/app.rs",
+            12,
+            24,
+            Some("Edit app".to_string()),
+            None,
+        );
+        assert!(ev1.is_some());
+
+        let agent = state.agents.get("antigravity").expect("agent exists");
+        assert_eq!(agent.status, AgentStatus::Editing);
+        assert_eq!(agent.active_file.as_deref(), Some("src/app.rs"));
+        assert_eq!(agent.active_line, Some(12));
+        drop(agent);
+
+        // Immediate duplicate within 3s is deduplicated
+        let ev2 = state.record_agent_activity(
+            "antigravity",
+            AgentStatus::Editing,
+            TrajectoryKind::Edit,
+            "src/app.rs",
+            12,
+            24,
+            None,
+            None,
+        );
+        assert!(ev2.is_none());
+        assert_eq!(state.get_trajectory(Some("antigravity")).len(), 1);
+
+        // Different path still records
+        let ev3 = state.record_agent_activity(
+            "antigravity",
+            AgentStatus::Reading,
+            TrajectoryKind::Read,
+            "src/lib.rs",
+            1,
+            10,
+            None,
+            None,
+        );
+        assert!(ev3.is_some());
+        assert_eq!(state.get_trajectory(Some("antigravity")).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn switch_workspace_clears_trajectory() {
+        let base = std::env::temp_dir().join(format!("pineburst-traj-clear-{}", Uuid::new_v4()));
+        let ws_a = base.join("a");
+        let ws_b = base.join("b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let state = HubState::new_with_registry_opts(
+            ws_a.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        );
+        state.record_agent_activity(
+            "opencode",
+            AgentStatus::Editing,
+            TrajectoryKind::Edit,
+            "src/main.rs",
+            1,
+            5,
+            None,
+            None,
+        );
+        assert_eq!(state.get_trajectory(None).len(), 1);
+
+        state.switch_workspace(ws_b, PineburstConfig::default());
+        assert!(state.get_trajectory(None).is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

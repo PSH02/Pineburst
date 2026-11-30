@@ -258,6 +258,7 @@
     "suggestedVerifyLabel": "기본 Verification Gate",
     "nothingDetected": "자동으로 탐지된 CLI 에이전트나 로컬 서버가 없습니다. 아래에서 직접 워커를 추가하세요.",
     "enableSelected": "Enable Selected (1-Click)",
+    "runTwoAgentBattle": "이 저장소에서 에이전트 2개 배틀 돌려보기",
     "defaultVerifyPresetName": "Verification Gate",
     "defaultVerifyPresetDesc": "온보딩 시 자동 생성된 기본 검증 레버"
   },

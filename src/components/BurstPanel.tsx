@@ -20,9 +20,20 @@ import type {
   AgentSession,
   BurstComponent,
   BurstWidget,
+  RaceSession,
   RunCommandRequest,
+  SpeculativeItem,
+  TasteRule,
+  WorkerJob,
+  WorkerView,
 } from "../types/pineburst";
 import { McpAppSandbox } from "./McpAppSandbox";
+import {
+  LatestDecisionHighlight,
+  RaceScorecardSection,
+  SpeculativeInboxSection,
+  TasteCompilerSection,
+} from "./SeatbeltPanels";
 import {
   FruitAvatar,
   PineappleMascot,
@@ -38,6 +49,12 @@ export interface BurstPanelProps {
   onOpenPresets: () => void;
   selectedAgentId?: string | null;
   agents?: AgentSession[];
+  workers?: WorkerView[];
+  workerJobs?: WorkerJob[];
+  races?: RaceSession[];
+  tasteRules?: TasteRule[];
+  speculativeInbox?: SpeculativeItem[];
+  onInspectFile?: (path: string, worktreePath?: string | null) => void;
   theme?: "dark" | "light";
 }
 
@@ -454,6 +471,12 @@ export function BurstPanel({
   onOpenPresets,
   selectedAgentId = null,
   agents = [],
+  workers = [],
+  workerJobs = [],
+  races = [],
+  tasteRules = [],
+  speculativeInbox = [],
+  onInspectFile,
   theme = "dark",
 }: BurstPanelProps) {
   const { t } = useTranslation();
@@ -637,6 +660,22 @@ export function BurstPanel({
 
       {/* Body */}
       <div className="flex-1 space-y-4 overflow-y-auto p-3">
+        {/* Pineburst v2.0 Seatbelt Sections: Ready Inbox, Latest Decision, Race Scorecard, Taste Rules */}
+        <SpeculativeInboxSection
+          items={speculativeInbox}
+          onInspectFile={onInspectFile}
+        />
+        <LatestDecisionHighlight
+          jobs={workerJobs}
+          onInspectFile={onInspectFile}
+        />
+        <RaceScorecardSection
+          races={races}
+          workers={workers}
+          onInspectFile={onInspectFile}
+        />
+        <TasteCompilerSection rules={tasteRules} />
+
         {visibleCount === 0 ? (
           <div className="rounded-2xl border border-dashed border-[var(--pb-border-strong)] bg-[var(--pb-elevated)]/65 p-5 text-center">
             <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--pb-border)] bg-[var(--pb-surface)] shadow-[var(--pb-shadow-sm)]">

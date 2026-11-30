@@ -258,6 +258,7 @@
     "suggestedVerifyLabel": "默认 Verification Gate",
     "nothingDetected": "未自动检测到支持的 CLI 智能体或本地服务，请在下方手动添加 Worker。",
     "enableSelected": "Enable Selected (1-Click)",
+    "runTwoAgentBattle": "在此仓库运行 2-Agent 竞赛",
     "defaultVerifyPresetName": "Verification Gate",
     "defaultVerifyPresetDesc": "工作区引导时生成的默认验证杠杆"
   },

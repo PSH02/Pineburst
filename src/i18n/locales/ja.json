@@ -258,6 +258,7 @@
     "suggestedVerifyLabel": "既定の Verification Gate",
     "nothingDetected": "対応する CLI エージェントやローカルサーバーが見つかりませんでした。手動でワーカーを追加してください。",
     "enableSelected": "Enable Selected (1-Click)",
+    "runTwoAgentBattle": "このリポジトリで2エージェントバトルを実行",
     "defaultVerifyPresetName": "Verification Gate",
     "defaultVerifyPresetDesc": "オンボーディング時に生成された既定の検証レバー"
   },

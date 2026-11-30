@@ -5182,7 +5182,15 @@ async fn worktree_landing_http_and_mcp_require_authorized_mutations() {
             assert!(message.contains("confirmed"));
         } else {
             assert_ne!(result["isError"], true, "{reply}");
-            assert_eq!(serde_json::from_str::<Value>(message).unwrap(), preview);
+            let mut mcp_val = serde_json::from_str::<Value>(message).unwrap();
+            let mut http_val = preview.clone();
+            if let Some(ds) = mcp_val.get_mut("decision_summary").and_then(Value::as_object_mut) {
+                ds.remove("generated_at");
+            }
+            if let Some(ds) = http_val.get_mut("decision_summary").and_then(Value::as_object_mut) {
+                ds.remove("generated_at");
+            }
+            assert_eq!(mcp_val, http_val);
         }
         assert!(source.is_dir());
     }

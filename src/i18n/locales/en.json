@@ -258,6 +258,7 @@
     "suggestedVerifyLabel": "Default Verification Gate",
     "nothingDetected": "No supported CLI agents or local servers were detected automatically. Add a worker manually below.",
     "enableSelected": "Enable Selected (1-Click)",
+    "runTwoAgentBattle": "Run 2-Agent Battle on this Repo",
     "defaultVerifyPresetName": "Verification Gate",
     "defaultVerifyPresetDesc": "Default verification lever generated during workspace onboarding"
   },

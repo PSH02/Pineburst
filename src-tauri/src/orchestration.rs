@@ -471,6 +471,7 @@ mod tests {
             auto_worktree: true,
             fallback_worker_id: None,
             tier: WorkerTier::Fast,
+            model_family: None,
             verify_cmd: Some("cargo check".to_string()),
             max_verify_retries: 1,
             max_diff_lines: Some(120),

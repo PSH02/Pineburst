@@ -14,9 +14,9 @@ const PROTOCOL_VERSION: &str = "2025-03-26";
 
 #[derive(Debug, Clone, Args)]
 pub struct ConnectionArgs {
-    /// Agent identity shown in Pineburst
-    #[arg(long, default_value = "agent")]
-    pub agent: String,
+    /// Agent identity shown in Pineburst (inferred from PINEBURST_AGENT / TERM_PROGRAM if omitted)
+    #[arg(long)]
+    pub agent: Option<String>,
     /// Project directory (defaults to the current directory)
     #[arg(long)]
     pub cwd: Option<PathBuf>,
@@ -26,6 +26,41 @@ pub struct ConnectionArgs {
     /// Start a headless Hub when no Hub is running
     #[arg(long)]
     pub headless: bool,
+}
+
+fn infer_cli_agent_name(explicit: Option<&str>) -> String {
+    if let Some(a) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return a.to_string();
+    }
+    if let Ok(env_agent) = std::env::var("PINEBURST_AGENT") {
+        let t = env_agent.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if std::env::var_os("ANTIGRAVITY_AGENT").is_some()
+        || std::env::var("TERM_PROGRAM")
+            .ok()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("antigravity"))
+    {
+        return "antigravity".to_string();
+    }
+    if std::env::var_os("CLAUDECODE").is_some() || std::env::var_os("CLAUDE_CODE").is_some() {
+        return "claude-code".to_string();
+    }
+    if std::env::var_os("OPENCODE").is_some() {
+        return "opencode".to_string();
+    }
+    if std::env::var_os("CODEX_CLI").is_some() {
+        return "codex".to_string();
+    }
+    if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+        let lower = tp.to_ascii_lowercase();
+        if lower.contains("cursor") {
+            return "cursor".to_string();
+        }
+    }
+    "agent".to_string()
 }
 
 #[derive(Debug, Clone, Args)]
@@ -79,8 +114,9 @@ impl Session {
         let cwd = resolve_effective_cwd(args.cwd);
         let port = resolve_hub_port(&client, args.port).await;
         ensure_hub_running(&client, port, cwd.as_ref(), args.headless).await?;
+        let resolved_agent = infer_cli_agent_name(args.agent.as_deref());
         let mut headers = build_base_headers(
-            &args.agent,
+            &resolved_agent,
             cwd.as_ref().map(|p| p.to_string_lossy()).as_deref(),
             None,
         );

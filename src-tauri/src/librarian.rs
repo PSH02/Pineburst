@@ -1884,6 +1884,12 @@ pub async fn build_briefing(
         None
     };
 
+    let taste_rules = if cfg.taste_compiler.enabled {
+        crate::taste_compiler::approved_instructions(&state)
+    } else {
+        Vec::new()
+    };
+
     let mut pkg = BriefingPackage {
         task: task.to_string(),
         max_tokens: budget,
@@ -1897,6 +1903,7 @@ pub async fn build_briefing(
         excluded_candidates,
         top_dirs: catalog.top_dirs,
         orchestration_hint,
+        taste_rules,
     };
 
     // Enforce approximate max_tokens budget (4 chars ~= 1 token) without stripping warnings/guards

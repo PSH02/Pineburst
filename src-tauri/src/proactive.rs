@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -514,6 +514,40 @@ pub async fn record_stream_failure_and_maybe_propose(
         det.last_failure_summary = Some((clean_target.clone(), err_tail.to_string(), now));
         (failure_count, tail_error_snippet(err_tail, 150))
     };
+
+    // Engine 4: Trigger speculative background shadow fix on test/build failure when enabled
+    {
+        let spec_cfg = state
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .speculative
+            .clone();
+        if spec_cfg.enabled
+            && spec_cfg
+                .triggers
+                .iter()
+                .any(|t| t == "test_failure" || (count >= thrashing_cfg.failure_threshold as usize && t == "thrashing"))
+        {
+            let st = state.clone();
+            let title = format!("Fix failure in {clean_target}");
+            let task = format!(
+                "Investigate and fix the recent failure in `{clean_target}`:\n{recent_tail}"
+            );
+            let source_ref = format!("failure:{clean_target}");
+            spawn_speculative_execution(
+                st,
+                crate::models::TriggerSpeculativeRequest {
+                    trigger: crate::models::SpeculativeTriggerKind::TestFailure,
+                    title,
+                    task,
+                    source_ref: Some(source_ref),
+                    related_path: None,
+                    verify_cmd: None,
+                },
+            );
+        }
+    }
 
     if thrashing_cfg.failure_threshold == 0 || count < thrashing_cfg.failure_threshold as usize {
         return None;
@@ -1081,6 +1115,342 @@ pub fn status(state: &HubState) -> ProactiveStatus {
     state.proactive_status()
 }
 
+// ============================================================================
+// Engine 4: Speculative Background Execution (Shadow Worktree Pre-Execution)
+// ============================================================================
+
+fn speculative_trigger_name(trigger: crate::models::SpeculativeTriggerKind) -> &'static str {
+    match trigger {
+        crate::models::SpeculativeTriggerKind::TestFailure => "test_failure",
+        crate::models::SpeculativeTriggerKind::TodoPine => "todo_pine",
+        crate::models::SpeculativeTriggerKind::AssignedIssue => "assigned_issue",
+        crate::models::SpeculativeTriggerKind::Thrashing => "thrashing",
+    }
+}
+
+fn select_speculative_worker(
+    state: &HubState,
+    allowed_tiers: &[crate::models::WorkerTier],
+) -> Option<WorkerView> {
+    let tiers = if allowed_tiers.is_empty() {
+        vec![crate::models::WorkerTier::Fast]
+    } else {
+        allowed_tiers.to_vec()
+    };
+    state
+        .workers
+        .iter()
+        .map(|e| e.value().clone())
+        .filter(|w| {
+            w.enabled
+                && w.status == WorkerStatus::Standby
+                && tiers.contains(&w.tier)
+        })
+        .min_by_key(|w| match w.tier {
+            crate::models::WorkerTier::Fast => 0,
+            crate::models::WorkerTier::Standard => 1,
+            crate::models::WorkerTier::Heavy => 2,
+        })
+}
+
+fn create_shadow_worktree(root: &Path, spec_id: &str) -> Result<(PathBuf, String), String> {
+    let wt_dir = root.join(".pineburst-worktrees").join(format!("spec-{spec_id}"));
+    if let Some(parent) = wt_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let branch = format!("pine/spec-{spec_id}");
+    let out = std::process::Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            &branch,
+            &wt_dir.to_string_lossy(),
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to spawn git worktree add: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok((wt_dir, branch))
+}
+
+fn silent_cleanup_shadow_worktree(root: &Path, wt_dir: &Path, branch: Option<&str>) {
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "remove", "--force", &wt_dir.to_string_lossy()])
+        .current_dir(root)
+        .output();
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune"])
+        .current_dir(root)
+        .output();
+    if let Some(br) = branch {
+        let _ = std::process::Command::new("git")
+            .args(["branch", "-D", br])
+            .current_dir(root)
+            .output();
+    }
+}
+
+pub fn spawn_speculative_execution(
+    state: Arc<HubState>,
+    req: crate::models::TriggerSpeculativeRequest,
+) {
+    let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        Box::pin(async move {
+            let _ = trigger_speculative_execution(state, req).await;
+        });
+    tokio::spawn(fut);
+}
+
+pub async fn trigger_speculative_execution(
+    state: Arc<HubState>,
+    req: crate::models::TriggerSpeculativeRequest,
+) -> Result<Option<crate::models::SpeculativeItem>, String> {
+    let cfg = state.config.read().expect("config lock poisoned").clone();
+    if !cfg.speculative.enabled {
+        return Ok(None);
+    }
+    let trigger_key = speculative_trigger_name(req.trigger);
+    if !cfg.speculative.triggers.is_empty()
+        && !cfg
+            .speculative
+            .triggers
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(trigger_key))
+    {
+        return Ok(None);
+    }
+
+    let Some(worker) = select_speculative_worker(&state, &cfg.speculative.allowed_tiers) else {
+        return Ok(None);
+    };
+
+    let estimated_cost = crate::worker_pool::estimate_tier_cost_usd(worker.tier);
+    let lease = crate::gatekeeper::try_acquire_budget_lease(
+        &state,
+        &worker.id,
+        estimated_cost,
+        300,
+        &format!("speculative:{trigger_key}"),
+    )?;
+
+    let spec_id = Uuid::new_v4().to_string()[..8].to_string();
+    let root = state.workspace_root();
+    let (wt_dir, branch_name) = match create_shadow_worktree(&root, &spec_id) {
+        Ok(pair) => pair,
+        Err(err) => {
+            crate::gatekeeper::release_resource(&state, Some(&lease.lease_id), None, None);
+            return Err(err);
+        }
+    };
+
+    let wt_str = wt_dir.to_string_lossy().to_string();
+    let now = Utc::now();
+    let mut item = crate::models::SpeculativeItem {
+        id: format!("spec-{spec_id}"),
+        trigger: req.trigger,
+        title: req.title.clone(),
+        summary: "Executing in isolated shadow worktree…".to_string(),
+        source_ref: req.source_ref.clone(),
+        worktree_path: wt_str.clone(),
+        branch_name: Some(branch_name.clone()),
+        worker_id: worker.id.clone(),
+        job_id: None,
+        status: crate::models::SpeculativeStatus::Running,
+        verified: false,
+        battle_tested: false,
+        estimated_cost_usd: estimated_cost,
+        decision_summary: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let verify_cmd = req
+        .verify_cmd
+        .clone()
+        .or_else(|| worker.verify_cmd.clone())
+        .or_else(|| cfg.worker_pool.default_verify_cmd.clone());
+
+    // Execute worker inside the shadow worktree (never touches main working tree)
+    let prompt = format!(
+        "[Speculative Shadow Run · {}]\nWork ONLY inside the shadow worktree `{}`.\nTask: {}",
+        trigger_key, wt_str, req.task
+    );
+
+    let run_ok = match &worker.runner {
+        WorkerRunnerConfig::Cli { command, args, .. } => {
+            let resolved_args = crate::worker_pool::substitute_cli_args(
+                args,
+                &prompt,
+                req.related_path.as_deref(),
+                &wt_str,
+            );
+            tokio::time::timeout(
+                Duration::from_secs(180),
+                tokio::process::Command::new(command)
+                    .args(&resolved_args)
+                    .current_dir(&wt_dir)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some_and(|o| o.status.success())
+        }
+        WorkerRunnerConfig::OpenaiCompatible { .. } => false,
+    };
+
+    state.record_speculative_spend(estimated_cost);
+
+    let verify_passed = if run_ok {
+        if let Some(ref cmd_str) = verify_cmd {
+            tokio::time::timeout(
+                Duration::from_secs(180),
+                tokio::process::Command::new("sh")
+                    .args(["-c", cmd_str])
+                    .current_dir(&wt_dir)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some_and(|o| o.status.success())
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+
+    let mut battle_tested = false;
+    if verify_passed && cfg.adversarial_gate.enabled {
+        if let Ok(adv) = crate::worker_pool::run_adversarial_gate(
+            state.clone(),
+            crate::models::AdversarialVerifyRequest {
+                worktree_path: wt_str.clone(),
+                builder_worker_id: Some(worker.id.clone()),
+                breaker_worker_id: None,
+                job_id: None,
+                max_rounds: Some(1),
+                force: Some(false),
+            },
+        )
+        .await
+        {
+            battle_tested = adv.survived || adv.status == "skipped";
+        }
+    } else if verify_passed {
+        battle_tested = true;
+    }
+
+    crate::gatekeeper::release_resource(&state, Some(&lease.lease_id), None, None);
+
+    // Anti-noise guardrail: silently discard speculative runs that fail verify or breaker!
+    if !run_ok || !verify_passed || !battle_tested {
+        silent_cleanup_shadow_worktree(&root, &wt_dir, Some(&branch_name));
+        return Ok(None);
+    }
+
+    let decision = crate::reviews::build_decision_summary(
+        &state,
+        &crate::models::DecisionCardRequest {
+            worktree_path: Some(wt_str.clone()),
+            job_id: None,
+            worker_id: Some(worker.id.clone()),
+        },
+    )
+    .ok();
+
+    item.status = crate::models::SpeculativeStatus::Ready;
+    item.verified = verify_passed;
+    item.battle_tested = battle_tested;
+    item.summary = decision
+        .as_ref()
+        .map(|d| d.headline.clone())
+        .unwrap_or_else(|| format!("Ready speculative fix for {}", req.title));
+    item.decision_summary = decision;
+    item.updated_at = Utc::now();
+
+    state.upsert_speculative_item(item.clone());
+    state.post_board_message_with_meta(
+        "system",
+        None,
+        format!("Ready Inbox · Speculative fix prepared: {}", item.title),
+        req.related_path,
+        Some(json!({
+            "kind": "speculative_ready",
+            "item": item,
+        })),
+    );
+
+    Ok(Some(item))
+}
+
+pub fn discard_speculative_item(state: &HubState, id: &str) -> Result<bool, String> {
+    let Some(item) = state.remove_speculative_item(id) else {
+        return Ok(false);
+    };
+    let root = state.workspace_root();
+    silent_cleanup_shadow_worktree(
+        &root,
+        Path::new(&item.worktree_path),
+        item.branch_name.as_deref(),
+    );
+    Ok(true)
+}
+
+/// Detect `TODO(pine): <task>` comments in a saved file and spawn a shadow speculative run.
+pub fn scan_file_for_todo_pine(state: Arc<HubState>, abs_path: &Path, norm_path: &str) {
+    let cfg = state.config.read().expect("config lock poisoned").speculative.clone();
+    if !cfg.enabled || !cfg.triggers.iter().any(|t| t == "todo_pine") {
+        return;
+    }
+    let Ok(content) = std::fs::read_to_string(abs_path) else {
+        return;
+    };
+    let Some((line_no, task_text)) = content.lines().enumerate().find_map(|(idx, line)| {
+        let pos = line.find("TODO(pine):")?;
+        let rest = line[pos + "TODO(pine):".len()..].trim();
+        (!rest.is_empty()).then(|| (idx + 1, rest.to_string()))
+    }) else {
+        return;
+    };
+
+    let source_ref = format!("{norm_path}:{line_no}");
+    if state
+        .list_speculative_inbox()
+        .iter()
+        .any(|i| i.source_ref.as_deref() == Some(source_ref.as_str()))
+    {
+        return;
+    }
+
+    let rel = norm_path.to_string();
+    tokio::spawn(async move {
+        let _ = trigger_speculative_execution(
+            state,
+            crate::models::TriggerSpeculativeRequest {
+                trigger: crate::models::SpeculativeTriggerKind::TodoPine,
+                title: format!("TODO(pine) in {rel}:{line_no}"),
+                task: format!("Resolve TODO(pine) at {rel}:{line_no}: {task_text}"),
+                source_ref: Some(source_ref),
+                related_path: Some(rel),
+                verify_cmd: None,
+            },
+        )
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1273,6 +1643,7 @@ mod tests {
             auto_worktree: false,
             fallback_worker_id: None,
             tier: WorkerTier::Fast,
+            model_family: None,
             verify_cmd: None,
             max_verify_retries: 0,
             max_diff_lines: None,

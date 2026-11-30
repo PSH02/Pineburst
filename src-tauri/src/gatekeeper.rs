@@ -489,6 +489,72 @@ pub fn check_soft_lock_on_pulse(
     Some(holder)
 }
 
+/// Enforce daily speculative budget via a Gatekeeper `budget:` lease.
+/// Always guards against exceeding `daily_budget_usd` and registers an active `budget:speculative`
+/// lease while the speculative shadow run executes.
+pub fn try_acquire_budget_lease(
+    state: &HubState,
+    agent_id: &str,
+    estimated_usd: f64,
+    ttl_sec: u64,
+    reason: &str,
+) -> Result<ResourceLease, String> {
+    let report = state.cost_savings_report();
+    let cap = report.daily_speculative_budget_usd;
+    if cap <= 0.0 || report.daily_speculative_spent_usd + estimated_usd > cap + f64::EPSILON {
+        return Err(format!(
+            "Speculative daily budget exhausted (${:.3} spent + ${:.3} > ${:.2} cap)",
+            report.daily_speculative_spent_usd, estimated_usd, cap
+        ));
+    }
+
+    let _guard = state.lease_claims.lock().expect("lease_claims poisoned");
+    reap_expired_leases(state);
+    let now = Utc::now();
+    let resource = "budget:speculative".to_string();
+
+    // Prevent concurrent speculative executions from overspending simultaneously
+    if let Some(holder) = state
+        .leases
+        .iter()
+        .map(|e| e.value().clone())
+        .find(|l| l.expires_at > now && l.resource == resource)
+    {
+        return Err(format!(
+            "budget:speculative lease already held by '{}'",
+            holder.agent_id
+        ));
+    }
+
+    let (agent_name, agent_avatar, agent_color) = state
+        .agents
+        .get(agent_id)
+        .map(|a| (a.name.clone(), a.avatar.clone(), a.color.clone()))
+        .unwrap_or_else(|| {
+            (
+                agent_id.to_string(),
+                HubState::avatar_for_agent(agent_id),
+                HubState::color_for_agent(agent_id),
+            )
+        });
+
+    let lease = ResourceLease {
+        lease_id: Uuid::new_v4().to_string(),
+        resource,
+        agent_id: agent_id.to_string(),
+        agent_name,
+        agent_avatar,
+        agent_color,
+        mode: LeaseMode::Exclusive,
+        acquired_at: now,
+        expires_at: now + ChronoDuration::seconds(ttl_sec.max(30) as i64),
+        reason: Some(reason.to_string()),
+    };
+    state.leases.insert(lease.lease_id.clone(), lease.clone());
+    state.emit(HubEvent::LeasesUpdated(active_leases_sorted(state, now)));
+    Ok(lease)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,8 +703,8 @@ mod tests {
         assert!(parsed.architecture_guard.enabled);
         assert!(parsed.gatekeeper.enabled);
         let serialized = serde_json::to_string(&parsed).unwrap();
-        assert!(!serialized.contains("reconsider_max_diff_lines"));
-        assert!(!serialized.contains("require_approval_for"));
+        assert!(!serialized.contains("\"reconsider_max_diff_lines\""));
+        assert!(!serialized.contains("\"require_approval_for\""));
     }
 
     #[test]
@@ -740,5 +806,27 @@ mod tests {
             },
         );
         assert_eq!(b3.status, ClaimStatus::Granted);
+    }
+
+    #[test]
+    fn budget_lease_enforces_daily_speculative_cap() {
+        let mut cfg = PineburstConfig::default();
+        cfg.speculative.daily_budget_usd = 0.05;
+        let state = HubState::new(PathBuf::from("/tmp"), 0, cfg);
+
+        let lease = try_acquire_budget_lease(&state, "fast-w", 0.02, 60, "speculative:test")
+            .expect("within budget");
+        assert_eq!(lease.resource, "budget:speculative");
+
+        // Concurrent speculative lease denied while active
+        let concurrent_err = try_acquire_budget_lease(&state, "fast-w2", 0.01, 60, "second");
+        assert!(concurrent_err.is_err());
+
+        release_resource(&state, Some(&lease.lease_id), None, None);
+        state.record_speculative_spend(0.045);
+
+        // Exceeds remaining $0.005 cap
+        let over_err = try_acquire_budget_lease(&state, "fast-w", 0.01, 60, "over cap");
+        assert!(over_err.is_err());
     }
 }

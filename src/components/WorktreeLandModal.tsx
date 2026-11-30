@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, X } from "lucide-react";
+import { AlertTriangle, ShieldCheck, X } from "lucide-react";
+import { DecisionCard } from "./DecisionCard";
 import { useTranslation } from "../i18n";
 import {
   discardWorktree,
@@ -262,6 +263,20 @@ function WorktreeLandModal({
                       uncommitted: preview.uncommitted_files.length,
                     })}</p>
                   </div>
+                  {preview.decision_summary && (
+                    <DecisionCard
+                      summary={preview.decision_summary}
+                      compact
+                      onRunBreaker={(wt, wid, jid) =>
+                        hubActions.runAdversarialVerify({
+                          worktree_path: wt,
+                          builder_worker_id: wid,
+                          job_id: jid,
+                          force: true,
+                        })
+                      }
+                    />
+                  )}
                   {preview.warning && <p className={warningClass}>{preview.warning}</p>}
                   {preview.conflicts.length > 0 ? (
                     <div className={warningClass}>
@@ -316,6 +331,12 @@ function WorktreeLandModal({
                           <input type="checkbox" checked={automerge} onChange={(event) => setAutomerge(event.target.checked)} />
                           {t("worktree.prAutomerge")}
                         </label>
+                        {config.pr_receipt?.enabled !== false && (
+                          <div className="flex items-center gap-1.5 rounded-lg border border-[var(--pb-accent)]/30 bg-[var(--pb-accent-soft)]/60 px-2.5 py-1.5 text-[11px] text-[var(--pb-accent)]">
+                            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                            <span>PR Verification Receipt will be attached automatically (verify, Breaker, blast radius, arch guard).</span>
+                          </div>
+                        )}
                       </div>
                     )}
                     <label className="flex items-center gap-2">

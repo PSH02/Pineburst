@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AdversarialGateResult,
+  AdversarialVerifyRequest,
   AskRequest,
   BoardMessage,
   BoardPostRequest,
@@ -10,7 +12,10 @@ import type {
   CatalogSnapshot,
   CliInstallStatus,
   CodeLocation,
+  CostSavingsReport,
   CreateReviewRequest,
+  DecisionCardRequest,
+  DecisionSummary,
   ReviewItem,
   ReviewQuery,
   ResolveReviewRequest,
@@ -25,16 +30,26 @@ import type {
   ProactiveTriggerId,
   ProjectRegistrySnapshot,
   QaEntry,
+  RaceDispatchRequest,
+  RaceSelectWinnerRequest,
+  RaceSession,
+  RecordTasteSignalRequest,
   RerunVerifyRequest,
   ResearchDoc,
   ResourceLease,
   RunCommandRequest,
   RunLeverRequest,
   RunLeverResponse,
+  SpeculativeItem,
   StreamRun,
+  TasteCompileReport,
+  TasteRule,
+  TasteRuleDecisionRequest,
+  TasteSignal,
   TidyPlan,
   ToggleWorkerRequest,
   TrajectoryEvent,
+  TriggerSpeculativeRequest,
   UpdateStatusPayload,
   WorkerConfig,
   WorkerJob,
@@ -832,4 +847,152 @@ export async function installCliSymlink(): Promise<CliInstallStatus> {
   return httpRequest<CliInstallStatus>("/api/setup/install-cli", {
     method: "POST",
   });
+}
+
+// ============================================================================
+// Pineburst v2.0 (Project Seatbelt) API Functions
+// ============================================================================
+
+export async function getDecisionCard(
+  req: DecisionCardRequest,
+): Promise<DecisionSummary> {
+  if (isTauri()) {
+    return invoke<DecisionSummary>("get_decision_card", { req });
+  }
+  return httpRequest<DecisionSummary>("/api/decision-card", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function listRaces(): Promise<RaceSession[]> {
+  if (isTauri()) {
+    return invoke<RaceSession[]>("list_races");
+  }
+  return httpRequest<RaceSession[]>("/api/races");
+}
+
+export async function dispatchRace(
+  req: RaceDispatchRequest,
+): Promise<RaceSession> {
+  if (isTauri()) {
+    return invoke<RaceSession>("dispatch_race", { req });
+  }
+  return httpRequest<RaceSession>("/api/races/dispatch", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function selectRaceWinner(
+  raceId: string,
+  req: RaceSelectWinnerRequest,
+): Promise<RaceSession> {
+  if (isTauri()) {
+    return invoke<RaceSession>("select_race_winner", { raceId, req });
+  }
+  return httpRequest<RaceSession>(
+    `/api/races/${encodeURIComponent(raceId)}/winner`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+export async function runAdversarialVerify(
+  req: AdversarialVerifyRequest,
+): Promise<AdversarialGateResult> {
+  if (isTauri()) {
+    return invoke<AdversarialGateResult>("run_adversarial_verify", { req });
+  }
+  return httpRequest<AdversarialGateResult>("/api/adversarial/verify", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function listTasteRules(): Promise<TasteRule[]> {
+  if (isTauri()) {
+    return invoke<TasteRule[]>("list_taste_rules");
+  }
+  return httpRequest<TasteRule[]>("/api/taste/rules");
+}
+
+export async function compileTasteRules(
+  minOccurrences?: number,
+): Promise<TasteCompileReport> {
+  if (isTauri()) {
+    return invoke<TasteCompileReport>("compile_taste_rules", {
+      minOccurrences: minOccurrences ?? null,
+    });
+  }
+  return httpRequest<TasteCompileReport>("/api/taste/compile", {
+    method: "POST",
+    body: JSON.stringify({ min_occurrences: minOccurrences }),
+  });
+}
+
+export async function decideTasteRule(
+  id: string,
+  req: TasteRuleDecisionRequest,
+): Promise<TasteRule> {
+  if (isTauri()) {
+    return invoke<TasteRule>("decide_taste_rule", { id, req });
+  }
+  return httpRequest<TasteRule>(
+    `/api/taste/rules/${encodeURIComponent(id)}/decision`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+export async function recordTasteSignal(
+  req: RecordTasteSignalRequest,
+): Promise<TasteSignal> {
+  if (isTauri()) {
+    return invoke<TasteSignal>("record_taste_signal", { req });
+  }
+  return httpRequest<TasteSignal>("/api/taste/signals", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function listSpeculativeInbox(): Promise<SpeculativeItem[]> {
+  if (isTauri()) {
+    return invoke<SpeculativeItem[]>("list_speculative_inbox");
+  }
+  return httpRequest<SpeculativeItem[]>("/api/speculative/inbox");
+}
+
+export async function triggerSpeculative(
+  req: TriggerSpeculativeRequest,
+): Promise<SpeculativeItem | null> {
+  if (isTauri()) {
+    return invoke<SpeculativeItem | null>("trigger_speculative", { req });
+  }
+  return httpRequest<SpeculativeItem | null>("/api/speculative/trigger", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function discardSpeculativeItem(id: string): Promise<boolean> {
+  if (isTauri()) {
+    return invoke<boolean>("discard_speculative_item", { id });
+  }
+  return httpRequest<boolean>(
+    `/api/speculative/${encodeURIComponent(id)}/discard`,
+    { method: "POST" },
+  );
+}
+
+export async function getCostSavings(): Promise<CostSavingsReport> {
+  if (isTauri()) {
+    return invoke<CostSavingsReport>("get_cost_savings");
+  }
+  return httpRequest<CostSavingsReport>("/api/cost-savings");
 }

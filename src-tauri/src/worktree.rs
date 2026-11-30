@@ -758,6 +758,7 @@ fn prepare_landing(
             can_land_squash,
             can_land_patch,
             warning,
+            decision_summary: None,
         },
         target_head,
         snapshot,
@@ -1089,7 +1090,17 @@ pub async fn preflight_worktree(
             .gatekeeper
             .protected_paths
             .clone();
-        Ok(prepare_landing(&target.root, &target.path, &protected, true)?.preview)
+        let mut preview = prepare_landing(&target.root, &target.path, &protected, true)?.preview;
+        preview.decision_summary = crate::reviews::build_decision_summary(
+            &state,
+            &crate::models::DecisionCardRequest {
+                worktree_path: Some(target.path.to_string_lossy().into_owned()),
+                job_id: target.job_id.clone(),
+                worker_id: target.worker_id.clone(),
+            },
+        )
+        .ok();
+        Ok(preview)
     })
     .await
     .map_err(invalid)?
@@ -1335,6 +1346,23 @@ fn push_worktree_and_open_pr(
     )?;
 
     let use_automerge = req.automerge.unwrap_or(pr_automerge_default);
+    let pr_receipt_cfg = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .pr_receipt
+        .clone();
+    let pr_body = crate::reviews::build_decision_summary(
+        state,
+        &crate::models::DecisionCardRequest {
+            worktree_path: Some(worktree_path.to_string_lossy().into_owned()),
+            job_id: req.job_id.clone(),
+            worker_id: req.worker_id.clone(),
+        },
+    )
+    .map(|summary| crate::reviews::render_pr_verification_receipt(&summary, &pr_receipt_cfg))
+    .unwrap_or_else(|_| "Created by Pineburst Worktree Landing.".to_string());
+
     let mut gh_cmd = Command::new("gh");
     gh_cmd
         .args([
@@ -1347,7 +1375,7 @@ fn push_worktree_and_open_pr(
             "--title",
             &title,
             "--body",
-            "Created by Pineburst Worktree Landing.",
+            &pr_body,
         ])
         .current_dir(worktree_path);
     if use_automerge {
@@ -1526,6 +1554,25 @@ pub async fn discard_worktree(
             message.push_str(&format!(" Cleanup incomplete. {err}"));
         }
         target.record(&state, WorktreeLandStatus::Discarded);
+        if state
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .taste_compiler
+            .enabled
+        {
+            crate::taste_compiler::record_signal_silent(
+                &state,
+                crate::models::TasteSignalKind::WorktreeRejected,
+                format!(
+                    "Discarded worktree from worker {}",
+                    target.worker_id.as_deref().unwrap_or("unknown")
+                ),
+                Some(target.path.to_string_lossy().into_owned()),
+                None,
+                vec!["worktree_rejected".to_string()],
+            );
+        }
         let metadata = json!({
             "kind": "worktree_discarded", "worktree_path": target.path, "worker_id": target.worker_id,
             "job_id": target.job_id,

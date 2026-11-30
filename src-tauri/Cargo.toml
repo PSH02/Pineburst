@@ -1,6 +1,6 @@
 [package]
 name = "pineburst"
-version = "0.1.0"
+version = "0.0.2"
 description = "Pineburst lightweight multi-agent coding workbench"
 authors = ["Pineburst"]
 edition = "2021"

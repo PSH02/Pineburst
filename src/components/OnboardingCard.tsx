@@ -10,11 +10,13 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Swords,
   Terminal,
   Upload,
 } from "lucide-react";
 import { useTranslation } from "../i18n";
 import { detectEnvironment, isTauri } from "../lib/api";
+import { hubActions } from "../store/useHubStore";
 import type {
   BurstPreset,
   DetectedCliAgent,
@@ -673,19 +675,42 @@ export function OnboardingCard({
               <span />
             )}
 
-            <button
-              type="button"
-              disabled={saving || detecting || selectedCount === 0}
-              onClick={() => void handleEnableSelected()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--pb-primary-bg)] px-4 py-2 text-xs font-semibold text-[var(--pb-primary-text)] shadow-[var(--pb-shadow-sm)] transition-all hover:bg-[var(--pb-primary-hover)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {saving ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Check className="h-3.5 w-3.5" />
-              )}
-              <span>{t("onboarding.enableSelected")}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={saving || detecting || selectedCount === 0}
+                onClick={() => void handleEnableSelected()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--pb-border-strong)] bg-[var(--pb-elevated)] px-3.5 py-2 text-xs font-semibold text-[var(--pb-text)] transition-all hover:bg-[var(--pb-hover)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {saving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                <span>{t("onboarding.enableSelected")}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={saving || detecting || selectedCount === 0}
+                onClick={async () => {
+                  await handleEnableSelected();
+                  try {
+                    await hubActions.dispatchRace({
+                      goal: "Inspect this repository, summarize key architecture risks, and propose a minimal verified improvement.",
+                      run_adversarial: true,
+                      wait_for_result: false,
+                    });
+                  } catch {
+                    // user can inspect error in BurstPanel
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--pb-primary-bg)] px-4 py-2 text-xs font-semibold text-[var(--pb-primary-text)] shadow-[var(--pb-shadow-sm)] transition-all hover:bg-[var(--pb-primary-hover)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Swords className="h-3.5 w-3.5" />
+                <span>{t("onboarding.runTwoAgentBattle")}</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

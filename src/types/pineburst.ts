@@ -256,6 +256,7 @@ export interface WorkerConfig {
   auto_worktree?: boolean;
   fallback_worker_id?: string | null;
   tier?: WorkerTier;
+  model_family?: string | null;
   verify_cmd?: string | null;
   max_verify_retries?: number;
   max_diff_lines?: number | null;
@@ -284,6 +285,7 @@ export interface WorkerView {
   auto_worktree: boolean;
   fallback_worker_id?: string | null;
   tier?: WorkerTier;
+  model_family?: string | null;
   verify_cmd?: string | null;
   max_verify_retries?: number;
   max_diff_lines?: number | null;
@@ -341,6 +343,7 @@ export interface WorktreePreflightResponse {
   can_land_patch: boolean;
   default_commit_message: string;
   warning: string | null;
+  decision_summary?: DecisionSummary | null;
 }
 
 export interface WorktreeLandRequest extends WorktreePreflightRequest {
@@ -399,6 +402,12 @@ export interface WorkerJob {
   verify_output?: string | null;
   verify_stream_id?: string | null;
   diff_stat?: DiffStat | null;
+  battle_tested?: boolean;
+  adversarial_result?: AdversarialGateResult | null;
+  decision_summary?: DecisionSummary | null;
+  estimated_cost_usd?: number | null;
+  routed_tier?: WorkerTier | null;
+  race_id?: string | null;
   started_at: string;
   finished_at?: string | null;
 }
@@ -622,6 +631,11 @@ export interface PineburstConfig {
   orchestration?: OrchestrationConfig;
   proactive?: ProactiveConfig;
   git?: GitConfig;
+  adversarial_gate?: AdversarialGateConfig;
+  taste_compiler?: TasteCompilerConfig;
+  speculative?: SpeculativeConfig;
+  pr_receipt?: PrReceiptConfig;
+  cost_router?: CostRouterConfig;
 }
 
 export interface PulseRequest {
@@ -986,6 +1000,10 @@ export interface HubStateSnapshot {
   proactive_status?: ProactiveStatus | null;
   active_playbook?: string | null;
   project_registry?: ProjectRegistrySnapshot;
+  races?: RaceSession[];
+  taste_rules?: TasteRule[];
+  speculative_inbox?: SpeculativeItem[];
+  cost_savings?: CostSavingsReport;
   config: PineburstConfig;
 }
 
@@ -1036,7 +1054,11 @@ export type HubEvent =
   | { type: "leases_updated"; payload: ResourceLease[] }
   | { type: "proactive_status_updated"; payload: ProactiveStatus }
   | { type: "catalog_updated"; payload: CatalogSnapshot }
-  | { type: "project_registry_updated"; payload: ProjectRegistrySnapshot };
+  | { type: "project_registry_updated"; payload: ProjectRegistrySnapshot }
+  | { type: "race_updated"; payload: RaceSession }
+  | { type: "taste_rules_updated"; payload: TasteRule[] }
+  | { type: "speculative_inbox_updated"; payload: SpeculativeItem[] }
+  | { type: "cost_savings_updated"; payload: CostSavingsReport };
 
 export type UpdatePhase =
   | "idle"
@@ -1094,4 +1116,293 @@ export interface EnvironmentDetectResult {
   local_servers: DetectedLocalServer[];
   suggested_verify_cmd: SuggestedVerifyCmd | null;
   cli_status: CliInstallStatus;
+}
+
+// ============================================================================
+// Pineburst v2.0 (Project Seatbelt) Types
+// ============================================================================
+
+export interface AdversarialGateConfig {
+  enabled: boolean;
+  require_different_model_family: boolean;
+  breaker_worker_id: string;
+  max_adversarial_rounds: number;
+  min_diff_lines_to_trigger: number;
+}
+
+export interface TasteCompilerConfig {
+  enabled: boolean;
+  auto_extract_from_reviews: boolean;
+  require_approval_for_new_rules: boolean;
+  share_in_repo_path: string;
+}
+
+export interface SpeculativeConfig {
+  enabled: boolean;
+  allowed_tiers: WorkerTier[];
+  daily_budget_usd: number;
+  triggers: string[];
+}
+
+export interface PrReceiptConfig {
+  enabled: boolean;
+  include_breaker_summary: boolean;
+  include_blast_radius: boolean;
+}
+
+export interface CostRouterConfig {
+  auto_downgrade_retries_to_fast: boolean;
+  track_estimated_savings: boolean;
+}
+
+export type DecisionSeverity = "high" | "medium" | "low";
+
+export interface KeyDecision {
+  id: string;
+  title: string;
+  category: string;
+  impact: string;
+  severity: DecisionSeverity;
+  path?: string | null;
+  detail?: string | null;
+  irreversible: boolean;
+}
+
+export type ProofArtifactKind =
+  | "test_run"
+  | "command_output"
+  | "diff_snapshot"
+  | "adversarial_gate"
+  | "architecture_guard"
+  | "ui_snapshot";
+
+export interface BehaviorProof {
+  kind: ProofArtifactKind;
+  title: string;
+  passed: boolean;
+  command?: string | null;
+  summary: string;
+  duration_ms?: number | null;
+  exit_code?: number | null;
+  before_snapshot?: string | null;
+  after_snapshot?: string | null;
+  metrics: Record<string, string>;
+}
+
+export interface AdversarialFinding {
+  title: string;
+  severity: DecisionSeverity;
+  category: string;
+  detail: string;
+  path?: string | null;
+  repro_test?: string | null;
+}
+
+export interface AdversarialGateResult {
+  status: string;
+  builder_worker_id: string;
+  builder_family: string;
+  breaker_worker_id?: string | null;
+  breaker_family?: string | null;
+  rounds_executed: number;
+  survived: boolean;
+  survival_score: number;
+  findings: AdversarialFinding[];
+  summary: string;
+  evaluated_at: string;
+}
+
+export interface DecisionSummary {
+  job_id?: string | null;
+  worker_id?: string | null;
+  worktree_path?: string | null;
+  branch_name?: string | null;
+  headline: string;
+  top_decisions: KeyDecision[];
+  proofs: BehaviorProof[];
+  diff_stat: DiffStat;
+  changed_files: string[];
+  verified: boolean;
+  battle_tested: boolean;
+  adversarial_result?: AdversarialGateResult | null;
+  arch_guard_violations: number;
+  generated_at: string;
+}
+
+export interface DecisionCardRequest {
+  worktree_path?: string | null;
+  job_id?: string | null;
+  worker_id?: string | null;
+}
+
+export interface AdversarialVerifyRequest {
+  worktree_path: string;
+  builder_worker_id?: string | null;
+  breaker_worker_id?: string | null;
+  job_id?: string | null;
+  max_rounds?: number | null;
+  force?: boolean | null;
+}
+
+export type RaceSessionStatus =
+  | "running"
+  | "completed"
+  | "winner_selected"
+  | "failed";
+
+export interface RaceCandidateScore {
+  worker_id: string;
+  worker_name: string;
+  model_family: string;
+  tier: WorkerTier;
+  job_id?: string | null;
+  worktree_path?: string | null;
+  branch_name?: string | null;
+  status: string;
+  verified: boolean;
+  battle_tested: boolean;
+  breaker_survival_score: number;
+  diff_stat: DiffStat;
+  arch_guard_violations: number;
+  duration_ms: number;
+  estimated_cost_usd: number;
+  composite_score: number;
+  summary?: string | null;
+  error?: string | null;
+  decision_summary?: DecisionSummary | null;
+}
+
+export interface RaceSession {
+  race_id: string;
+  goal: string;
+  related_path?: string | null;
+  status: RaceSessionStatus;
+  started_at: string;
+  finished_at?: string | null;
+  winner_worker_id?: string | null;
+  candidates: RaceCandidateScore[];
+}
+
+export interface RaceDispatchRequest {
+  goal: string;
+  worker_ids?: string[];
+  related_path?: string | null;
+  verify_cmd?: string | null;
+  run_adversarial?: boolean | null;
+  wait_for_result?: boolean | null;
+}
+
+export interface RaceSelectWinnerRequest {
+  worker_id: string;
+  reason?: string | null;
+  cleanup_losers?: boolean | null;
+  land_winner?: boolean | null;
+  land_mode?: WorktreeLandMode | null;
+  commit_message?: string | null;
+}
+
+export type TasteSignalKind =
+  | "review_comment"
+  | "direct_edit_diff"
+  | "race_selection"
+  | "worktree_rejected"
+  | "destructive_denied";
+
+export interface TasteSignal {
+  id: string;
+  kind: TasteSignalKind;
+  summary: string;
+  path?: string | null;
+  snippet?: string | null;
+  tags: string[];
+  created_at: string;
+}
+
+export type TasteRuleScope = "repo" | "global";
+export type TasteRuleStatus = "pending" | "approved" | "dismissed";
+
+export interface TasteRule {
+  id: string;
+  title: string;
+  instruction: string;
+  rationale: string;
+  scope: TasteRuleScope;
+  status: TasteRuleStatus;
+  confidence: number;
+  evidence_count: number;
+  source_signals: string[];
+  do_not_mimic_pattern?: string | null;
+  prefer_instead?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TasteCompileReport {
+  signals_analyzed: number;
+  newly_proposed: TasteRule[];
+  all_rules: TasteRule[];
+  draft_markdown_path: string;
+  repo_yaml_path: string;
+  global_yaml_path?: string | null;
+}
+
+export interface TasteRuleDecisionRequest {
+  approve: boolean;
+  scope?: TasteRuleScope | null;
+  add_to_arch_guard?: boolean | null;
+}
+
+export interface RecordTasteSignalRequest {
+  kind: TasteSignalKind;
+  summary: string;
+  path?: string | null;
+  snippet?: string | null;
+  tags?: string[];
+}
+
+export type SpeculativeTriggerKind =
+  | "test_failure"
+  | "todo_pine"
+  | "assigned_issue"
+  | "thrashing";
+
+export type SpeculativeStatus = "running" | "ready" | "landed" | "discarded";
+
+export interface SpeculativeItem {
+  id: string;
+  trigger: SpeculativeTriggerKind;
+  title: string;
+  summary: string;
+  source_ref?: string | null;
+  worktree_path: string;
+  branch_name?: string | null;
+  worker_id: string;
+  job_id?: string | null;
+  status: SpeculativeStatus;
+  verified: boolean;
+  battle_tested: boolean;
+  estimated_cost_usd: number;
+  decision_summary?: DecisionSummary | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TriggerSpeculativeRequest {
+  trigger: SpeculativeTriggerKind;
+  title: string;
+  task: string;
+  source_ref?: string | null;
+  related_path?: string | null;
+  verify_cmd?: string | null;
+}
+
+export interface CostSavingsReport {
+  total_routed_tasks: number;
+  fast_downgraded_retries: number;
+  estimated_saved_usd: number;
+  estimated_saved_hours: number;
+  daily_speculative_spent_usd: number;
+  daily_speculative_budget_usd: number;
+  remaining_speculative_budget_usd: number;
+  updated_at: string;
 }

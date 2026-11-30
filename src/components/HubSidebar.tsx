@@ -416,6 +416,9 @@ export function HubSidebar({
   const [trajectoryOpenOverride, setTrajectoryOpenOverride] = useState<
     boolean | null
   >(null);
+  const [allAgentsView, setAllAgentsView] = useState<
+    "auto" | "files" | "trajectory"
+  >("auto");
   const resizingRef = useRef<{ startX: number; startWidth: number } | null>(
     null,
   );
@@ -1192,15 +1195,118 @@ export function HubSidebar({
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">
-              <div className="flex items-center justify-between px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)]">
-                <span>{t("hub.recentFiles")}</span>
-                <span className="font-mono text-[10.5px] font-normal tabular-nums text-[var(--pb-text-faint)]">
-                  {history.length}
-                </span>
+              <div className="flex items-center justify-between gap-2 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)]">
+                <div className="inline-flex items-center gap-1 rounded-md bg-[var(--pb-subtle)] p-0.5 text-[10px] normal-case">
+                  <button
+                    type="button"
+                    onClick={() => setAllAgentsView("files")}
+                    className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      (allAgentsView === "files" ||
+                        (allAgentsView === "auto" &&
+                          (history.length > 0 || trajectory.length === 0)))
+                        ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
+                        : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
+                    }`}
+                  >
+                    {t("hub.recentFiles")} ({history.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllAgentsView("trajectory")}
+                    className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      (allAgentsView === "trajectory" ||
+                        (allAgentsView === "auto" &&
+                          history.length === 0 &&
+                          trajectory.length > 0))
+                        ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
+                        : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
+                    }`}
+                  >
+                    {t("hub.trajectory")} ({trajectory.length})
+                  </button>
+                </div>
               </div>
 
               <div className="flex-1 overflow-y-auto px-2 pb-3">
-                {history.length === 0 ? (
+                {allAgentsView === "trajectory" ||
+                (allAgentsView === "auto" &&
+                  history.length === 0 &&
+                  trajectory.length > 0) ? (
+                  trajectory.length === 0 ? (
+                    <div className="flex items-center gap-2 px-2 py-2 text-xs text-[var(--pb-text-faint)]">
+                      <Cpu className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                      <span>{t("code.noFileOpen")}</span>
+                    </div>
+                  ) : (
+                    <ul className="relative ml-2.5 space-y-0.5 border-l border-[var(--pb-border)] pl-3">
+                      {[...trajectory]
+                        .reverse()
+                        .slice(0, 60)
+                        .map((ev) => {
+                          const matchedAgent = agentById.get(ev.agent_id);
+                          return (
+                            <li key={ev.id} className="relative">
+                              <span
+                                className="absolute top-2.5 -left-[16px] h-1.5 w-1.5 rounded-full ring-2 ring-[var(--pb-surface)]"
+                                style={{
+                                  backgroundColor:
+                                    matchedAgent?.color ??
+                                    ev.agent_color ??
+                                    "var(--pb-accent)",
+                                }}
+                                aria-hidden="true"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onJumpToLocation({
+                                    path: ev.path,
+                                    start_line: ev.start_line,
+                                    end_line: ev.end_line,
+                                    title: ev.title ?? undefined,
+                                    agent_id: ev.agent_id,
+                                    worktree_path: ev.worktree_path ?? undefined,
+                                    branch_name: ev.branch_name ?? undefined,
+                                  })
+                                }
+                                title={`${ev.agent_name} · ${ev.path}:${ev.start_line}`}
+                                className="w-full rounded-lg px-2 py-1.5 text-left text-[var(--pb-text-muted)] transition-colors hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    <FruitAvatar
+                                      fruit={ev.agent_avatar || matchedAgent?.avatar}
+                                      agentId={ev.agent_id}
+                                      expression={statusToFruitExpression(
+                                        matchedAgent?.status,
+                                      )}
+                                      size={14}
+                                      className="shrink-0"
+                                    />
+                                    <TrajectoryKindLabel kind={ev.kind} />
+                                    <span className="truncate text-[11.5px] font-medium text-[var(--pb-text)]">
+                                      {ev.title || basename(ev.path)}
+                                    </span>
+                                  </span>
+                                  <span className="shrink-0 text-[10px] tabular-nums text-[var(--pb-text-faint)]">
+                                    {formatRelativeTime(ev.timestamp, nowMs)}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex items-center justify-between gap-1.5 pl-5">
+                                  <span className="truncate font-mono text-[10px] text-[var(--pb-text-muted)]">
+                                    {ev.path}:{ev.start_line}
+                                  </span>
+                                  <span className="truncate text-[10px] text-[var(--pb-text-faint)]">
+                                    {ev.agent_name}
+                                  </span>
+                                </div>
+                              </button>
+                            </li>
+                          );
+                        })}
+                    </ul>
+                  )
+                ) : history.length === 0 ? (
                   <div className="flex items-center gap-2 px-2 py-2 text-xs text-[var(--pb-text-faint)]">
                     <Cpu className="h-3.5 w-3.5 shrink-0 opacity-60" />
                     <span>{t("code.noFileOpen")}</span>

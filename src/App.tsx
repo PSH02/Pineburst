@@ -21,6 +21,9 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Wrench,
+  ShieldCheck,
+  Wallet,
 } from "lucide-react";
 import { BranchCanvas } from "./components/BranchCanvas";
 import { BurstPanel } from "./components/BurstPanel";
@@ -35,6 +38,7 @@ import {
 import { HubSidebar } from "./components/HubSidebar";
 import { OnboardingCard } from "./components/OnboardingCard";
 import { PresetModal } from "./components/PresetModal";
+import { SeatbeltFlowBar } from "./components/SeatbeltPanels";
 import { StreamDrawer } from "./components/StreamDrawer";
 import { UpdateModal } from "./components/UpdateModal";
 import { WorkerSettingsModal } from "./components/WorkerSettingsModal";
@@ -204,6 +208,13 @@ export function App() {
         return;
       }
 
+      if (key === "m" && e.shiftKey && !e.altKey) {
+        if (e.defaultPrevented) return;
+        e.preventDefault();
+        hubActions.toggleUiMode();
+        return;
+      }
+
       if (key === "c" && e.shiftKey && !e.altKey) {
         if (e.defaultPrevented) return;
         const customEvt = new CustomEvent("pineburst:agent-copy", {
@@ -296,15 +307,29 @@ export function App() {
         state.workspaceRoot
       : t("common.loading"));
 
+  const isWorkbenchMode = state.uiMode === "workbench";
   const proactiveEnabled =
-    state.config.proactive?.enabled ?? state.proactiveStatus?.enabled ?? false;
-  const gatekeeperEnabled = Boolean(state.config.gatekeeper?.enabled);
+    isWorkbenchMode &&
+    (state.config.proactive?.enabled ?? state.proactiveStatus?.enabled ?? false);
+  const gatekeeperEnabled =
+    isWorkbenchMode && Boolean(state.config.gatekeeper?.enabled);
   const hooksEnabled = Boolean(state.config.hooks?.enabled);
-  const branchFeatureEnabled = Boolean(
-    state.config.hooks?.enabled ||
-      state.config.librarian?.enabled ||
-      state.activeBranch,
-  );
+  const branchFeatureEnabled =
+    isWorkbenchMode &&
+    Boolean(
+      state.config.hooks?.enabled ||
+        state.config.librarian?.enabled ||
+        state.activeBranch,
+    );
+  const runningLanesCount = state.workerPool.jobs.filter(
+    (j) => j.status === "running" || j.status === "verifying",
+  ).length;
+  const readyDecisionCount =
+    state.workerPool.jobs.filter((j) => j.decision_summary != null).length +
+    state.speculativeInbox.filter((i) => i.status === "ready").length;
+  const showCostSavings =
+    state.config.cost_router?.track_estimated_savings !== false &&
+    state.costSavings != null;
   const isStandbyWorkspace = (() => {
     const normalized = state.workspaceRoot
       .replace(/\\/g, "/")
@@ -631,6 +656,44 @@ export function App() {
             </div>
           )}
 
+          {/* FinOps Cost & Quota Router Savings Pill */}
+          {showCostSavings && state.costSavings && (
+            <div
+              title={`Smart Cost Router: ${state.costSavings.total_routed_tasks} routed · ${state.costSavings.fast_downgraded_retries} downgraded retries · Speculative cap $${state.costSavings.daily_speculative_budget_usd.toFixed(2)}/day ($${state.costSavings.remaining_speculative_budget_usd.toFixed(2)} left)`}
+              className="hidden h-7 items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2 font-mono text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300 lg:inline-flex"
+            >
+              <Wallet className="h-3 w-3 shrink-0" />
+              <span>
+                ${state.costSavings.estimated_saved_usd.toFixed(2)} ·{" "}
+                {state.costSavings.estimated_saved_hours.toFixed(1)}h saved
+              </span>
+            </div>
+          )}
+
+          {/* Clean Mode / Power Workbench Mode Toggle (Cmd/Ctrl+Shift+M) */}
+          <button
+            type="button"
+            onClick={() => hubActions.toggleUiMode()}
+            title="Toggle Clean Mode vs Power Workbench (Cmd/Ctrl+Shift+M)"
+            className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors active:scale-95 ${
+              isWorkbenchMode
+                ? "border-[var(--pb-border-strong)] bg-[var(--pb-subtle)] text-[var(--pb-text)]"
+                : "border-[var(--pb-accent)]/35 bg-[var(--pb-accent-soft)] text-[var(--pb-accent)]"
+            }`}
+          >
+            {isWorkbenchMode ? (
+              <>
+                <Wrench className="h-3 w-3 shrink-0" />
+                <span className="hidden sm:inline">Workbench</span>
+              </>
+            ) : (
+              <>
+                <ShieldCheck className="h-3 w-3 shrink-0" />
+                <span className="hidden sm:inline">Clean</span>
+              </>
+            )}
+          </button>
+
           {/* Agent-Friendly Copy (Cmd/Ctrl+C) Default Toggle */}
           <button
             type="button"
@@ -753,11 +816,27 @@ export function App() {
                 </span>
               </>
             ) : (
-              <span>v{updateStatus?.current_version ?? "0.1.0"}</span>
+              <span>v{updateStatus?.current_version ?? "0.0.2"}</span>
             )}
           </button>
         </div>
       </header>
+
+      {/* Surface Compression 4-Step Flow Bar (Clean Mode) */}
+      {!isWorkbenchMode && (
+        <SeatbeltFlowBar
+          inboxCount={state.speculativeInbox.filter((i) => i.status === "ready").length}
+          runningLanesCount={runningLanesCount}
+          readyDecisionCount={readyDecisionCount}
+          onSelectStep={(step) => {
+            if (step === "inbox" || step === "lanes") {
+              hubActions.setBurstCollapsed(false);
+            } else if (step === "decision" || step === "land") {
+              hubActions.setActiveHubTab("board");
+            }
+          }}
+        />
+      )}
 
       {/* Main 3-Column Row (Hub Sidebar | Center Workbench | Burst Panel) */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -1111,6 +1190,19 @@ export function App() {
           collapsed={state.burstCollapsed}
           selectedAgentId={state.selectedAgentId}
           agents={state.agents}
+          workers={state.workerPool.workers}
+          workerJobs={state.workerPool.jobs}
+          races={state.races}
+          tasteRules={state.tasteRules}
+          speculativeInbox={state.speculativeInbox}
+          onInspectFile={(path, worktreePath) => {
+            hubActions.jumpToLocation({
+              path,
+              start_line: 1,
+              end_line: 1,
+              worktree_path: worktreePath ?? undefined,
+            });
+          }}
           theme={state.theme}
           onToggleCollapse={() =>
             hubActions.setBurstCollapsed(!state.burstCollapsed)
