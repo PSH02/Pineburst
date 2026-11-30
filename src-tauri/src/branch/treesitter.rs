@@ -80,6 +80,8 @@ struct SymbolDef {
     end_line: u32,
     name_line_0: u32,
     name_col_0: u32,
+    start_byte: usize,
+    end_byte: usize,
     parent_name: Option<String>,
     calls: Vec<CallTarget>,
     refs: Vec<RefTarget>,
@@ -245,13 +247,25 @@ fn collect_workspace_files(workspace_root: &Path, norm_target: &str) -> Vec<(Str
     let clean_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
+    walk_source_files(&clean_root, &clean_root, MAX_WORKSPACE_FILES, &mut seen, &mut result);
+
+    result
+}
+
+/// Breadth-first walk of supported source files under `start_dir`, skipping ignored/hidden
+/// directories and oversized files, appending `(rel_path, abs_path)` until `max_files` is reached.
+/// Returns true when the walk stopped early because the cap was hit.
+fn walk_source_files(
+    clean_root: &Path,
+    start_dir: &Path,
+    max_files: usize,
+    seen: &mut HashSet<String>,
+    result: &mut Vec<(String, std::path::PathBuf)>,
+) -> bool {
     let mut queue = VecDeque::new();
-    queue.push_back(clean_root.clone());
+    queue.push_back(start_dir.to_path_buf());
 
     while let Some(dir) = queue.pop_front() {
-        if result.len() >= MAX_WORKSPACE_FILES {
-            break;
-        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -259,9 +273,6 @@ fn collect_workspace_files(workspace_root: &Path, norm_target: &str) -> Vec<(Str
         sorted_entries.sort_by_key(|e| e.file_name());
 
         for entry in sorted_entries {
-            if result.len() >= MAX_WORKSPACE_FILES {
-                break;
-            }
             let path = entry.path();
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
@@ -272,7 +283,7 @@ fn collect_workspace_files(workspace_root: &Path, norm_target: &str) -> Vec<(Str
                 }
                 queue.push_back(path);
             } else if path.is_file() {
-                let rel = match path.strip_prefix(&clean_root) {
+                let rel = match path.strip_prefix(clean_root) {
                     Ok(r) => r.to_string_lossy().replace('\\', "/"),
                     Err(_) => continue,
                 };
@@ -284,13 +295,15 @@ fn collect_workspace_files(workspace_root: &Path, norm_target: &str) -> Vec<(Str
                         continue;
                     }
                 }
+                if result.len() >= max_files {
+                    return true;
+                }
                 seen.insert(rel.clone());
                 result.push((rel, path));
             }
         }
     }
-
-    result
+    false
 }
 
 fn extract_file_symbols(rel_path: &str, content: &str, lang: SourceLang) -> Vec<SymbolDef> {
@@ -346,6 +359,8 @@ impl<'a> ExtractCtx<'a> {
             end_line,
             name_line_0: name_pos.row as u32,
             name_col_0: name_pos.column as u32,
+            start_byte: span_node.start_byte(),
+            end_byte: span_node.end_byte(),
             parent_name,
             calls: Vec::new(),
             refs: Vec::new(),
@@ -1363,4 +1378,349 @@ fn push_unique_edge(
             relation: relation.to_string(),
         });
     }
+}
+
+// ============================================================================
+// Workspace-wide L0 symbol table (consumed by the Semantic Tree Graph builder)
+// ============================================================================
+
+/// One L0 code symbol extracted across the workspace, with a BranchNode-compatible `id`
+/// (`path::name:start_line`) and a line-independent `key` (`path::Parent.name`) for caching.
+#[derive(Debug, Clone)]
+pub struct WorkspaceSymbol {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub parent_name: Option<String>,
+    pub is_public: bool,
+    /// Declaration header (text up to the body opener), whitespace-collapsed.
+    pub signature: String,
+    /// First line of the leading doc comment / docstring, if any.
+    pub doc: Option<String>,
+    /// Raw source text of the symbol span.
+    pub body: String,
+    /// Source text with comments and all whitespace removed (Merkle hash input).
+    pub normalized_body: String,
+}
+
+/// A resolved relation between two symbols in a `WorkspaceSymbolTable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRelation {
+    pub source: usize,
+    pub target: usize,
+    /// `"calls"` or `"references"`.
+    pub relation: &'static str,
+}
+
+impl WorkspaceRelation {
+    /// The BranchEdge id this relation would have in a Branch symbol graph.
+    pub fn branch_edge_id(&self, symbols: &[WorkspaceSymbol]) -> String {
+        format!(
+            "{}-[{}]->{}",
+            symbols[self.source].id, self.relation, symbols[self.target].id
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceSymbolTable {
+    pub symbols: Vec<WorkspaceSymbol>,
+    pub relations: Vec<WorkspaceRelation>,
+    pub files_scanned: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SymbolTableOptions {
+    /// Restrict the walk to this workspace-relative directory.
+    pub sub_dir: Option<String>,
+    /// Restrict extraction to exactly these workspace-relative files.
+    pub only_files: Option<Vec<String>>,
+    pub max_files: usize,
+    /// Include test files and `#[cfg(test)]` modules.
+    pub include_tests: bool,
+}
+
+/// Returns true for files that are conventionally test-only.
+pub fn is_test_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.split('/').any(|seg| seg == "tests" || seg == "__tests__" || seg == "test")
+        || file.starts_with("test_")
+        || file.ends_with("_test.py")
+        || file.ends_with("_test.rs")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+}
+
+/// Extract every symbol and its resolved `calls`/`references` relations across the scoped files.
+pub fn build_workspace_symbol_table(
+    workspace_root: &Path,
+    opts: &SymbolTableOptions,
+) -> WorkspaceSymbolTable {
+    let clean_root = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let max_files = if opts.max_files == 0 { 2000 } else { opts.max_files };
+
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut truncated = false;
+    if let Some(only) = &opts.only_files {
+        for rel in only {
+            let rel_norm = normalize_rel(&clean_root, rel);
+            let abs = clean_root.join(&rel_norm);
+            if abs.is_file() && SourceLang::from_path(&rel_norm).is_some() {
+                files.push((rel_norm, abs));
+            }
+        }
+    } else {
+        let start = match opts.sub_dir.as_deref().map(|d| d.trim_matches('/')) {
+            Some(d) if !d.is_empty() => clean_root.join(d),
+            _ => clean_root.clone(),
+        };
+        if start.is_dir() {
+            let mut seen = HashSet::new();
+            truncated = walk_source_files(&clean_root, &start, max_files, &mut seen, &mut files);
+        }
+    }
+
+    let mut raw: Vec<SymbolDef> = Vec::new();
+    let mut extras: Vec<(bool, String, Option<String>, String, String)> = Vec::new();
+    let mut files_scanned = 0usize;
+    for (rel_path, abs_path) in &files {
+        if !opts.include_tests && is_test_path(rel_path) {
+            continue;
+        }
+        let Some(lang) = SourceLang::from_path(rel_path) else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(abs_path) else {
+            continue;
+        };
+        files_scanned += 1;
+        let (comment_ranges, test_ranges) = scan_comments_and_test_modules(&content, lang);
+        let lines: Vec<&str> = content.lines().collect();
+        for sym in extract_file_symbols(rel_path, &content, lang) {
+            if !opts.include_tests
+                && test_ranges
+                    .iter()
+                    .any(|(s, e)| sym.start_byte >= *s && sym.end_byte <= *e)
+            {
+                continue;
+            }
+            let body = content
+                .get(sym.start_byte..sym.end_byte)
+                .unwrap_or("")
+                .to_string();
+            let normalized = normalize_body(&content, sym.start_byte, sym.end_byte, &comment_ranges);
+            let is_public = detect_public(&sym, &lines, lang);
+            let doc = leading_doc(&lines, sym.start_line, lang, &body);
+            let signature = signature_of(&body, lang);
+            extras.push((is_public, signature, doc, body, normalized));
+            raw.push(sym);
+        }
+    }
+
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, sym) in raw.iter().enumerate() {
+        by_name.entry(sym.name.as_str()).or_default().push(idx);
+    }
+
+    let mut relations = Vec::new();
+    for (src_idx, sym) in raw.iter().enumerate() {
+        let mut called: HashSet<usize> = HashSet::new();
+        for call in &sym.calls {
+            for dst in resolve_target(&raw, &by_name, src_idx, &call.name, call.qualifier.as_deref()) {
+                if dst != src_idx && called.insert(dst) {
+                    relations.push(WorkspaceRelation { source: src_idx, target: dst, relation: "calls" });
+                }
+            }
+        }
+        let mut referenced: HashSet<usize> = HashSet::new();
+        for rf in &sym.refs {
+            for dst in resolve_target(&raw, &by_name, src_idx, &rf.name, rf.qualifier.as_deref()) {
+                if dst != src_idx && !called.contains(&dst) && referenced.insert(dst) {
+                    relations.push(WorkspaceRelation { source: src_idx, target: dst, relation: "references" });
+                }
+            }
+        }
+    }
+
+    let mut key_counts: HashMap<String, u32> = HashMap::new();
+    let symbols = raw
+        .into_iter()
+        .zip(extras)
+        .map(|(sym, (is_public, signature, doc, body, normalized_body))| {
+            let base_key = match &sym.parent_name {
+                Some(parent) => format!("{}::{}.{}", sym.path, parent, sym.name),
+                None => format!("{}::{}", sym.path, sym.name),
+            };
+            let n = key_counts.entry(base_key.clone()).or_insert(0);
+            *n += 1;
+            let key = if *n > 1 { format!("{base_key}~{n}") } else { base_key };
+            WorkspaceSymbol {
+                id: sym.id,
+                key,
+                name: sym.name,
+                kind: sym.kind,
+                path: sym.path,
+                start_line: sym.start_line,
+                end_line: sym.end_line,
+                parent_name: sym.parent_name,
+                is_public,
+                signature,
+                doc,
+                body,
+                normalized_body,
+            }
+        })
+        .collect();
+
+    WorkspaceSymbolTable {
+        symbols,
+        relations,
+        files_scanned,
+        truncated,
+    }
+}
+
+/// Collect comment byte ranges and (Rust) `#[cfg(test)]` / `mod tests` byte ranges.
+fn scan_comments_and_test_modules(
+    content: &str,
+    lang: SourceLang,
+) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let mut parser = Parser::new();
+    if parser.set_language(&lang.ts_language()).is_err() {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(tree) = parser.parse(content, None) else {
+        return (Vec::new(), Vec::new());
+    };
+    let src = content.as_bytes();
+    let mut comments = Vec::new();
+    let mut tests = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        if kind.contains("comment") {
+            comments.push((node.start_byte(), node.end_byte()));
+            continue;
+        }
+        if lang == SourceLang::Rust && kind == "mod_item" {
+            let name = node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(src).ok())
+                .unwrap_or("");
+            let cfg_test = node
+                .prev_named_sibling()
+                .filter(|p| p.kind() == "attribute_item")
+                .and_then(|p| p.utf8_text(src).ok())
+                .is_some_and(|t| t.contains("cfg(test)"));
+            if name == "tests" || name == "test" || cfg_test {
+                tests.push((node.start_byte(), node.end_byte()));
+                continue;
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    (comments, tests)
+}
+
+fn normalize_body(content: &str, start: usize, end: usize, comments: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(end.saturating_sub(start) / 2);
+    let mut pos = start;
+    let mut sorted: Vec<&(usize, usize)> = comments
+        .iter()
+        .filter(|(s, e)| *e > start && *s < end)
+        .collect();
+    sorted.sort();
+    for (cs, ce) in sorted {
+        if *cs > pos {
+            if let Some(seg) = content.get(pos..*cs) {
+                out.extend(seg.chars().filter(|c| !c.is_whitespace()));
+            }
+        }
+        pos = pos.max(*ce);
+    }
+    if pos < end {
+        if let Some(seg) = content.get(pos..end) {
+            out.extend(seg.chars().filter(|c| !c.is_whitespace()));
+        }
+    }
+    out
+}
+
+fn detect_public(sym: &SymbolDef, lines: &[&str], lang: SourceLang) -> bool {
+    let first = lines
+        .get(sym.start_line.saturating_sub(1) as usize)
+        .map(|l| l.trim_start())
+        .unwrap_or("");
+    match lang {
+        SourceLang::Rust => first.starts_with("pub") && !first.starts_with("pub("),
+        SourceLang::TypeScript | SourceLang::Tsx => {
+            if sym.kind == "method" {
+                !(first.starts_with("private") || first.starts_with('#') || first.starts_with("protected"))
+            } else {
+                first.starts_with("export")
+            }
+        }
+        SourceLang::Python => !sym.name.starts_with('_') || sym.name.starts_with("__"),
+    }
+}
+
+fn leading_doc(lines: &[&str], start_line: u32, lang: SourceLang, body: &str) -> Option<String> {
+    if lang == SourceLang::Python {
+        let mut iter = body.lines().skip(1).map(str::trim).filter(|l| !l.is_empty());
+        let first = iter.next()?;
+        let quote = ["\"\"\"", "'''"].into_iter().find(|q| first.starts_with(q))?;
+        let text = first.trim_start_matches(quote).trim_end_matches(quote).trim();
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    let mut idx = start_line.saturating_sub(1) as usize;
+    let mut doc_lines: Vec<String> = Vec::new();
+    while idx > 0 {
+        idx -= 1;
+        let line = lines.get(idx).map(|l| l.trim()).unwrap_or("");
+        if line.starts_with("#[") || line.starts_with('@') {
+            continue;
+        }
+        let stripped = if let Some(rest) = line.strip_prefix("///").or_else(|| line.strip_prefix("//!")) {
+            rest
+        } else if let Some(rest) = line.strip_prefix("//") {
+            rest
+        } else if line.starts_with("/**") || line.starts_with('*') || line.ends_with("*/") {
+            line.trim_start_matches("/**")
+                .trim_start_matches('*')
+                .trim_end_matches("*/")
+        } else {
+            break;
+        };
+        doc_lines.push(stripped.trim().to_string());
+    }
+    doc_lines.reverse();
+    doc_lines.into_iter().find(|l| !l.is_empty())
+}
+
+fn signature_of(body: &str, lang: SourceLang) -> String {
+    let opener = match lang {
+        SourceLang::Python => ':',
+        _ => '{',
+    };
+    let head: String = match lang {
+        SourceLang::Python => body.lines().next().unwrap_or("").to_string(),
+        _ => body.split(opener).next().unwrap_or("").to_string(),
+    };
+    let collapsed = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = collapsed.chars().take(200).collect();
+    if lang == SourceLang::Python {
+        out = out.trim_end_matches(':').to_string();
+    }
+    out
 }

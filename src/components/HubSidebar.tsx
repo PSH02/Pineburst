@@ -48,6 +48,7 @@ import type {
 } from "../types/pineburst";
 import { AskPanel } from "./AskPanel";
 import { BoardFeed } from "./BoardFeed";
+import { OrchestrationTimeline } from "./OrchestrationTimeline";
 import {
   FruitAvatar,
   PineappleMascot,
@@ -638,6 +639,7 @@ export function HubSidebar({
         </div>
       </div>
 
+      {activeTab === "board" && <OrchestrationTimeline />}
       {activeTab === "board" ? (
         <BoardFeed
           messages={board}

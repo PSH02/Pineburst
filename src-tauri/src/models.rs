@@ -658,7 +658,7 @@ pub struct AvailableWorkerInfo {
     pub status: WorkerStatus,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DispatchWorkerRequest {
     pub worker_id: String,
     pub task: String,
@@ -672,6 +672,12 @@ pub struct DispatchWorkerRequest {
     pub verify_cmd: Option<String>,
     #[serde(default)]
     pub acceptance_criteria: Option<String>,
+    /// Force an isolated git worktree for this job (playbook `force_worktree`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_worktree: Option<bool>,
+    /// Tighter blast-radius limit for this job (playbook `max_diff_lines`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_diff_lines: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -825,6 +831,8 @@ pub struct PineburstConfig {
     pub pr_receipt: PrReceiptConfig,
     #[serde(default)]
     pub cost_router: CostRouterConfig,
+    #[serde(default)]
+    pub semantic_graph: SemanticGraphConfig,
 }
 
 fn default_librarian_worker_id() -> String {
@@ -1046,8 +1054,65 @@ impl Default for GatekeeperConfig {
     }
 }
 
+/// How an orchestration run executes its subtasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Single,
+    ParallelSubtasks,
+    Race,
+}
+
+impl ExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExecutionMode::Single => "single",
+            ExecutionMode::ParallelSubtasks => "parallel_subtasks",
+            ExecutionMode::Race => "race",
+        }
+    }
+}
+
+impl std::fmt::Display for ExecutionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What the orchestration engine does when a subtask fails verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalationPolicy {
+    /// Retry, then escalate to the next tier (fast -> standard -> heavy).
+    #[default]
+    RetryThenEscalate,
+    /// Race two workers of different model families on the failed subtask.
+    RaceFallback,
+    /// Stop the run at the first failure.
+    FailFast,
+}
+
+impl EscalationPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EscalationPolicy::RetryThenEscalate => "retry_then_escalate",
+            EscalationPolicy::RaceFallback => "race_fallback",
+            EscalationPolicy::FailFast => "fail_fast",
+        }
+    }
+}
+
+impl std::fmt::Display for EscalationPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PlaybookConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ExecutionMode>,
     #[serde(default)]
     pub preferred_impl_tier: Option<WorkerTier>,
     #[serde(default)]
@@ -1056,20 +1121,116 @@ pub struct PlaybookConfig {
     pub require_doc_sync: Option<bool>,
     #[serde(default)]
     pub prefer_minimal_diff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_worktree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_adversarial: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_levers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_policy: Option<EscalationPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_diff_lines: Option<u32>,
+    /// Read-only playbooks (e.g. `review`) must not edit files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
-fn default_escalation_policy() -> String {
-    "retry_then_escalate".to_string()
+impl PlaybookConfig {
+    /// Overlay `self` (user config) on top of `base` (built-in): user values win field by field.
+    pub fn overlay_on(&self, base: &PlaybookConfig) -> PlaybookConfig {
+        PlaybookConfig {
+            mode: self.mode.or(base.mode),
+            preferred_impl_tier: self.preferred_impl_tier.or(base.preferred_impl_tier),
+            preferred_review_worker: self
+                .preferred_review_worker
+                .clone()
+                .or_else(|| base.preferred_review_worker.clone()),
+            require_doc_sync: self.require_doc_sync.or(base.require_doc_sync),
+            prefer_minimal_diff: self.prefer_minimal_diff.or(base.prefer_minimal_diff),
+            force_worktree: self.force_worktree.or(base.force_worktree),
+            run_adversarial: self.run_adversarial.or(base.run_adversarial),
+            required_levers: if self.required_levers.is_empty() {
+                base.required_levers.clone()
+            } else {
+                self.required_levers.clone()
+            },
+            escalation_policy: self.escalation_policy.or(base.escalation_policy),
+            max_diff_lines: self.max_diff_lines.or(base.max_diff_lines),
+            read_only: self.read_only.or(base.read_only),
+        }
+    }
+}
+
+/// Built-in playbooks shipped with Pineburst. User `orchestration.playbooks` entries
+/// with the same key override these field by field.
+pub fn builtin_playbooks() -> HashMap<String, PlaybookConfig> {
+    let mut map = HashMap::new();
+    map.insert(
+        "feature".to_string(),
+        PlaybookConfig {
+            preferred_impl_tier: Some(WorkerTier::Standard),
+            force_worktree: Some(true),
+            run_adversarial: Some(true),
+            require_doc_sync: Some(true),
+            ..Default::default()
+        },
+    );
+    map.insert(
+        "bugfix".to_string(),
+        PlaybookConfig {
+            preferred_impl_tier: Some(WorkerTier::Fast),
+            force_worktree: Some(true),
+            run_adversarial: Some(true),
+            prefer_minimal_diff: Some(true),
+            escalation_policy: Some(EscalationPolicy::RetryThenEscalate),
+            ..Default::default()
+        },
+    );
+    map.insert(
+        "refactor".to_string(),
+        PlaybookConfig {
+            preferred_impl_tier: Some(WorkerTier::Heavy),
+            force_worktree: Some(true),
+            run_adversarial: Some(true),
+            required_levers: vec!["lever:arch-guard".to_string()],
+            ..Default::default()
+        },
+    );
+    map.insert(
+        "review".to_string(),
+        PlaybookConfig {
+            preferred_impl_tier: Some(WorkerTier::Standard),
+            preferred_review_worker: Some("reviewer".to_string()),
+            force_worktree: Some(false),
+            run_adversarial: Some(false),
+            read_only: Some(true),
+            ..Default::default()
+        },
+    );
+    map
+}
+
+fn default_playbook_name() -> String {
+    "feature".to_string()
+}
+
+fn default_max_parallel_tasks() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrchestrationConfig {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_playbook_name")]
+    pub default_playbook: String,
     #[serde(default = "default_true")]
     pub auto_inject_hint_in_brief: bool,
-    #[serde(default = "default_escalation_policy")]
-    pub default_escalation_policy: String,
+    #[serde(default)]
+    pub default_escalation_policy: EscalationPolicy,
+    #[serde(default = "default_max_parallel_tasks")]
+    pub max_parallel_tasks: u32,
     #[serde(default)]
     pub external_skill_path: Option<String>,
     #[serde(default)]
@@ -1081,14 +1242,284 @@ pub struct OrchestrationConfig {
 impl Default for OrchestrationConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
+            default_playbook: default_playbook_name(),
             auto_inject_hint_in_brief: true,
-            default_escalation_policy: default_escalation_policy(),
+            default_escalation_policy: EscalationPolicy::default(),
+            max_parallel_tasks: default_max_parallel_tasks(),
             external_skill_path: None,
             custom_rules: Vec::new(),
             playbooks: HashMap::new(),
         }
     }
+}
+
+impl OrchestrationConfig {
+    /// Built-in playbooks merged with user playbooks (user keys override field by field).
+    pub fn effective_playbooks(&self) -> HashMap<String, PlaybookConfig> {
+        let mut merged = builtin_playbooks();
+        for (key, user_pb) in &self.playbooks {
+            let existing_key = merged
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(key))
+                .cloned();
+            match existing_key {
+                Some(k) => {
+                    let base = merged.remove(&k).unwrap_or_default();
+                    merged.insert(key.clone(), user_pb.overlay_on(&base));
+                }
+                None => {
+                    merged.insert(key.clone(), user_pb.clone());
+                }
+            }
+        }
+        merged
+    }
+
+    /// Resolve a playbook by name (case-insensitive) from the effective set.
+    pub fn resolve_playbook(&self, name: &str) -> Option<(String, PlaybookConfig)> {
+        let target = name.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let merged = self.effective_playbooks();
+        if let Some(pb) = merged.get(target) {
+            return Some((target.to_string(), pb.clone()));
+        }
+        merged
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+    }
+}
+
+/// Phase of the Core orchestration state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationPhase {
+    Orient,
+    Plan,
+    Execute,
+    Verify,
+    Escalating,
+    Adversarial,
+    Decision,
+    AwaitingApproval,
+    ReadyToLand,
+    Failed,
+    Cancelled,
+}
+
+impl OrchestrationPhase {
+    /// Phases where the engine has stopped and waits for the user (or is done).
+    pub fn is_stopped(self) -> bool {
+        matches!(
+            self,
+            OrchestrationPhase::AwaitingApproval
+                | OrchestrationPhase::ReadyToLand
+                | OrchestrationPhase::Failed
+                | OrchestrationPhase::Cancelled
+        )
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrchestrationPhase::Orient => "orient",
+            OrchestrationPhase::Plan => "plan",
+            OrchestrationPhase::Execute => "execute",
+            OrchestrationPhase::Verify => "verify",
+            OrchestrationPhase::Escalating => "escalating",
+            OrchestrationPhase::Adversarial => "adversarial",
+            OrchestrationPhase::Decision => "decision",
+            OrchestrationPhase::AwaitingApproval => "awaiting_approval",
+            OrchestrationPhase::ReadyToLand => "ready_to_land",
+            OrchestrationPhase::Failed => "failed",
+            OrchestrationPhase::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestrationPhaseRecord {
+    pub phase: OrchestrationPhase,
+    pub entered_at: DateTime<Utc>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationSubtaskStatus {
+    Pending,
+    Running,
+    Verified,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestrationAttempt {
+    pub worker_id: String,
+    pub tier: WorkerTier,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub race_id: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestrationSubtask {
+    pub subtask_id: String,
+    pub task: String,
+    #[serde(default)]
+    pub related_path: Option<String>,
+    pub status: OrchestrationSubtaskStatus,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub tier: Option<WorkerTier>,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub race_id: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub diff_stat: Option<DiffStat>,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub attempts: Vec<OrchestrationAttempt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestrationLeverResult {
+    pub lever_id: String,
+    pub passed: bool,
+    #[serde(default)]
+    pub skipped: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestrationRun {
+    pub run_id: String,
+    pub goal: String,
+    pub playbook: String,
+    pub mode: ExecutionMode,
+    pub escalation_policy: EscalationPolicy,
+    pub phase: OrchestrationPhase,
+    #[serde(default)]
+    pub history: Vec<OrchestrationPhaseRecord>,
+    #[serde(default)]
+    pub subtasks: Vec<OrchestrationSubtask>,
+    #[serde(default)]
+    pub focus_paths: Vec<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Option<String>,
+    #[serde(default)]
+    pub requested_by: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub orient_summary: Option<String>,
+    #[serde(default)]
+    pub lever_plan: Vec<String>,
+    #[serde(default)]
+    pub lever_results: Vec<OrchestrationLeverResult>,
+    #[serde(default)]
+    pub adversarial_result: Option<AdversarialGateResult>,
+    #[serde(default)]
+    pub decision_summary: Option<DecisionSummary>,
+    #[serde(default)]
+    pub preflight: Option<serde_json::Value>,
+    /// Markdown plan handed back to the calling agent when no worker can execute it.
+    #[serde(default)]
+    pub agent_handoff: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub lease_ids: Vec<String>,
+    #[serde(default)]
+    pub board_message_id: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub approved: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+pub struct OrchestrationSubtaskInput {
+    /// Subtask instruction for a worker.
+    pub task: String,
+    /// Optional primary file for this subtask.
+    #[serde(default)]
+    pub related_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+pub struct OrchestrationRunRequest {
+    /// The overall goal of the run.
+    pub goal: String,
+    /// Playbook key: feature | bugfix | refactor | review | custom. Inferred from the goal when omitted.
+    #[serde(default)]
+    pub task_type: Option<String>,
+    /// Execution mode override: single | parallel_subtasks | race.
+    #[serde(default)]
+    pub mode: Option<ExecutionMode>,
+    /// Optional explicit subtasks (otherwise the goal is one subtask).
+    #[serde(default)]
+    pub subtasks: Vec<OrchestrationSubtaskInput>,
+    /// Files or directories to orient on and lease.
+    #[serde(default)]
+    pub focus_paths: Vec<String>,
+    /// Verification command run after each worker attempt.
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    /// Acceptance criteria appended to every worker task.
+    #[serde(default)]
+    pub acceptance_criteria: Option<String>,
+    /// Wait for the run to reach a stop phase (default true).
+    #[serde(default)]
+    pub wait_for_result: Option<bool>,
+    #[serde(default)]
+    pub requested_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationAction {
+    Approve,
+    Retry,
+    Escalate,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OrchestrationActionRequest {
+    pub action: OrchestrationAction,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Wait for a retry/escalate to finish (default true).
+    #[serde(default)]
+    pub wait_for_result: Option<bool>,
 }
 
 fn default_thrashing_threshold() -> u32 {
@@ -1542,6 +1973,9 @@ pub struct BriefPointer {
 pub struct BriefingPackage {
     pub task: String,
     pub max_tokens: u32,
+    /// Semantic Tree Graph L2/L1 summaries relevant to the task (opt-in via `semantic_graph`).
+    #[serde(default)]
+    pub semantic_context: Vec<SemanticBriefEntry>,
     #[serde(default)]
     pub pointers: Vec<BriefPointer>,
     #[serde(default)]
@@ -1819,6 +2253,8 @@ pub struct HubStateSnapshot {
     #[serde(default)]
     pub races: Vec<RaceSession>,
     #[serde(default)]
+    pub orchestration_runs: Vec<OrchestrationRun>,
+    #[serde(default)]
     pub taste_rules: Vec<TasteRule>,
     #[serde(default)]
     pub speculative_inbox: Vec<SpeculativeItem>,
@@ -1851,6 +2287,7 @@ pub enum HubEvent {
         diffs: Vec<LineDiff>,
     },
     BranchUpdated(BranchGraph),
+    SemanticGraphUpdated(SemanticGraphProgress),
     BurstUpdated(BurstWidget),
     BurstRemoved {
         widget_id: String,
@@ -1890,6 +2327,7 @@ pub enum HubEvent {
     TasteRulesUpdated(Vec<TasteRule>),
     SpeculativeInboxUpdated(Vec<SpeculativeItem>),
     CostSavingsUpdated(CostSavingsReport),
+    OrchestrationUpdated(OrchestrationRun),
 }
 
 // ============================================================================
@@ -2244,6 +2682,9 @@ pub struct RaceDispatchRequest {
     pub run_adversarial: Option<bool>,
     #[serde(default)]
     pub wait_for_result: Option<bool>,
+    /// Force every racer into its own git worktree.
+    #[serde(default)]
+    pub force_worktree: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2433,6 +2874,181 @@ impl Default for CostSavingsReport {
             daily_speculative_budget_usd: default_speculative_daily_budget(),
             remaining_speculative_budget_usd: default_speculative_daily_budget(),
             updated_at: Utc::now(),
+        }
+    }
+}
+
+// ============================================================================
+// Semantic Tree Graph (compound L1–L3 natural-language layer over Branch L0)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticLevel {
+    /// Minimal behavior unit: entry/public symbol plus exclusively-owned helpers.
+    L1,
+    /// Feature block: call-dense group of L1 nodes (may cross file boundaries).
+    L2,
+    /// Area / domain: top-level subsystem grouping L2 blocks.
+    L3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SymbolEvidence {
+    pub symbol_id: String,
+    pub symbol_name: String,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticNode {
+    pub id: String,
+    pub level: SemanticLevel,
+    pub label: String,
+    pub summary: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub children_ids: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<SymbolEvidence>,
+    #[serde(default)]
+    pub collapsed_utils: Vec<String>,
+    pub content_hash: String,
+    #[serde(default)]
+    pub is_stale: bool,
+    #[serde(default)]
+    pub shared_callers_count: u32,
+    /// Who produced `label`/`summary`: `"heuristic"`, `"worker:<id>"`, or `"external"`.
+    #[serde(default = "default_label_source")]
+    pub label_source: String,
+}
+
+fn default_label_source() -> String {
+    "heuristic".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticEdge {
+    pub id: String,
+    pub level: SemanticLevel,
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub weight: u32,
+    #[serde(default)]
+    pub underlying_edges: Vec<String>,
+}
+
+/// A shared pure helper folded out of the tree by Utility Collapse.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticUtility {
+    pub evidence: SymbolEvidence,
+    pub fan_in: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticGraph {
+    pub version: u32,
+    pub scope: String,
+    pub generated_at: String,
+    pub summarizer: String,
+    pub nodes: Vec<SemanticNode>,
+    pub edges: Vec<SemanticEdge>,
+    #[serde(default)]
+    pub utilities: Vec<SemanticUtility>,
+    #[serde(default)]
+    pub files_scanned: u32,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticGraphProgress {
+    pub scope: String,
+    /// `"static"`, `"summarizing"`, `"done"`, `"stale"`, or `"error"`.
+    pub phase: String,
+    pub done: u32,
+    pub total: u32,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub graph: Option<SemanticGraph>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticBriefEntry {
+    pub node_id: String,
+    pub level: SemanticLevel,
+    pub label: String,
+    pub summary: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub is_stale: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticTierRouting {
+    #[default]
+    Single,
+    Tiered,
+}
+
+fn default_semantic_language() -> String {
+    "ko".to_string()
+}
+fn default_semantic_max_depth() -> u32 {
+    3
+}
+fn default_semantic_max_l1_lines() -> u32 {
+    150
+}
+fn default_semantic_fan_in() -> u32 {
+    6
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticGraphConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub tier_routing: SemanticTierRouting,
+    #[serde(default)]
+    pub l2_worker_id: Option<String>,
+    #[serde(default = "default_semantic_language")]
+    pub language: String,
+    #[serde(default = "default_semantic_max_depth")]
+    pub max_depth: u32,
+    #[serde(default = "default_semantic_max_l1_lines")]
+    pub max_l1_lines: u32,
+    #[serde(default = "default_semantic_fan_in")]
+    pub utility_fan_in_threshold: u32,
+    #[serde(default)]
+    pub auto_refresh_on_save: bool,
+    #[serde(default = "default_true")]
+    pub include_in_brief: bool,
+}
+
+impl Default for SemanticGraphConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            worker_id: None,
+            tier_routing: SemanticTierRouting::Single,
+            l2_worker_id: None,
+            language: default_semantic_language(),
+            max_depth: default_semantic_max_depth(),
+            max_l1_lines: default_semantic_max_l1_lines(),
+            utility_fan_in_threshold: default_semantic_fan_in(),
+            auto_refresh_on_save: false,
+            include_in_brief: true,
         }
     }
 }

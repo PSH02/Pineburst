@@ -319,6 +319,7 @@ export function App() {
     Boolean(
       state.config.hooks?.enabled ||
         state.config.librarian?.enabled ||
+        state.config.semantic_graph?.enabled ||
         state.activeBranch,
     );
   const runningLanesCount = state.workerPool.jobs.filter(
@@ -816,7 +817,7 @@ export function App() {
                 </span>
               </>
             ) : (
-              <span>v{updateStatus?.current_version ?? "0.0.2"}</span>
+              <span>v{updateStatus?.current_version ?? "0.0.3"}</span>
             )}
           </button>
         </div>

@@ -625,10 +625,15 @@ fn has_substantive_brief_context(pkg: &crate::models::BriefingPackage) -> bool {
         || !pkg.research.is_empty()
         || !pkg.legacy_warnings.is_empty()
         || !pkg.canonical_refs.is_empty()
+        || !pkg.semantic_context.is_empty()
 }
 
 fn format_compressed_brief(pkg: &crate::models::BriefingPackage) -> String {
     let mut parts = Vec::new();
+    // Semantic Map goes first: high-level L2/L1 summaries save exploration tokens.
+    if let Some(map) = crate::branch::semantic::format_brief_entries(&pkg.semantic_context) {
+        parts.push(map);
+    }
     if !pkg.pointers.is_empty() {
         let ptrs: Vec<String> = pkg
             .pointers
@@ -2698,6 +2703,28 @@ pub fn resolve_target_worker(
     }
 }
 
+pub fn tier_selector(tier: WorkerTier) -> &'static str {
+    match tier {
+        WorkerTier::Fast => "fast",
+        WorkerTier::Standard => "standard",
+        WorkerTier::Heavy => "heavy",
+    }
+}
+
+/// Apply per-dispatch playbook overrides to the (cloned) worker view used for this job.
+pub fn apply_dispatch_overrides(
+    worker: &mut WorkerView,
+    force_worktree: bool,
+    max_diff_lines: Option<u32>,
+) {
+    if force_worktree {
+        worker.auto_worktree = true;
+    }
+    if let Some(limit) = max_diff_lines {
+        worker.max_diff_lines = Some(worker.max_diff_lines.map_or(limit, |cur| cur.min(limit)));
+    }
+}
+
 pub async fn dispatch_worker(
     state: Arc<HubState>,
     req: DispatchWorkerRequest,
@@ -2710,7 +2737,32 @@ async fn dispatch_worker_inner(
     mut req: DispatchWorkerRequest,
     from_board_mention: bool,
 ) -> Result<DispatchWorkerResponse, String> {
-    let (target, auto_downgraded_fast) = resolve_target_worker(&state, &req.worker_id, &req.task)?;
+    // Playbook-aware "auto" routing: the active orchestration playbook decides the tier,
+    // and can force worktree isolation and a tighter blast-radius limit.
+    let selector_is_auto = {
+        let key = req.worker_id.trim();
+        key.is_empty() || key.eq_ignore_ascii_case("auto")
+    };
+    let active_playbook = if selector_is_auto {
+        crate::orchestration::active_playbook_config(&state).map(|(_, pb)| pb)
+    } else {
+        None
+    };
+    let routed_selector = match active_playbook.as_ref().and_then(|pb| pb.preferred_impl_tier) {
+        Some(tier) => tier_selector(tier).to_string(),
+        None => req.worker_id.clone(),
+    };
+    let force_worktree = req
+        .force_worktree
+        .or_else(|| active_playbook.as_ref().and_then(|pb| pb.force_worktree))
+        .unwrap_or(false);
+    let max_diff_override = req
+        .max_diff_lines
+        .or_else(|| active_playbook.as_ref().and_then(|pb| pb.max_diff_lines));
+
+    let (mut target, auto_downgraded_fast) =
+        resolve_target_worker(&state, &routed_selector, &req.task)?;
+    apply_dispatch_overrides(&mut target, force_worktree, max_diff_override);
     req.worker_id = target.id.clone();
 
     if auto_downgraded_fast
@@ -2776,7 +2828,8 @@ async fn dispatch_worker_inner(
         || target.status == WorkerStatus::Disabled
         || target.status == WorkerStatus::Exhausted
     {
-        if let Some(fb) = find_fallback_worker(&state, &target.id, &mut tried_workers) {
+        if let Some(mut fb) = find_fallback_worker(&state, &target.id, &mut tried_workers) {
+            apply_dispatch_overrides(&mut fb, force_worktree, max_diff_override);
             let status_word = if target.status == WorkerStatus::Exhausted {
                 "exhausted"
             } else {
@@ -3090,9 +3143,10 @@ async fn dispatch_worker_inner(
 
                 drop(active_leases.take());
 
-                if let Some(fb) =
+                if let Some(mut fb) =
                     find_fallback_worker(&bg_state, &current_worker.id, &mut tried_workers)
                 {
+                    apply_dispatch_overrides(&mut fb, force_worktree, max_diff_override);
                     let prev_id = current_worker.id.clone();
                     let ((next_job, next_stream_id, next_cwd), next_leases) =
                         match start_worker_with_leases(
@@ -3920,6 +3974,7 @@ pub fn dispatch_board_mentions(state: Arc<HubState>, msg: &BoardMessage) {
             requested_by: Some(msg.from_agent.clone()),
             verify_cmd: None,
             acceptance_criteria: None,
+            ..Default::default()
         };
         spawn_bg(async move {
             if let Err(err) = dispatch_worker_inner(st, req, true).await {
@@ -4345,6 +4400,7 @@ pub async fn run_adversarial_gate(
                     requested_by: Some(breaker.id.clone()),
                     verify_cmd: existing_job.as_ref().and_then(|j| j.verify_cmd.clone()),
                     acceptance_criteria: Some("Resolve all adversarial breaker findings".to_string()),
+                    ..Default::default()
                 },
             )
             .await;
@@ -4554,6 +4610,7 @@ pub async fn dispatch_race(
     let bg_goal = goal.clone();
     let bg_related = req.related_path.clone();
     let bg_verify = req.verify_cmd.clone();
+    let bg_force_worktree = req.force_worktree;
 
     let race_future = async move {
         let mut set = tokio::task::JoinSet::new();
@@ -4575,6 +4632,8 @@ pub async fn dispatch_race(
                         requested_by: Some(format!("race:{rid}")),
                         verify_cmd: vcmd,
                         acceptance_criteria: None,
+                        force_worktree: bg_force_worktree,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -5037,6 +5096,7 @@ mod tests {
                 requested_by: Some("claude".to_string()),
                 verify_cmd: None,
                 acceptance_criteria: None,
+                ..Default::default()
             },
         )
         .await
@@ -5175,6 +5235,7 @@ mod tests {
                 requested_by: Some("codex".to_string()),
                 verify_cmd: None,
                 acceptance_criteria: None,
+                ..Default::default()
             },
         )
         .await
@@ -5230,6 +5291,7 @@ mod tests {
                 requested_by: Some("claude".to_string()),
                 verify_cmd: None,
                 acceptance_criteria: None,
+                ..Default::default()
             },
         )
         .await
@@ -5250,6 +5312,7 @@ mod tests {
                 requested_by: None,
                 verify_cmd: None,
                 acceptance_criteria: None,
+                ..Default::default()
             },
         )
         .await
@@ -5410,6 +5473,7 @@ esac
                 requested_by: Some("claude".to_string()),
                 verify_cmd: None,
                 acceptance_criteria: Some("File must contain 'good'".to_string()),
+                ..Default::default()
             },
         )
         .await
@@ -5676,6 +5740,7 @@ esac
                 verify_cmd: None,
                 run_adversarial: Some(false),
                 wait_for_result: Some(true),
+                force_worktree: None,
             },
         )
         .await

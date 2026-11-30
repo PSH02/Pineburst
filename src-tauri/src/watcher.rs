@@ -696,6 +696,7 @@ pub fn spawn_watcher(state: Arc<HubState>) {
                                                         {
                                                             let norm = st.normalize_path(&path.to_string_lossy());
                                                             crate::proactive::scan_file_for_todo_pine(st.clone(), &path, &norm);
+                                                            crate::branch::semantic::on_file_saved(st.clone(), &norm);
                                                             let _ = crate::librarian::refresh_catalog_entry(
                                                                 &st,
                                                                 &path.to_string_lossy(),

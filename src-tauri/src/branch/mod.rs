@@ -1,4 +1,5 @@
 pub mod lsp;
+pub mod semantic;
 pub mod treesitter;
 
 use std::collections::{HashMap, HashSet};

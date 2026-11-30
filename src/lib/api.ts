@@ -7,6 +7,8 @@ import type {
   BoardMessage,
   BoardPostRequest,
   BranchGraph,
+  SemanticGraph,
+  SemanticLevel,
   BriefingPackage,
   BurstWidget,
   CatalogSnapshot,
@@ -63,6 +65,9 @@ import type {
   WorktreeLandStatus,
   WorktreePreflightRequest,
   WorktreePreflightResponse,
+  OrchestrationActionRequest,
+  OrchestrationRun,
+  OrchestrationRunRequest,
 } from "../types/pineburst";
 
 const DEFAULT_HUB_PORT = "47831";
@@ -865,6 +870,50 @@ export async function getDecisionCard(
   });
 }
 
+export async function listOrchestrationRuns(): Promise<OrchestrationRun[]> {
+  if (isTauri()) {
+    return invoke<OrchestrationRun[]>("list_orchestration_runs");
+  }
+  return httpRequest<OrchestrationRun[]>("/api/orchestration/runs");
+}
+
+export async function getOrchestrationRun(runId: string): Promise<OrchestrationRun> {
+  if (isTauri()) {
+    return invoke<OrchestrationRun>("get_orchestration_run", { runId });
+  }
+  return httpRequest<OrchestrationRun>(
+    `/api/orchestration/runs/${encodeURIComponent(runId)}`,
+  );
+}
+
+export async function startOrchestrationRun(
+  req: OrchestrationRunRequest,
+): Promise<OrchestrationRun> {
+  if (isTauri()) {
+    return invoke<OrchestrationRun>("start_orchestration_run", { req });
+  }
+  return httpRequest<OrchestrationRun>("/api/orchestration/runs", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function orchestrationAction(
+  runId: string,
+  req: OrchestrationActionRequest,
+): Promise<OrchestrationRun> {
+  if (isTauri()) {
+    return invoke<OrchestrationRun>("orchestration_action", { runId, req });
+  }
+  return httpRequest<OrchestrationRun>(
+    `/api/orchestration/runs/${encodeURIComponent(runId)}/action`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+}
+
 export async function listRaces(): Promise<RaceSession[]> {
   if (isTauri()) {
     return invoke<RaceSession[]>("list_races");
@@ -988,6 +1037,61 @@ export async function discardSpeculativeItem(id: string): Promise<boolean> {
     `/api/speculative/${encodeURIComponent(id)}/discard`,
     { method: "POST" },
   );
+}
+
+export async function getSemanticGraph(params: {
+  scope?: string;
+  level?: SemanticLevel;
+  focus?: string;
+} = {}): Promise<SemanticGraph | null> {
+  if (isTauri()) {
+    return invoke<SemanticGraph | null>("get_semantic_graph", {
+      scope: params.scope ?? null,
+      level: params.level ?? null,
+      focus: params.focus ?? null,
+      includeStale: null,
+    });
+  }
+  const qs = new URLSearchParams();
+  if (params.scope) qs.set("scope", params.scope);
+  if (params.level) qs.set("level", params.level);
+  if (params.focus) qs.set("focus", params.focus);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  try {
+    return await httpRequest<SemanticGraph>(`/api/semantic-graph${suffix}`);
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("HTTP 404")) return null;
+    throw err;
+  }
+}
+
+export async function buildSemanticGraph(req: {
+  scope?: string;
+  node_ids?: string[];
+  summarize?: boolean;
+  force?: boolean;
+} = {}): Promise<SemanticGraph> {
+  if (isTauri()) {
+    return invoke<SemanticGraph>("build_semantic_graph", { req });
+  }
+  return httpRequest<SemanticGraph>("/api/semantic-graph/build", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function expandSemanticNode(
+  nodeId: string,
+  scope?: string,
+): Promise<BranchGraph> {
+  const req = { node_id: nodeId, scope: scope ?? null };
+  if (isTauri()) {
+    return invoke<BranchGraph>("expand_semantic_node", { req });
+  }
+  return httpRequest<BranchGraph>("/api/semantic-graph/expand", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
 }
 
 export async function getCostSavings(): Promise<CostSavingsReport> {

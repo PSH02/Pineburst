@@ -1,6 +1,6 @@
 [package]
 name = "pineburst"
-version = "0.0.2"
+version = "0.0.3"
 description = "Pineburst lightweight multi-agent coding workbench"
 authors = ["Pineburst"]
 edition = "2021"
@@ -32,6 +32,7 @@ futures = "0.3"
 dashmap = "6"
 notify = "8"
 similar = "2"
+sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"

@@ -173,6 +173,8 @@ pub struct HubState {
     pub active_playbook: RwLock<Option<String>>,
     pub project_registry: RwLock<ProjectRegistry>,
     pub races: DashMap<String, RaceSession>,
+    pub orchestration_runs: DashMap<String, crate::models::OrchestrationRun>,
+    pub orchestration_cancelled: DashMap<String, ()>,
     pub taste_rules: RwLock<Vec<TasteRule>>,
     pub speculative_inbox: DashMap<String, SpeculativeItem>,
     pub cost_savings: RwLock<CostSavingsReport>,
@@ -326,6 +328,8 @@ impl HubState {
             active_playbook: RwLock::new(None),
             project_registry: RwLock::new(project_registry),
             races: DashMap::new(),
+            orchestration_runs: DashMap::new(),
+            orchestration_cancelled: DashMap::new(),
             taste_rules: RwLock::new(taste_rules),
             speculative_inbox: DashMap::new(),
             cost_savings: RwLock::new(cost_savings),
@@ -1235,6 +1239,7 @@ impl HubState {
             .clone();
         let project_registry = self.project_registry_snapshot();
         let races = self.list_races();
+        let orchestration_runs = crate::orchestration::list_runs(self);
         let taste_rules = self.list_taste_rules();
         let speculative_inbox = self.list_speculative_inbox();
         let cost_savings = self.cost_savings_report();
@@ -1268,6 +1273,7 @@ impl HubState {
             active_playbook,
             project_registry,
             races,
+            orchestration_runs,
             taste_rules,
             speculative_inbox,
             cost_savings,

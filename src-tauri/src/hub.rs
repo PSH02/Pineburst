@@ -263,6 +263,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/file", get(handle_file))
         .route("/api/open", post(handle_open))
         .route("/api/branch", post(handle_branch))
+        .route("/semantic-graph", get(handle_get_semantic_graph))
+        .route("/api/semantic-graph", get(handle_get_semantic_graph))
+        .route("/semantic-graph/build", post(handle_build_semantic_graph))
+        .route("/api/semantic-graph/build", post(handle_build_semantic_graph))
+        .route("/semantic-graph/expand", post(handle_expand_semantic_node))
+        .route("/api/semantic-graph/expand", post(handle_expand_semantic_node))
+        .route("/semantic-graph/labels", post(handle_save_semantic_labels))
+        .route("/api/semantic-graph/labels", post(handle_save_semantic_labels))
         .route("/api/board", get(handle_get_board).post(handle_post_board))
         .route(
             "/api/reviews",
@@ -318,6 +326,18 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/leases/release", post(handle_release_lease_body))
         .route("/api/leases/{lease_id}", delete(handle_delete_lease))
         .route("/api/orchestration/skill", get(handle_orchestration_skill))
+        .route(
+            "/api/orchestration/runs",
+            get(handle_list_orchestration_runs).post(handle_start_orchestration_run),
+        )
+        .route(
+            "/api/orchestration/runs/{run_id}",
+            get(handle_get_orchestration_run),
+        )
+        .route(
+            "/api/orchestration/runs/{run_id}/action",
+            post(handle_orchestration_action),
+        )
         .route("/api/proactive/status", get(handle_proactive_status))
         .route("/api/proactive/toggle", post(handle_proactive_toggle))
         .route("/api/proactive/snooze", post(handle_proactive_snooze))
@@ -546,6 +566,64 @@ async fn handle_branch(
 
     state.set_branch(graph.clone());
     Ok(Json(graph))
+}
+
+fn semantic_error(err: String) -> ApiError {
+    let status = if err == crate::branch::semantic::DISABLED_HINT {
+        StatusCode::FORBIDDEN
+    } else if err.contains("not found") || err.contains("No semantic graph cached") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    api_error(status, err, false)
+}
+
+async fn handle_get_semantic_graph(
+    State(state): State<Arc<HubState>>,
+    Query(query): Query<crate::branch::semantic::SemanticViewQuery>,
+) -> Result<Json<crate::models::SemanticGraph>, ApiError> {
+    match crate::branch::semantic::get_view(&state, &query, false).map_err(semantic_error)? {
+        Some(graph) => Ok(Json(graph)),
+        None => Err(api_error(
+            StatusCode::NOT_FOUND,
+            "No semantic graph cached for this scope. POST /semantic-graph/build first.",
+            false,
+        )),
+    }
+}
+
+async fn handle_build_semantic_graph(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<crate::branch::semantic::SemanticBuildRequest>,
+) -> Result<Json<crate::models::SemanticGraph>, ApiError> {
+    crate::branch::semantic::build_semantic_graph(state, req)
+        .await
+        .map(Json)
+        .map_err(semantic_error)
+}
+
+async fn handle_expand_semantic_node(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<crate::branch::semantic::SemanticExpandRequest>,
+) -> Result<Json<BranchGraph>, ApiError> {
+    let cfg = state.config.read().expect("config lock poisoned").semantic_graph.clone();
+    crate::branch::semantic::ensure_enabled(&cfg).map_err(semantic_error)?;
+    crate::branch::semantic::expand_semantic_node(state, req)
+        .await
+        .map(Json)
+        .map_err(semantic_error)
+}
+
+async fn handle_save_semantic_labels(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<crate::branch::semantic::SaveLabelsRequest>,
+) -> Result<Json<crate::branch::semantic::SaveLabelsResult>, ApiError> {
+    let cfg = state.config.read().expect("config lock poisoned").semantic_graph.clone();
+    crate::branch::semantic::ensure_enabled(&cfg).map_err(semantic_error)?;
+    crate::branch::semantic::save_external_labels(&state, req)
+        .map(Json)
+        .map_err(semantic_error)
 }
 
 async fn handle_run(
@@ -1241,6 +1319,48 @@ async fn handle_decision_card(
     Json(req): Json<crate::models::DecisionCardRequest>,
 ) -> Result<Json<crate::models::DecisionSummary>, ApiError> {
     crate::reviews::build_decision_summary(&state, &req)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_list_orchestration_runs(
+    State(state): State<Arc<HubState>>,
+) -> Json<Vec<crate::models::OrchestrationRun>> {
+    Json(crate::orchestration::list_runs(&state))
+}
+
+async fn handle_start_orchestration_run(
+    State(state): State<Arc<HubState>>,
+    Json(mut req): Json<crate::models::OrchestrationRunRequest>,
+) -> Result<Json<crate::models::OrchestrationRun>, ApiError> {
+    // REST callers (the UI) default to non-blocking; progress arrives via SSE events.
+    req.wait_for_result = Some(req.wait_for_result.unwrap_or(false));
+    if req.requested_by.is_none() {
+        req.requested_by = Some("user".to_string());
+    }
+    crate::orchestration::run_orchestration(state, req)
+        .await
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_get_orchestration_run(
+    State(state): State<Arc<HubState>>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Result<Json<crate::models::OrchestrationRun>, ApiError> {
+    crate::orchestration::get_run(&state, &run_id)
+        .map(Json)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("unknown orchestration run: {run_id}"), false))
+}
+
+async fn handle_orchestration_action(
+    State(state): State<Arc<HubState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(mut req): Json<crate::models::OrchestrationActionRequest>,
+) -> Result<Json<crate::models::OrchestrationRun>, ApiError> {
+    req.wait_for_result = Some(req.wait_for_result.unwrap_or(false));
+    crate::orchestration::resume_orchestration(state, &run_id, req)
+        .await
         .map(Json)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
 }
@@ -2509,8 +2629,11 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 22);
+        assert_eq!(tool_names.len(), 25);
         assert!(tool_names.contains(&"pine_open".to_string()));
+        assert!(tool_names.contains(&"pine_orchestrate_run".to_string()));
+        assert!(tool_names.contains(&"pine_orchestrate_status".to_string()));
+        assert!(tool_names.contains(&"pine_orchestrate_resume".to_string()));
         assert!(tool_names.contains(&"pine_race_dispatch".to_string()));
         assert!(tool_names.contains(&"pine_adversarial_verify".to_string()));
         assert!(tool_names.contains(&"pine_decision_card".to_string()));

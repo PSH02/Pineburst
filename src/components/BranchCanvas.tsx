@@ -30,6 +30,7 @@ import { graphlib, layout as dagreLayout } from "@dagrejs/dagre";
 import {
   ArrowRightLeft,
   Clock,
+  Layers,
   Copy,
   ExternalLink,
   FileText,
@@ -46,6 +47,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "../i18n";
 import { queryBranch } from "../lib/api";
+import { SemanticTreeCanvas } from "./SemanticTreeCanvas";
 import type {
   AgentSession,
   BranchGraph,
@@ -653,6 +655,7 @@ function BranchCanvasInner({
 
   const [localGraph, setLocalGraph] = useState<BranchGraph | null>(null);
   const effectiveGraph = localGraph ?? graph;
+  const [viewMode, setViewMode] = useState<"symbol" | "semantic">("symbol");
 
   const [pathInput, setPathInput] = useState<string>(
     () => graph?.path ?? activeFilePath ?? "",
@@ -1062,10 +1065,79 @@ function BranchCanvasInner({
     return chips;
   }, [catalogEntries, activeFilePath, changedPaths]);
 
+  const viewModeToggle = (
+    <div
+      role="tablist"
+      aria-label="Graph view mode"
+      className="inline-flex shrink-0 items-center rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] p-0.5"
+    >
+      {(
+        [
+          ["symbol", GitBranch, t("branch.symbolMode")],
+          ["semantic", Layers, t("branch.semanticMode")],
+        ] as const
+      ).map(([mode, Icon, label]) => (
+        <button
+          key={mode}
+          type="button"
+          role="tab"
+          aria-selected={viewMode === mode}
+          onClick={() => setViewMode(mode)}
+          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-all active:scale-95 ${
+            viewMode === mode
+              ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
+              : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
+          }`}
+        >
+          <Icon className="h-3 w-3" />
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+
+  if (viewMode === "semantic") {
+    return (
+      <SemanticTreeCanvas
+        theme={theme}
+        toolbarLead={viewModeToggle}
+        onOpenEvidence={(ev) =>
+          onSelectNode?.({
+            id: ev.symbol_id,
+            label: ev.symbol_name,
+            kind: "symbol",
+            path: ev.path,
+            start_line: ev.start_line,
+            end_line: ev.end_line,
+            is_root: false,
+          })
+        }
+        onShowSymbols={(semanticBranch) => {
+          setPathInput(semanticBranch.path);
+          setSymbolInput(semanticBranch.root_symbol);
+          setSelectedNodeId(null);
+          setViewMode("symbol");
+          if (semanticBranch.nodes.length <= 1) {
+            // A single-symbol bundle: show its regular callers/callees trace instead.
+            void runBranchQuery(
+              semanticBranch.path,
+              semanticBranch.root_symbol,
+              depthInput,
+              includeDocs,
+            );
+          } else {
+            setLocalGraph(semanticBranch);
+          }
+        }}
+      />
+    );
+  }
+
   return (
     <div className="flex h-full w-full flex-col bg-[var(--pb-bg)]">
       {/* Top search + graph metadata strip */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--pb-border)] bg-[var(--pb-surface)] px-3 py-2">
+        {viewModeToggle}
         <form
           onSubmit={(e) => void handleTraceSubmit(e)}
           className="flex min-w-[min(100%,320px)] flex-1 flex-nowrap items-center gap-1.5"

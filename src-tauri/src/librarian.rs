@@ -1890,6 +1890,13 @@ pub async fn build_briefing(
         Vec::new()
     };
 
+    let semantic_context = if cfg.semantic_graph.enabled && cfg.semantic_graph.include_in_brief {
+        let pointer_paths: Vec<String> = pointers.iter().map(|p| p.path.clone()).collect();
+        crate::branch::semantic::brief_entries(&state, task, &focus_norm, &pointer_paths)
+    } else {
+        Vec::new()
+    };
+
     let mut pkg = BriefingPackage {
         task: task.to_string(),
         max_tokens: budget,
@@ -1904,6 +1911,7 @@ pub async fn build_briefing(
         top_dirs: catalog.top_dirs,
         orchestration_hint,
         taste_rules,
+        semantic_context,
     };
 
     // Enforce approximate max_tokens budget (4 chars ~= 1 token) without stripping warnings/guards
