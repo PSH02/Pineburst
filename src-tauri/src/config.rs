@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::models::{
-    BurstPreset, BurstWidget, BurstWidgetKind, LspServerConfig, PineburstConfig, ProjectRegistry,
+    BurstWidget, BurstWidgetKind, LspServerConfig, PineburstConfig, ProjectRegistry,
+    VerificationLever,
 };
 use crate::state::HubState;
 
@@ -43,11 +44,7 @@ pub fn resolve_default_workspace() -> PathBuf {
     }
     let reg = load_project_registry();
     if let Some(active_id) = reg.active_project_id.as_deref() {
-        if let Some(proj) = reg
-            .projects
-            .iter()
-            .find(|p| p.id == active_id && !p.hidden)
-        {
+        if let Some(proj) = reg.projects.iter().find(|p| p.id == active_id) {
             let p = PathBuf::from(&proj.root_path);
             if p.is_dir() && !is_unsafe_workspace_root(&p) {
                 return p;
@@ -57,7 +54,7 @@ pub fn resolve_default_workspace() -> PathBuf {
     if let Some(proj) = reg
         .projects
         .iter()
-        .filter(|p| !p.hidden)
+        .filter(|_| true)
         .max_by_key(|p| p.last_active_at)
     {
         let p = PathBuf::from(&proj.root_path);
@@ -197,63 +194,7 @@ pub fn lsp_override(config: &PineburstConfig, language: &str) -> Option<LspServe
     config.lsp.get(language).cloned()
 }
 
-pub fn save_preset(
-    state: &HubState,
-    widget: BurstWidget,
-    name: Option<String>,
-) -> Result<PineburstConfig, String> {
-    let mut cfg = state.config.read().expect("config lock poisoned").clone();
-    let preset = BurstPreset {
-        id: Uuid::new_v4().to_string(),
-        name: name
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| widget.title.clone()),
-        description: None,
-        scope: widget.scope,
-        title: widget.title,
-        components: widget.components,
-        ui_uri: widget.ui_uri,
-        ui_html: widget.ui_html,
-        kind: widget.kind,
-    };
-    cfg.presets.push(preset);
-    save_config(&state.workspace_root(), &cfg)?;
-    state.set_config(cfg.clone());
-    Ok(cfg)
-}
-
-pub fn apply_preset(state: &HubState, preset_id: &str) -> Result<BurstWidget, String> {
-    let cfg = state.config.read().expect("config lock poisoned").clone();
-    let preset = cfg
-        .presets
-        .into_iter()
-        .find(|p| p.id == preset_id)
-        .ok_or_else(|| format!("preset not found: {preset_id}"))?;
-    let widget = BurstWidget {
-        widget_id: if preset.kind == BurstWidgetKind::Lever {
-            preset
-                .id
-                .strip_prefix("lever:")
-                .unwrap_or(&preset.id)
-                .to_string()
-        } else {
-            format!("preset:{}", preset.id)
-        },
-        scope: preset.scope,
-        agent_id: None,
-        agent_name: None,
-        title: preset.title,
-        components: preset.components,
-        ui_uri: preset.ui_uri,
-        ui_html: preset.ui_html,
-        kind: preset.kind,
-        updated_at: chrono::Utc::now(),
-    };
-    state.upsert_burst(widget.clone());
-    Ok(widget)
-}
-
-pub fn lever_widget_from_preset(preset: &BurstPreset) -> BurstWidget {
+pub fn lever_widget_from_preset(preset: &VerificationLever) -> BurstWidget {
     let widget_id = preset
         .id
         .strip_prefix("lever:")
@@ -266,8 +207,7 @@ pub fn lever_widget_from_preset(preset: &BurstPreset) -> BurstWidget {
         agent_name: None,
         title: preset.title.clone(),
         components: preset.components.clone(),
-        ui_uri: preset.ui_uri.clone(),
-        ui_html: preset.ui_html.clone(),
+
         kind: BurstWidgetKind::Lever,
         updated_at: chrono::Utc::now(),
     }
@@ -277,15 +217,13 @@ fn widgets_content_equal(a: &BurstWidget, b: &BurstWidget) -> bool {
     a.widget_id == b.widget_id
         && a.scope == b.scope
         && a.title == b.title
-        && a.ui_uri == b.ui_uri
-        && a.ui_html == b.ui_html
         && a.kind == b.kind
         && serde_json::to_value(&a.components).ok() == serde_json::to_value(&b.components).ok()
 }
 
 pub fn sync_lever_widgets_from_config(state: &HubState, cfg: &PineburstConfig) {
     let mut active_lever_ids = HashSet::new();
-    for preset in &cfg.presets {
+    for preset in &cfg.levers {
         if preset.kind != BurstWidgetKind::Lever {
             continue;
         }
@@ -304,8 +242,7 @@ pub fn sync_lever_widgets_from_config(state: &HubState, cfg: &PineburstConfig) {
         .widgets
         .iter()
         .filter(|entry| {
-            entry.value().kind == BurstWidgetKind::Lever
-                && !active_lever_ids.contains(entry.key())
+            entry.value().kind == BurstWidgetKind::Lever && !active_lever_ids.contains(entry.key())
         })
         .map(|entry| entry.key().clone())
         .collect();
@@ -316,41 +253,31 @@ pub fn sync_lever_widgets_from_config(state: &HubState, cfg: &PineburstConfig) {
 
 pub fn upsert_lever_preset(state: &HubState, widget: &BurstWidget) -> Result<(), String> {
     let preset_id = format!("lever:{}", widget.widget_id);
-    let new_preset = BurstPreset {
+    let new_preset = VerificationLever {
         id: preset_id.clone(),
         name: widget.title.clone(),
         description: None,
         scope: widget.scope,
         title: widget.title.clone(),
         components: widget.components.clone(),
-        ui_uri: widget.ui_uri.clone(),
-        ui_html: widget.ui_html.clone(),
+
         kind: BurstWidgetKind::Lever,
     };
 
     let mut cfg = state.config.read().expect("config lock poisoned").clone();
     let new_val = serde_json::to_value(&new_preset).ok();
-    if let Some(existing) = cfg.presets.iter_mut().find(|p| p.id == preset_id) {
+    if let Some(existing) = cfg.levers.iter_mut().find(|p| p.id == preset_id) {
         if serde_json::to_value(&*existing).ok() == new_val {
             return Ok(());
         }
         *existing = new_preset;
     } else {
-        cfg.presets.push(new_preset);
+        cfg.levers.push(new_preset);
     }
 
     save_config(&state.workspace_root(), &cfg)?;
     state.set_config(cfg);
     Ok(())
-}
-
-pub fn delete_preset(state: &HubState, preset_id: &str) -> Result<PineburstConfig, String> {
-    let mut cfg = state.config.read().expect("config lock poisoned").clone();
-    cfg.presets.retain(|p| p.id != preset_id);
-    save_config(&state.workspace_root(), &cfg)?;
-    state.set_config(cfg.clone());
-    sync_lever_widgets_from_config(state, &cfg);
-    Ok(cfg)
 }
 
 pub fn update_workspace_config(
@@ -458,7 +385,10 @@ mod tests {
         );
         save_config(&tmp, &cfg).unwrap();
         let loaded = load_config(&tmp);
-        assert_eq!(lsp_override(&loaded, "rust").unwrap().command, "rust-analyzer");
+        assert_eq!(
+            lsp_override(&loaded, "rust").unwrap().command,
+            "rust-analyzer"
+        );
 
         let hooks = generate_hooks_config(47831);
         assert_eq!(hooks["pulse_url"], "http://127.0.0.1:47831/pulse");
@@ -476,7 +406,6 @@ mod tests {
         assert!(!parsed.hooks.enabled);
         assert!(!parsed.librarian.enabled);
         assert!(!parsed.architecture_guard.enabled);
-        assert!(!parsed.gatekeeper.enabled);
         // v2.1: the Core orchestration engine is on by default
         assert!(parsed.orchestration.enabled);
         assert_eq!(parsed.orchestration.default_playbook, "feature");
@@ -485,17 +414,10 @@ mod tests {
             parsed.orchestration.default_escalation_policy,
             crate::models::EscalationPolicy::RetryThenEscalate
         );
-        assert!(!parsed.proactive.enabled);
         assert_eq!(parsed.librarian.worker_id, "librarian");
-        assert_eq!(parsed.librarian.tidy_rules.max_moves_per_plan, 20);
-        assert!(parsed.librarian.tidy_rules.require_approval);
         assert_eq!(parsed.research.root, "docs/research");
         assert_eq!(parsed.research.default_expires_after_days, 90);
         assert_eq!(parsed.architecture_guard.max_file_lines_on_growth, 500);
-        assert_eq!(parsed.gatekeeper.default_lease_ttl_sec, 300);
-        assert_eq!(parsed.proactive.prompt_language, "en");
-        assert_eq!(parsed.proactive.max_per_hour, 3);
-        assert_eq!(parsed.proactive.triggers.thrashing.failure_threshold, 3);
 
         // Explicit "enabled": true preserves backward compatibility for opt-in modules
         let explicit: PineburstConfig = serde_json::from_str(
@@ -505,21 +427,23 @@ mod tests {
                 "architecture_guard": { "enabled": true },
                 "gatekeeper": { "enabled": true },
                 "orchestration": { "enabled": false, "default_escalation_policy": "race_fallback" },
-                "proactive": { "enabled": true, "prompt_language": "ko" }
+                "proactive": { "enabled": true, "prompt_language": "ko" },
+                "speculative": { "enabled": true }, "taste_compiler": {}, "pr_receipt": {}, "cost_router": {"auto_downgrade_retries_to_fast":true}
             }"#,
         )
         .unwrap();
         assert!(explicit.hooks.enabled);
         assert!(explicit.librarian.enabled);
         assert!(explicit.architecture_guard.enabled);
-        assert!(explicit.gatekeeper.enabled);
         assert!(!explicit.orchestration.enabled);
+        assert!(explicit.orchestration.reset_worktree_on_retry);
+        assert_eq!(explicit.orchestration.thrashing_failure_threshold,3);
+        let roundtrip=serde_json::to_value(&explicit).unwrap();
+        for key in ["speculative","proactive","taste_compiler","pr_receipt","cost_router"] {assert!(roundtrip.get(key).is_none());}
         assert_eq!(
             explicit.orchestration.default_escalation_policy,
             crate::models::EscalationPolicy::RaceFallback
         );
-        assert!(explicit.proactive.enabled);
-        assert_eq!(explicit.proactive.prompt_language, "ko");
 
         let tmp = std::env::temp_dir().join(format!("pineburst-projreg-test-{}", Uuid::new_v4()));
         let reg_path = tmp.join("nested").join("projects.json");
@@ -529,8 +453,7 @@ mod tests {
                 id: "p1".to_string(),
                 name: "Pineburst".to_string(),
                 root_path: "/Users/test/Pineburst".to_string(),
-                pinned: true,
-                hidden: false,
+
                 last_active_at: chrono::Utc::now(),
             }],
         };

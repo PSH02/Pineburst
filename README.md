@@ -14,7 +14,7 @@ English | [한국어](README.ko.md)
                     Board Highlights (Verified ✓ / Failed ✗ + Blast Radius)
                                       │
                                       ▼
-                Inspect Diff & Inline Reviews ──▶ Land (Squash / Patch / PR)
+                Inspect Diff & Steer / Teach ──▶ Land (Squash / Patch / PR)
 ```
 
 ---
@@ -25,13 +25,13 @@ English | [한국어](README.ko.md)
 Run multiple CLI agents (`claude`, `codex`, `opencode`, `cursor`, `aider`) and local/remote models side by side without stepping on each other's files. Workers with `auto_worktree: true` execute in isolated `.pineburst-worktrees/<id>` branches and land cleanly via **Squash Merge**, **Apply Patch**, or **Push Branch & Open PR** after preflight conflict checks.
 
 ### 2. Evidence-Based Verification Gate
-Every worker run can automatically execute a verification command (`verify_cmd` or pool `default_verify_cmd`) with optional self-correction retries (`max_verify_retries`). Results post to **Board > Highlights** as `Verified ✓` / `Failed ✗` evidence cards alongside `git diff --shortstat` **Blast Radius Guard** warnings (`max_diff_lines`) and pinned **Verification Levers** (`kind: "lever"`).
+Every worker run can automatically execute a verification command (`verify_cmd` or pool `default_verify_cmd`) with optional self-correction retries (`max_verify_retries`). Results post to **Board** as `Verified ✓` / `Failed ✗` evidence cards alongside `git diff --shortstat` **Blast Radius Guard** warnings (`max_diff_lines`) and pinned **Verification Levers** (`kind: "lever"`).
 
 ### 3. Auto-Fallback Worker Pool
 Register CLI agents and OpenAI-compatible HTTP endpoints (`Ollama`, `LM Studio`, `vLLM`) as **Standby Workers** at zero idle cost across `heavy`, `standard`, and `fast` tiers. On HTTP `429` or quota exhaustion, Pineburst marks the worker `Exhausted` and automatically delegates to `fallback_worker_id` (with cycle detection).
 
 ### 4. Read-Only Ask & Diff Review
-Use **Ask** (`Cmd/Ctrl + K`) to query your codebase or selected lines in strict read-only mode (`--permission-mode plan` / `--sandbox read-only`) with zero edits or worktrees. Inspect per-worktree diffs, leave inline review comments (`pine_review_pull` / `pine_review_resolve`), and copy structured context with **Copy for Agent** (`Cmd/Ctrl + Shift + C`).
+Use **Ask** (`Cmd/Ctrl + K`) to query your codebase or selected lines in strict read-only mode (`--permission-mode plan` / `--sandbox read-only`) with zero edits or worktrees. Inspect per-worktree diffs, send selected code directly as Steer / Fix instructions, and copy structured context with **Copy for Agent** (`Cmd/Ctrl + Shift + C`).
 
 ---
 
@@ -54,7 +54,7 @@ brew install --cask pineburst
 
 No Rust or Node.js toolchain is needed to use the `pine` CLI from the desktop app bundle:
 
-1. Open **Pineburst** and click **`Install 'pine' CLI`** in the header or Settings to symlink `~/.local/bin/pine` -> `/Applications/Pineburst.app/Contents/MacOS/pine`.
+1. Open **Pineburst** and click **`Install 'pine' CLI`** in Settings to symlink `~/.local/bin/pine` -> `/Applications/Pineburst.app/Contents/MacOS/pine`.
 2. Open any Git repository — Pineburst automatically probes local CLI agents (`claude`, `codex`, `opencode`, `cursor`, `aider`), local LLM servers (`Ollama`, `LM Studio`), and test commands (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`) for 1-click `.pineburst.json` onboarding.
 3. Configure your coding agent from your terminal:
 
@@ -119,6 +119,9 @@ pine call pine_dispatch_worker '{"worker_id":"codex-reviewer","task":"Review dif
 
 | Shortcut | Action |
 | :--- | :--- |
+| `Cmd/Ctrl + P` | Open files at any time; type `@` for the current file outline |
+| `Cmd/Ctrl + Shift + O` | Open the current file outline |
+| `Alt + [` / `Alt + ]` | Navigate Branch graph history |
 | `Cmd/Ctrl + K` | Open **Quick Ask** (attaches `@path:start-end` selection or active file) |
 | `Cmd/Ctrl + Shift + C` | **Copy for Agent** (copies code selection, diff, or Stream output with `@path:line` context) |
 
@@ -126,9 +129,11 @@ pine call pine_dispatch_worker '{"worker_id":"codex-reviewer","task":"Review dif
 
 ## Documentation
 
-- [Advanced & Opt-in Modules (`docs/advanced.md`)](docs/advanced.md) — Project Librarian, Research (`docs/research`), Architecture Guard, Resource Gatekeeper, Orchestration Layer, Proactive Companion, Branch Symbol Graph, and Realtime Pulse Hooks.
-- [MCP Reference (`docs/mcp-reference.md`)](docs/mcp-reference.md) — All 29 MCP tools (18 Core vs. 11 Opt-in), disabled-module response format, `pine://` & `ui://` resources, and `pine_orchestrate` prompt.
+- [Advanced & Opt-in Modules (`docs/advanced.md`)](docs/advanced.md) — Project Librarian, Research (`docs/research`), Architecture Guard, automatic build safety, orchestration, Branch Symbol Graph, and Realtime Pulse Hooks.
+- [MCP Reference (`docs/mcp-reference.md`)](docs/mcp-reference.md) — All 27 MCP tools (20 Core vs. 7 Opt-in), disabled-module response format, `pine://` resources, and `pine_orchestrate` prompt.
 - [Example Configuration (`.pineburst.example.json`)](.pineburst.example.json) — Sample `.pineburst.json` with workers, verification levers, and opt-in modules.
 - [Contributing Guide (`CONTRIBUTING.md`)](CONTRIBUTING.md)
 - [Security Policy (`SECURITY.md`)](SECURITY.md)
 - [License (`LICENSE`)](LICENSE) — MIT
+
+The current product scope and UI are specified in [the integrated specification](docs/pineburst-integrated-spec.md).

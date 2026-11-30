@@ -7,6 +7,7 @@ const TOAST_AUTO_DISMISS_MS = 2600;
 export interface CopyToastState {
   id: number;
   target: string;
+  customMessage?: string;
   createdAt: number;
 }
 
@@ -43,7 +44,7 @@ export function dismissCopyToast(): void {
   }
 }
 
-function showCopyToast(targetSummary: string): void {
+function showCopyToast(targetSummary: string, customMessage?: string): void {
   if (toastTimer !== null) {
     clearTimeout(toastTimer);
     toastTimer = null;
@@ -52,6 +53,7 @@ function showCopyToast(targetSummary: string): void {
   currentToast = {
     id: toastCounter,
     target: targetSummary.trim() || "Snippet",
+    customMessage,
     createdAt: Date.now(),
   };
   notifyToastListeners();
@@ -63,6 +65,10 @@ function showCopyToast(targetSummary: string): void {
       notifyToastListeners();
     }, TOAST_AUTO_DISMISS_MS);
   }
+}
+
+export function showToastMessage(message: string): void {
+  showCopyToast(message, message);
 }
 
 export function useCopyToast(): CopyToastState | null {
@@ -253,7 +259,8 @@ export function formatDiffForAgent({
         }
         if (entry.kind === "modified") {
           const oldLine = `- L${entry.line}: ${entry.old_text ?? ""}`.trimEnd();
-          const newLine = `+ L${entry.line}: ${newText ?? "(modified)"}`.trimEnd();
+          const newLine =
+            `+ L${entry.line}: ${newText ?? "(modified)"}`.trimEnd();
           return `${oldLine}\n${newLine}`;
         }
         return `+ L${entry.line}: ${newText ?? entry.old_text ?? ""}`.trimEnd();
@@ -270,7 +277,10 @@ export type BranchRefLike =
   | Pick<BranchNode, "label" | "kind" | "path" | "start_line" | "end_line">;
 
 export interface FormatBranchNodeForAgentInput {
-  node: Pick<BranchNode, "label" | "kind" | "path" | "start_line" | "end_line"> & {
+  node: Pick<
+    BranchNode,
+    "label" | "kind" | "path" | "start_line" | "end_line"
+  > & {
     arch_status?: string | null;
   };
   callers: BranchRefLike[];
@@ -431,30 +441,6 @@ export function formatBoardMessageForAgent(msg: BoardMessage): string {
     if (verifyOutput) {
       const fence = pickFence(verifyOutput);
       lines.push("", `Verify Output:\n${fence}text\n${verifyOutput}\n${fence}`);
-    }
-    return lines.join("\n");
-  }
-
-  if (meta && typeof meta === "object" && meta.kind === "proactive_prompt") {
-    const triggerId = asNonEmptyString(meta.trigger_id) ?? "suggestion";
-    const headline = asNonEmptyString(meta.headline);
-    const promptText = asNonEmptyString(meta.prompt_text) ?? msg.content.trim();
-    const relatedPaths = Array.isArray(meta.related_paths)
-      ? meta.related_paths.filter(
-          (p): p is string => typeof p === "string" && p.trim().length > 0,
-        )
-      : [];
-
-    const lines: string[] = [
-      `Proactive Prompt (${triggerId})${headline ? `: ${headline}` : ""}`,
-    ];
-    if (relatedPaths.length > 0) {
-      lines.push(`Related: ${relatedPaths.map((p) => `@${p}`).join(", ")}`);
-    } else if (msg.related_path) {
-      lines.push(`Related: ${formatLineRef(msg.related_path)}`);
-    }
-    if (promptText) {
-      lines.push("", promptText);
     }
     return lines.join("\n");
   }

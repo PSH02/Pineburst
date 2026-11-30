@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
@@ -595,7 +595,10 @@ export function mainEntry(): number {
     assert!(d1_labels.contains(&"target_fn"));
     assert!(d1_labels.contains(&"caller_fn"));
     assert!(d1_labels.contains(&"callee_fn"));
-    assert!(!d1_labels.contains(&"leaf_fn"), "depth 1 must not reach leaf_fn");
+    assert!(
+        !d1_labels.contains(&"leaf_fn"),
+        "depth 1 must not reach leaf_fn"
+    );
     assert!(!d1_json["edges"].as_array().unwrap().is_empty());
 
     // Depth 5 should clamp to 2 and include leaf_fn
@@ -633,7 +636,10 @@ export function mainEntry(): number {
         .iter()
         .filter_map(|n| n["label"].as_str())
         .collect();
-    assert!(d5_labels.contains(&"leaf_fn"), "depth 2 should include leaf_fn");
+    assert!(
+        d5_labels.contains(&"leaf_fn"),
+        "depth 2 should include leaf_fn"
+    );
 
     // TypeScript fixture pine_graph
     let (st, _, branch_ts) = mcp_post(
@@ -674,116 +680,20 @@ export function mainEntry(): number {
     assert!(ts_labels.contains(&"mainEntry"));
     assert!(!ts_json["edges"].as_array().unwrap().is_empty());
 
-    // 3. pine_burst + ui:// resource listing & reading
-    let (st, _, burst_res) = mcp_post(
+    let (_, _, resources) = mcp_post(
         &client,
         &mcp_url,
         "claude-code",
         &env.root,
         Some(&sid),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "pine_burst",
-                "arguments": {
-                    "widget_id": "inspector",
-                    "scope": "agent",
-                    "title": "Inspector Panel",
-                    "components": [
-                        { "type": "input", "id": "target", "label": "Target", "default_value": "debug" },
-                        { "type": "button", "id": "run", "label": "Run", "command": "echo {{target}}" }
-                    ],
-                    "ui_uri": "ui://pineburst/inspector",
-                    "ui_html": "<!doctype html><html><body>Inspector App</body></html>"
-                }
-            }
-        }),
+        json!({"jsonrpc":"2.0","id":30,"method":"resources/list","params":{}}),
     )
     .await;
-    assert_eq!(st, reqwest::StatusCode::OK);
-    assert_ne!(burst_res.unwrap()["result"]["isError"], true);
-
-    let (st, _, res_list) = mcp_post(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        Some(&sid),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "resources/list",
-            "params": {}
-        }),
-    )
-    .await;
-    assert_eq!(st, reqwest::StatusCode::OK);
-    let resources = res_list.unwrap()["result"]["resources"]
+    assert!(resources.unwrap()["result"]["resources"]
         .as_array()
         .unwrap()
-        .clone();
-    assert!(resources
         .iter()
-        .any(|r| r["uri"] == "ui://pineburst/inspector" && r["mimeType"] == "text/html;profile=mcp-app"));
-
-    let (st, _, res_read) = mcp_post(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        Some(&sid),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 8,
-            "method": "resources/read",
-            "params": { "uri": "ui://pineburst/inspector" }
-        }),
-    )
-    .await;
-    assert_eq!(st, reqwest::StatusCode::OK);
-    let read_contents = &res_read.unwrap()["result"]["contents"][0];
-    assert_eq!(
-        read_contents["text"],
-        "<!doctype html><html><body>Inspector App</body></html>"
-    );
-
-    // 4. pine_clear_burst
-    let (st, _, clear_res) = mcp_post(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        Some(&sid),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 9,
-            "method": "tools/call",
-            "params": {
-                "name": "pine_clear_burst",
-                "arguments": { "widget_id": "inspector" }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(st, reqwest::StatusCode::OK);
-    let clear_text = clear_res.unwrap()["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let clear_json: Value = serde_json::from_str(&clear_text).unwrap();
-    assert_eq!(clear_json["removed"], true);
-
-    let snap_after: Value = client
-        .get(format!("{base}/api/snapshot"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(snap_after["widgets"].as_array().unwrap().is_empty());
+        .all(|r| !r["uri"].as_str().unwrap().starts_with("ui://")));
 }
 
 async fn drive_stdio_agent(
@@ -903,174 +813,41 @@ async fn drive_stdio_agent(
 
 #[tokio::test]
 async fn concurrent_mcp_stdio_subprocesses_isolation_and_clean_stdout() {
-    let env = TestEnv::new("mcp_stdio");
-    env.write_file(
-        "src/alpha.rs",
-        "pub fn alpha() {\n    println!(\"alpha\");\n}\n",
-    );
-    env.write_file(
-        "src/beta.rs",
-        "pub fn beta() {\n    println!(\"beta\");\n}\n",
-    );
-
+    let env = TestEnv::new("stdio-collaboration");
     let (_hub, port, client) = spawn_headless_hub(&env).await;
-    let base = format!("http://127.0.0.1:{port}");
-
-    let claude_reqs = vec![
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "claude-code-cli", "version": "1.0.0" }
-            }
-        }),
-        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "pine_open",
-                "arguments": {
-                    "path": "src/alpha.rs",
-                    "start_line": 1,
-                    "end_line": 3,
-                    "title": "Alpha"
-                }
-            }
-        }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "pine_burst",
-                "arguments": {
-                    "widget_id": "runner",
-                    "scope": "agent",
-                    "title": "Claude Runner",
-                    "components": [{ "type": "badge", "id": "b1", "label": "claude" }]
-                }
-            }
-        }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "pine_burst",
-                "arguments": {
-                    "widget_id": "shared-bar",
-                    "scope": "global",
-                    "title": "Global Toolbar",
-                    "components": [{ "type": "button", "id": "ok", "label": "Ping", "command": "echo pong" }]
-                }
-            }
-        }),
-    ];
-
-    let codex_reqs = vec![
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "codex-cli", "version": "1.0.0" }
-            }
-        }),
-        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "pine_open",
-                "arguments": {
-                    "path": "src/beta.rs",
-                    "start_line": 1,
-                    "end_line": 3,
-                    "title": "Beta"
-                }
-            }
-        }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "pine_burst",
-                "arguments": {
-                    "widget_id": "runner",
-                    "scope": "agent",
-                    "title": "Codex Runner",
-                    "components": [{ "type": "badge", "id": "b1", "label": "codex" }]
-                }
-            }
-        }),
-    ];
-
-    let (claude_resps, codex_resps) = tokio::join!(
-        drive_stdio_agent("claude-code", port, &env.root, &env.hub_file, claude_reqs),
-        drive_stdio_agent("codex", port, &env.root, &env.hub_file, codex_reqs),
+    let reqs = |name: &str| {
+        vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":name,"version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pine_board_post","arguments":{"content":format!("hello from {name}")}}}),
+        ]
+    };
+    let (a, b) = tokio::join!(
+        drive_stdio_agent(
+            "claude-code",
+            port,
+            &env.root,
+            &env.hub_file,
+            reqs("claude-code")
+        ),
+        drive_stdio_agent("codex", port, &env.root, &env.hub_file, reqs("codex"))
     );
-
-    assert_eq!(claude_resps.len(), 3);
-    assert_eq!(codex_resps.len(), 2);
-    for r in claude_resps.iter().chain(codex_resps.iter()) {
-        assert!(r.get("error").is_none(), "unexpected JSON-RPC error: {r}");
-    }
-
+    assert!(a.iter().any(|r| r["id"] == 2 && r.get("error").is_none()));
+    assert!(b.iter().any(|r| r["id"] == 2 && r.get("error").is_none()));
     let snap: Value = client
-        .get(format!("{base}/api/snapshot"))
+        .get(format!("http://127.0.0.1:{port}/api/snapshot"))
         .send()
         .await
-        .expect("GET /api/snapshot")
+        .unwrap()
         .json()
         .await
-        .expect("parse snapshot");
-
-    let agents = snap["agents"].as_array().unwrap();
-    let claude = agents
-        .iter()
-        .find(|a| a["id"] == "claude-code")
-        .expect("claude-code agent session");
-    let codex = agents
-        .iter()
-        .find(|a| a["id"] == "codex")
-        .expect("codex agent session");
-    assert_ne!(
-        claude["color"], codex["color"],
-        "claude-code and codex must have distinct colors"
-    );
-
-    let widgets = snap["widgets"].as_array().unwrap();
-    let claude_widget = widgets
-        .iter()
-        .find(|w| w["widget_id"] == "claude-code::runner")
-        .expect("claude-code::runner isolated widget");
-    assert_eq!(claude_widget["scope"], "agent");
-    assert_eq!(claude_widget["agent_id"], "claude-code");
-    assert_eq!(claude_widget["title"], "Claude Runner");
-
-    let codex_widget = widgets
-        .iter()
-        .find(|w| w["widget_id"] == "codex::runner")
-        .expect("codex::runner isolated widget");
-    assert_eq!(codex_widget["scope"], "agent");
-    assert_eq!(codex_widget["agent_id"], "codex");
-    assert_eq!(codex_widget["title"], "Codex Runner");
-
-    let global_widget = widgets
-        .iter()
-        .find(|w| w["widget_id"] == "shared-bar")
-        .expect("global shared-bar widget");
-    assert_eq!(global_widget["scope"], "global");
-    assert!(global_widget["agent_id"].is_null());
+        .unwrap();
+    let board = snap["board"].as_array().unwrap();
+    for name in ["claude-code", "codex"] {
+        assert!(board
+            .iter()
+            .any(|m| m["from_agent"] == name && m["content"] == format!("hello from {name}")));
+    }
 }
 
 #[tokio::test]
@@ -1101,9 +878,8 @@ async fn notify_watcher_and_diff_engine_on_disk_modification() {
         .expect("modify watched.rs on disk");
 
     let events = collect_sse_until(&mut sse_rx, Duration::from_secs(10), |evs| {
-        evs.iter().any(|e| {
-            e["type"] == "file_diff_updated" && e["payload"]["path"] == "watched.rs"
-        })
+        evs.iter()
+            .any(|e| e["type"] == "file_diff_updated" && e["payload"]["path"] == "watched.rs")
     })
     .await;
 
@@ -1123,12 +899,15 @@ async fn notify_watcher_and_diff_engine_on_disk_modification() {
         .await
         .expect("parse updated file payload");
     let diffs = updated["diffs"].as_array().expect("diffs array");
-    let kinds: Vec<&str> = diffs
-        .iter()
-        .filter_map(|d| d["kind"].as_str())
-        .collect();
-    assert!(kinds.contains(&"modified"), "expected modified diff in {diffs:?}");
-    assert!(kinds.contains(&"deleted"), "expected deleted diff in {diffs:?}");
+    let kinds: Vec<&str> = diffs.iter().filter_map(|d| d["kind"].as_str()).collect();
+    assert!(
+        kinds.contains(&"modified"),
+        "expected modified diff in {diffs:?}"
+    );
+    assert!(
+        kinds.contains(&"deleted"),
+        "expected deleted diff in {diffs:?}"
+    );
     assert!(kinds.contains(&"added"), "expected added diff in {diffs:?}");
 }
 
@@ -1202,7 +981,10 @@ async fn run_command_streaming_destructive_gating_and_presets() {
 
     // 2. Destructive commands without confirmed: true must return 409 and MUST NOT spawn
     let marker_a = env.root.join("must_not_spawn_pattern.txt");
-    let cmd_a = format!("touch {} && rm -rf /tmp/nonexistent-test", marker_a.display());
+    let cmd_a = format!(
+        "touch {} && rm -rf /tmp/nonexistent-test",
+        marker_a.display()
+    );
     let resp_a = client
         .post(format!("{base}/api/run"))
         .json(&json!({ "command": cmd_a }))
@@ -1238,80 +1020,6 @@ async fn run_command_streaming_destructive_gating_and_presets() {
         !marker_b.exists(),
         "destructive=true command without confirmed=true must not have spawned"
     );
-
-    // 3. Preset save / apply / delete writes and updates .pineburst.json cleanly
-    let cfg_path = env.root.join(".pineburst.json");
-    let save_resp = client
-        .post(format!("{base}/api/presets"))
-        .json(&json!({
-            "name": "Build & Test",
-            "widget": {
-                "widget_id": "preset-src",
-                "scope": "global",
-                "agent_id": null,
-                "agent_name": null,
-                "title": "Build & Test",
-                "components": [
-                    { "type": "button", "id": "test", "label": "Echo", "command": "echo preset-ok" }
-                ],
-                "ui_uri": null,
-                "ui_html": null,
-                "updated_at": chrono::Utc::now()
-            }
-        }))
-        .send()
-        .await
-        .expect("POST /api/presets");
-    assert_eq!(save_resp.status(), reqwest::StatusCode::OK);
-    let saved_cfg: Value = save_resp.json().await.unwrap();
-    let preset_id = saved_cfg["presets"][0]["id"]
-        .as_str()
-        .expect("saved preset id")
-        .to_string();
-
-    assert!(cfg_path.exists(), ".pineburst.json must be written on preset save");
-    let disk_after_save: Value =
-        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-    assert_eq!(disk_after_save["presets"].as_array().unwrap().len(), 1);
-    assert_eq!(disk_after_save["presets"][0]["name"], "Build & Test");
-
-    // Apply preset -> creates active widget in HubState
-    let apply_resp = client
-        .post(format!("{base}/api/presets/{preset_id}/apply"))
-        .send()
-        .await
-        .expect("POST /api/presets/{id}/apply");
-    assert_eq!(apply_resp.status(), reqwest::StatusCode::OK);
-    let applied_widget: Value = apply_resp.json().await.unwrap();
-    assert_eq!(applied_widget["widget_id"], format!("preset:{preset_id}"));
-
-    let snap: Value = client
-        .get(format!("{base}/api/snapshot"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(snap["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|w| w["widget_id"] == format!("preset:{preset_id}")));
-
-    // Delete preset -> updates .pineburst.json cleanly
-    let del_resp = client
-        .delete(format!("{base}/api/presets/{preset_id}"))
-        .send()
-        .await
-        .expect("DELETE /api/presets/{id}");
-    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
-    let after_del_cfg: Value = del_resp.json().await.unwrap();
-    assert!(after_del_cfg["presets"].as_array().unwrap().is_empty());
-
-    let disk_after_del: Value =
-        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-    assert!(disk_after_del["presets"].as_array().unwrap().is_empty());
 }
 
 fn run_git(cwd: &Path, args: &[&str]) {
@@ -1434,7 +1142,10 @@ async fn shared_board_mcp_rest_mentions_normalization_and_sse() {
     assert_eq!(p1_val["ok"], true);
     assert_eq!(p1_val["message"]["id"], 1);
     assert_eq!(p1_val["message"]["related_path"], "src/lib.rs");
-    assert!(!p1_val["message"]["from_agent_avatar"].as_str().unwrap().is_empty());
+    assert!(!p1_val["message"]["from_agent_avatar"]
+        .as_str()
+        .unwrap()
+        .is_empty());
 
     // 2. claude-code posts via MCP with to_agent="codex" and "./src/lib.rs"
     let (st, _, post2) = mcp_post(
@@ -1587,7 +1298,9 @@ async fn shared_board_mcp_rest_mentions_normalization_and_sse() {
     assert_eq!(rest_all.len(), 4);
 
     let rest_claude_mentions: Vec<Value> = client
-        .get(format!("{base}/api/board?agent_id=claude-code&mention_only=true&since_id=2"))
+        .get(format!(
+            "{base}/api/board?agent_id=claude-code&mention_only=true&since_id=2"
+        ))
         .send()
         .await
         .unwrap()
@@ -1614,7 +1327,11 @@ async fn shared_board_mcp_rest_mentions_normalization_and_sse() {
         .iter()
         .filter(|e| e["type"] == "board_posted")
         .collect();
-    assert_eq!(board_events.len(), 4, "expected 4 board_posted SSE events: {events:?}");
+    assert_eq!(
+        board_events.len(),
+        4,
+        "expected 4 board_posted SSE events: {events:?}"
+    );
 }
 
 #[tokio::test]
@@ -1782,7 +1499,11 @@ async fn activity_trajectory_chronological_filtering_and_sse() {
         .iter()
         .filter(|e| e["type"] == "trajectory_recorded")
         .collect();
-    assert_eq!(traj_events.len(), 3, "expected 3 trajectory_recorded SSE events: {events:?}");
+    assert_eq!(
+        traj_events.len(),
+        3,
+        "expected 3 trajectory_recorded SSE events: {events:?}"
+    );
 }
 
 #[tokio::test]
@@ -1806,11 +1527,23 @@ async fn git_worktree_awareness_and_per_worktree_diff_isolation() {
 
     run_git(
         &main_repo,
-        &["worktree", "add", "-b", "feat/alpha", wt_alpha.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/alpha",
+            wt_alpha.to_str().unwrap(),
+        ],
     );
     run_git(
         &main_repo,
-        &["worktree", "add", "-b", "feat/beta", wt_beta.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/beta",
+            wt_beta.to_str().unwrap(),
+        ],
     );
 
     // Edit the SAME relative path differently in wt-alpha and wt-beta
@@ -1928,7 +1661,9 @@ async fn git_worktree_awareness_and_per_worktree_diff_isolation() {
 
     // Verify isolated file content & LineDiffs per agent without collision
     let file_alpha: Value = client
-        .get(format!("{base_url}/api/file?path=src/lib.rs&agent_id=agent-alpha"))
+        .get(format!(
+            "{base_url}/api/file?path=src/lib.rs&agent_id=agent-alpha"
+        ))
         .send()
         .await
         .unwrap()
@@ -1936,21 +1671,30 @@ async fn git_worktree_awareness_and_per_worktree_diff_isolation() {
         .await
         .unwrap();
     assert!(file_alpha["content"].as_str().unwrap().contains("101"));
-    assert!(file_alpha["content"].as_str().unwrap().contains("alpha extra line"));
+    assert!(file_alpha["content"]
+        .as_str()
+        .unwrap()
+        .contains("alpha extra line"));
     assert!(!file_alpha["content"].as_str().unwrap().contains("202"));
     assert_eq!(file_alpha["branch_name"], "feat/alpha");
     let alpha_diffs = file_alpha["diffs"].as_array().unwrap();
     assert!(
-        alpha_diffs.iter().any(|d| d["line"] == 2 && d["kind"] == "modified"),
+        alpha_diffs
+            .iter()
+            .any(|d| d["line"] == 2 && d["kind"] == "modified"),
         "expected line 2 modified in wt-alpha diffs: {alpha_diffs:?}"
     );
     assert!(
-        alpha_diffs.iter().any(|d| d["line"] == 4 && d["kind"] == "added"),
+        alpha_diffs
+            .iter()
+            .any(|d| d["line"] == 4 && d["kind"] == "added"),
         "expected line 4 added in wt-alpha diffs: {alpha_diffs:?}"
     );
 
     let file_beta: Value = client
-        .get(format!("{base_url}/api/file?path=src/lib.rs&agent_id=agent-beta"))
+        .get(format!(
+            "{base_url}/api/file?path=src/lib.rs&agent_id=agent-beta"
+        ))
         .send()
         .await
         .unwrap()
@@ -1958,16 +1702,23 @@ async fn git_worktree_awareness_and_per_worktree_diff_isolation() {
         .await
         .unwrap();
     assert!(file_beta["content"].as_str().unwrap().contains("202"));
-    assert!(file_beta["content"].as_str().unwrap().contains("beta header line"));
+    assert!(file_beta["content"]
+        .as_str()
+        .unwrap()
+        .contains("beta header line"));
     assert!(!file_beta["content"].as_str().unwrap().contains("101"));
     assert_eq!(file_beta["branch_name"], "feat/beta");
     let beta_diffs = file_beta["diffs"].as_array().unwrap();
     assert!(
-        beta_diffs.iter().any(|d| d["line"] == 1 && d["kind"] == "added"),
+        beta_diffs
+            .iter()
+            .any(|d| d["line"] == 1 && d["kind"] == "added"),
         "expected line 1 added in wt-beta diffs: {beta_diffs:?}"
     );
     assert!(
-        beta_diffs.iter().any(|d| d["line"] == 3 && d["kind"] == "modified"),
+        beta_diffs
+            .iter()
+            .any(|d| d["line"] == 3 && d["kind"] == "modified"),
         "expected line 3 modified in wt-beta diffs: {beta_diffs:?}"
     );
 
@@ -2065,11 +1816,11 @@ async fn call_mcp_tool(
 
 async fn spawn_mock_openai_server() -> (u16, tokio::task::JoinHandle<()>) {
     use axum::{
-        Json as AxumJson, Router,
         body::Body,
-        http::{StatusCode, header},
+        http::{header, StatusCode},
         response::Response,
         routing::post,
+        Json as AxumJson, Router,
     };
 
     async fn chat_completions(AxumJson(body): AxumJson<Value>) -> Response {
@@ -2219,8 +1970,11 @@ async fn worker_pool_mcp_tools_persistence_hot_reload_and_dispatch() {
                 "args": ["hot-reload-ok"]
             }
         }));
-    fs::write(&config_path, serde_json::to_string_pretty(&cfg_json).unwrap())
-        .expect("update .pineburst.json on disk");
+    fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&cfg_json).unwrap(),
+    )
+    .expect("update .pineburst.json on disk");
 
     let hot_events = collect_sse_until(&mut sse_rx, Duration::from_secs(10), |evs| {
         evs.iter().any(|e| {
@@ -2433,7 +2187,10 @@ async fn worker_pool_mcp_tools_persistence_hot_reload_and_dispatch() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|c| c["line"].as_str().unwrap().contains("cli-ok:Run async echo")));
+        .any(|c| c["line"]
+            .as_str()
+            .unwrap()
+            .contains("cli-ok:Run async echo")));
 
     let board = snap["board"].as_array().unwrap();
     assert!(board.iter().any(|m| {
@@ -2484,7 +2241,13 @@ async fn worker_pool_mcp_tools_persistence_hot_reload_and_dispatch() {
     assert_eq!(list_final["count"], 2);
     let disk_after: Value =
         serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
-    assert_eq!(disk_after["worker_pool"]["workers"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        disk_after["worker_pool"]["workers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     oai_handle.abort();
 }
@@ -2554,12 +2317,10 @@ async fn standby_worker_board_mention_auto_dispatch_no_loop() {
     .await;
 
     assert!(
-        events
-            .iter()
-            .any(|e| e["type"] == "stream_chunk"
-                && e["payload"]["line"]
-                    .as_str()
-                    .is_some_and(|l| l.contains("handled:Please inspect this @echo-worker"))),
+        events.iter().any(|e| e["type"] == "stream_chunk"
+            && e["payload"]["line"]
+                .as_str()
+                .is_some_and(|l| l.contains("handled:Please inspect this @echo-worker"))),
         "expected streamed output chunk from @echo-worker in {events:?}"
     );
     assert!(
@@ -2757,7 +2518,10 @@ async fn standby_worker_quota_exhaustion_fallback_and_disabled_recovery() {
     assert!(board_after_a.iter().any(|m| {
         m["from_agent"] == "worker-b"
             && m["content"].as_str().unwrap().contains("[done]")
-            && m["content"].as_str().unwrap().contains("Fallback succeeded!")
+            && m["content"]
+                .as_str()
+                .unwrap()
+                .contains("Fallback succeeded!")
     }));
 
     // 2. Dispatch disabled worker with NO fallback -> returns disabled + available_workers + system alert
@@ -2878,8 +2642,22 @@ async fn poteto_tiered_delegation_list_workers_metadata() {
     let sid = init_mcp_session(&client, &mcp_url, "claude-code", &env.root).await;
 
     for (idx, (id, name, tier, verify_cmd, retries, max_diff)) in [
-        ("arch-heavy", "Arch Heavy", "heavy", Some("cargo test --quiet"), 2u32, Some(300u32)),
-        ("coder-std", "Coder Standard", "standard", Some("pnpm tsc --noEmit"), 1u32, Some(150u32)),
+        (
+            "arch-heavy",
+            "Arch Heavy",
+            "heavy",
+            Some("cargo test --quiet"),
+            2u32,
+            Some(300u32),
+        ),
+        (
+            "coder-std",
+            "Coder Standard",
+            "standard",
+            Some("pnpm tsc --noEmit"),
+            1u32,
+            Some(150u32),
+        ),
         ("docs-fast", "Docs Fast", "fast", None, 0u32, Some(40u32)),
     ]
     .into_iter()
@@ -3034,10 +2812,7 @@ fi
         .expect("verified worker_evidence card on Board");
     assert_eq!(ok_card["metadata"]["verify_attempts"], 2);
     assert_eq!(ok_card["metadata"]["verify_ran"], true);
-    assert!(ok_card["content"]
-        .as_str()
-        .unwrap()
-        .contains("Verified ✓"));
+    assert!(ok_card["content"].as_str().unwrap().contains("Verified ✓"));
 
     // 2. Worker that exhausts retries -> status: "failed", verified: false, Board card verified: false
     call_mcp_tool(
@@ -3101,10 +2876,7 @@ fi
         })
         .expect("failed worker_evidence card on Board");
     assert_eq!(fail_card["metadata"]["verify_attempts"], 2);
-    assert!(fail_card["content"]
-        .as_str()
-        .unwrap()
-        .contains("Failed ✗"));
+    assert!(fail_card["content"].as_str().unwrap().contains("Failed ✗"));
 }
 
 #[tokio::test]
@@ -3187,42 +2959,16 @@ async fn poteto_build_the_lever_persist_hydrate_and_run() {
     let (hub1, port1, client1) = spawn_headless_hub(&env).await;
     let base1 = format!("http://127.0.0.1:{port1}");
     let mcp_url1 = format!("{base1}/mcp");
-    let sid1 = init_mcp_session(&client1, &mcp_url1, "claude-code", &env.root).await;
+    let _sid1 = init_mcp_session(&client1, &mcp_url1, "claude-code", &env.root).await;
 
-    // 1. Register lever via pine_burst(kind: "lever")
-    let burst_res = call_mcp_tool(
-        &client1,
-        &mcp_url1,
-        "claude-code",
-        &env.root,
-        &sid1,
-        2,
-        "pine_burst",
-        json!({
-            "widget_id": "smoke-lever",
-            "scope": "global",
-            "kind": "lever",
-            "title": "Smoke Verification Lever",
-            "components": [
-                {
-                    "type": "button",
-                    "id": "run-check",
-                    "label": "Run Smoke",
-                    "command": "echo lever-passed-{{target}}"
-                }
-            ]
-        }),
-    )
-    .await;
-    assert_eq!(burst_res["ok"], true);
-    assert_eq!(burst_res["kind"], "lever");
-    assert_eq!(burst_res["widget_id"], "smoke-lever");
+    client1.put(format!("{base1}/api/config")).json(&json!({"levers":[{"id":"lever:smoke-lever","name":"Smoke Verification Lever","scope":"global","kind":"lever","title":"Smoke Verification Lever","components":[{"type":"button","id":"run-check","label":"Run Smoke","command":"echo lever-passed-{{target}}"}]}]})).send().await.unwrap().error_for_status().unwrap();
 
     // 2. Verify .pineburst.json persists lever:<widget_id>
-    let cfg_raw = fs::read_to_string(env.root.join(".pineburst.json")).expect("read .pineburst.json");
+    let cfg_raw =
+        fs::read_to_string(env.root.join(".pineburst.json")).expect("read .pineburst.json");
     let cfg_json: Value = serde_json::from_str(&cfg_raw).expect("parse .pineburst.json");
-    let presets = cfg_json["presets"].as_array().expect("presets array");
-    let lever_preset = presets
+    let levers = cfg_json["levers"].as_array().expect("levers array");
+    let lever_preset = levers
         .iter()
         .find(|p| p["id"] == "lever:smoke-lever")
         .expect("lever:smoke-lever persisted in .pineburst.json");
@@ -3270,7 +3016,10 @@ async fn poteto_build_the_lever_persist_hydrate_and_run() {
     assert_eq!(run_res["ok"], true);
     assert_eq!(run_res["passed"], true);
     assert_eq!(run_res["exit_code"], 0);
-    assert!(run_res["stdout"].as_str().unwrap().contains("lever-passed-green"));
+    assert!(run_res["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("lever-passed-green"));
     let run_id = run_res["run_id"].as_str().expect("run_id").to_string();
 
     let snap_after_run: Value = client2
@@ -3414,8 +3163,7 @@ async fn phase6_readonly_ask_history_and_workspace_switch() {
     )
     .unwrap();
 
-    let (_hub, port, client) =
-        spawn_headless_hub_isolated(&env, &ws1, &projects_file, true).await;
+    let (_hub, port, client) = spawn_headless_hub_isolated(&env, &ws1, &projects_file, true).await;
     let base = format!("http://127.0.0.1:{port}");
     let mcp_url = format!("{base}/mcp");
     let sid = init_mcp_session(&client, &mcp_url, "claude-code", &ws1).await;
@@ -3520,7 +3268,10 @@ async fn phase6_readonly_ask_history_and_workspace_switch() {
 
     // Verify .pineburst/qa-history.json persisted on disk
     let qa_disk_path = ws1.join(".pineburst/qa-history.json");
-    assert!(qa_disk_path.is_file(), ".pineburst/qa-history.json must exist");
+    assert!(
+        qa_disk_path.is_file(),
+        ".pineburst/qa-history.json must exist"
+    );
     let disk_entries: Vec<Value> =
         serde_json::from_str(&fs::read_to_string(&qa_disk_path).unwrap()).unwrap();
     assert_eq!(disk_entries.len(), 1);
@@ -3539,7 +3290,9 @@ async fn phase6_readonly_ask_history_and_workspace_switch() {
     assert_eq!(found_hist[0]["id"], entry_id);
 
     let empty_hist: Vec<Value> = client
-        .get(format!("{base}/api/ask/history?q=definitely_not_present_999"))
+        .get(format!(
+            "{base}/api/ask/history?q=definitely_not_present_999"
+        ))
         .send()
         .await
         .unwrap()
@@ -3652,13 +3405,9 @@ async fn phase6_zero_config_project_registration_worktree_merge_and_switch() {
     }
 
     {
-        let (_hub_excl, port_excl, client_excl) = spawn_headless_hub_isolated(
-            &excl_env,
-            &excl_env.root,
-            &excl_projects_file,
-            false,
-        )
-        .await;
+        let (_hub_excl, port_excl, client_excl) =
+            spawn_headless_hub_isolated(&excl_env, &excl_env.root, &excl_projects_file, false)
+                .await;
         let reg_excl: Value = client_excl
             .get(format!("http://127.0.0.1:{port_excl}/api/projects"))
             .send()
@@ -3729,7 +3478,13 @@ async fn phase6_zero_config_project_registration_worktree_merge_and_switch() {
     run_git(&repo_a, &["commit", "-m", "init repo_a"]);
     run_git(
         &repo_a,
-        &["worktree", "add", "-b", "feat/wt", repo_a_wt.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/wt",
+            repo_a_wt.to_str().unwrap(),
+        ],
     );
 
     // repo_b with its own git repo
@@ -3767,9 +3522,30 @@ async fn phase6_zero_config_project_registration_worktree_merge_and_switch() {
     };
 
     // Connect pine --mcp-stdio from repo_a, repo_a_wt (worktree!), and repo_b
-    let _ = drive_stdio_agent("claude-code", port, &repo_a, &env.hub_file, init_and_list("claude-code")).await;
-    let _ = drive_stdio_agent("codex", port, &repo_a_wt, &env.hub_file, init_and_list("codex")).await;
-    let _ = drive_stdio_agent("gemini", port, &repo_b, &env.hub_file, init_and_list("gemini")).await;
+    let _ = drive_stdio_agent(
+        "claude-code",
+        port,
+        &repo_a,
+        &env.hub_file,
+        init_and_list("claude-code"),
+    )
+    .await;
+    let _ = drive_stdio_agent(
+        "codex",
+        port,
+        &repo_a_wt,
+        &env.hub_file,
+        init_and_list("codex"),
+    )
+    .await;
+    let _ = drive_stdio_agent(
+        "gemini",
+        port,
+        &repo_b,
+        &env.hub_file,
+        init_and_list("gemini"),
+    )
+    .await;
 
     let projects_snap: Value = client
         .get(format!("{base}/api/projects"))
@@ -3779,11 +3555,17 @@ async fn phase6_zero_config_project_registration_worktree_merge_and_switch() {
         .json()
         .await
         .unwrap();
-    let projects = projects_snap["projects"].as_array().expect("projects array");
+    let projects = projects_snap["projects"]
+        .as_array()
+        .expect("projects array");
 
     let repo_a_canon = repo_a.canonicalize().unwrap().to_string_lossy().to_string();
-    let repo_a_wt_canon = repo_a_wt.canonicalize().unwrap().to_string_lossy().to_string();
-    let repo_b_canon = repo_b.canonicalize().unwrap().to_string_lossy().to_string();
+    let repo_a_wt_canon = repo_a_wt
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let _repo_b_canon = repo_b.canonicalize().unwrap().to_string_lossy().to_string();
 
     let matching_a: Vec<&Value> = projects
         .iter()
@@ -3800,75 +3582,6 @@ async fn phase6_zero_config_project_registration_worktree_merge_and_switch() {
     );
 
     let proj_a_id = matching_a[0]["id"].as_str().unwrap().to_string();
-    let badges_a: Vec<&str> = matching_a[0]["active_agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|b| b["id"].as_str())
-        .collect();
-    assert!(badges_a.contains(&"claude-code"), "missing claude-code badge: {badges_a:?}");
-    assert!(badges_a.contains(&"codex"), "missing codex badge from worktree: {badges_a:?}");
-
-    let proj_b = projects
-        .iter()
-        .find(|p| p["root_path"] == repo_b_canon)
-        .expect("repo_b must be registered");
-    let proj_b_id = proj_b["id"].as_str().unwrap().to_string();
-
-    // Pin repo_a
-    let pinned_snap: Value = client
-        .post(format!("{base}/api/projects/{proj_a_id}/pin"))
-        .json(&json!({ "pinned": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        pinned_snap["projects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == proj_a_id && p["pinned"] == true)
-    );
-
-    // Hide repo_b and verify reconnecting pine --mcp-stdio from repo_b does NOT re-register it
-    let hidden_snap: Value = client
-        .post(format!("{base}/api/projects/{proj_b_id}/hide"))
-        .json(&json!({ "hidden": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        !hidden_snap["projects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == proj_b_id)
-    );
-
-    let _ = drive_stdio_agent("gemini", port, &repo_b, &env.hub_file, init_and_list("gemini")).await;
-    let after_reconnect: Value = client
-        .get(format!("{base}/api/projects"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        !after_reconnect["projects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["root_path"] == repo_b_canon),
-        "hidden project must block re-registration"
-    );
-
     // Switch project via POST /api/projects/switch -> hot-swaps workspace_root, config, workers, qa_history
     let switched: Value = client
         .post(format!("{base}/api/projects/switch"))
@@ -3880,20 +3593,16 @@ async fn phase6_zero_config_project_registration_worktree_merge_and_switch() {
         .await
         .unwrap();
     assert_eq!(switched["workspace_root"], repo_a_canon);
-    assert!(
-        switched["worker_pool"]["workers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["id"] == "worker-alpha")
-    );
-    assert!(
-        switched["config"]["worker_pool"]["workers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["id"] == "worker-alpha")
-    );
+    assert!(switched["worker_pool"]["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["id"] == "worker-alpha"));
+    assert!(switched["config"]["worker_pool"]["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["id"] == "worker-alpha"));
     let qa_hist: Vec<Value> = client
         .get(format!("{base}/api/ask/history"))
         .send()
@@ -4057,14 +3766,17 @@ async fn phase6_librarian_catalog_briefing_and_research_staleness() {
     .await;
     let docs = res_list["docs"].as_array().unwrap();
     assert!(
-        docs.iter().any(|d| d["topic"] == "Old Axum Decision" && d["is_stale"] == true),
+        docs.iter()
+            .any(|d| d["topic"] == "Old Axum Decision" && d["is_stale"] == true),
         "dep mismatch research must be marked [STALE]"
     );
     assert!(
         docs.iter().any(|d| {
             d["topic"] == "Expired Note"
                 && d["is_stale"] == true
-                && d["stale_reason"].as_str().is_some_and(|r| r.contains("expired"))
+                && d["stale_reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("expired"))
         }),
         "expired research note must be marked [STALE]"
     );
@@ -4089,7 +3801,10 @@ async fn phase6_librarian_catalog_briefing_and_research_staleness() {
     let briefing = &brief_res["briefing"];
     let pointers = briefing["pointers"].as_array().unwrap();
     assert!(!pointers.is_empty() && pointers.len() <= 7);
-    assert!(!briefing["excluded_candidates"].as_array().unwrap().is_empty());
+    assert!(!briefing["excluded_candidates"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert!(!briefing["top_dirs"].as_array().unwrap().is_empty());
     assert!(briefing["legacy_warnings"]
         .as_array()
@@ -4114,13 +3829,15 @@ async fn phase6_librarian_catalog_briefing_and_research_staleness() {
         .await
         .unwrap();
     assert!(
-        board.iter().any(|m| m["metadata"]["kind"] == "briefing_issued"),
+        board
+            .iter()
+            .any(|m| m["metadata"]["kind"] == "briefing_issued"),
         "expected briefing_issued card on Board"
     );
 }
 
 #[tokio::test]
-async fn phase6_arch_guard_and_librarian_tidy() {
+async fn architecture_guard_respects_canonical_and_forbidden_imports() {
     let env = TestEnv::new("phase6_arch_tidy");
     let projects_file = env.root.join("projects.json");
     run_git(&env.root, &["init", "-b", "main"]);
@@ -4189,7 +3906,10 @@ async fn phase6_arch_guard_and_librarian_tidy() {
     assert_eq!(clean_guard["exit_code"], 0);
 
     // 2. Introduce forbidden import + growth on src/big.rs -> lever:arch-guard fails
-    env.write_file("src/ui/view.rs", "use crate::db::pool;\npub fn render() {}\n");
+    env.write_file(
+        "src/ui/view.rs",
+        "use crate::db::pool;\npub fn render() {}\n",
+    );
     env.write_file("src/big.rs", &format!("{big_lines}\npub fn grew() {{}}\n"));
 
     let dirty_guard = call_mcp_tool(
@@ -4206,260 +3926,14 @@ async fn phase6_arch_guard_and_librarian_tidy() {
     assert_eq!(dirty_guard["passed"], false);
     let stderr = dirty_guard["stderr"].as_str().unwrap();
     assert!(stderr.contains("forbidden_import"), "stderr: {stderr}");
-    assert!(stderr.contains("max_file_lines_on_growth"), "stderr: {stderr}");
-
-    // 3. pine_librarian_audit produces TidyPlan + tidy_plan Board card
-    let audit = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        &sid,
-        4,
-        "pine_librarian_audit",
-        json!({ "target": "all" }),
-    )
-    .await;
-    assert_eq!(audit["ok"], true);
-    let report = &audit["report"];
-    assert!(!report["broken_links"].as_array().unwrap().is_empty());
-    let plan = &report["tidy_plan"];
-    assert!(plan.is_object(), "expected TidyPlan in audit report");
-    let plan_id = plan["plan_id"].as_str().unwrap().to_string();
-    assert_eq!(plan["status"], "proposed");
-    assert!(plan["moves"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["from"] == "NOTES.md" && m["to"] == "docs/notes/NOTES.md"));
-
-    let board: Vec<Value> = client
-        .get(format!("{base}/api/board"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(board.iter().any(|m| {
-        m["metadata"]["kind"] == "tidy_plan" && m["metadata"]["plan_id"] == plan_id
-    }));
-
-    // 4. pine_librarian_tidy dry_run -> proposed, approve -> execute in worktree
-    let dry_res = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        &sid,
-        5,
-        "pine_librarian_tidy",
-        json!({ "plan_id": plan_id, "dry_run": true }),
-    )
-    .await;
-    assert_eq!(dry_res["plan"]["status"], "proposed");
-
-    let approved: Value = client
-        .post(format!("{base}/api/tidy/{plan_id}/approve"))
-        .json(&json!({ "approved": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(approved["status"], "approved");
-
-    let exec_res = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        &sid,
-        6,
-        "pine_librarian_tidy",
-        json!({ "plan_id": plan_id, "dry_run": false }),
-    )
-    .await;
-    assert_eq!(exec_res["plan"]["status"], "executed");
-    assert!(env
-        .root
-        .join(".pineburst-worktrees/librarian-tidy/docs/notes/NOTES.md")
-        .is_file());
-}
-
-#[tokio::test]
-async fn phase6_gatekeeper_leases_reconsider_approval_and_soft_lock() {
-    let env = TestEnv::new("phase6_gatekeeper");
-    let projects_file = env.root.join("projects.json");
-    env.write_file("src/app.rs", "pub fn app() {}\n");
-    env.write_file("src/legacy/old.rs", "pub fn old() {}\n");
-    env.write_file("src-tauri/Cargo.toml", "[package]\nname = \"x\"\n");
-    env.write_file(
-        ".pineburst.json",
-        &serde_json::to_string_pretty(&json!({
-            "librarian": {
-                "enabled": true
-            },
-            "architecture_guard": {
-                "enabled": true,
-                "reconsider_max_diff_lines": 20,
-                "canonical": [
-                    { "topic": "core", "path": "src/core.rs" }
-                ],
-                "do_not_mimic": [
-                    { "pattern": "src/legacy/*", "reason": "Legacy shim frozen", "prefer_instead": "src/core.rs" }
-                ]
-            },
-            "gatekeeper": {
-                "enabled": true,
-                "soft_lock_warning": true,
-                "protected_paths": ["src-tauri/Cargo.toml"]
-            }
-        }))
-        .unwrap(),
-    );
-
-    let (_hub, port, client) =
-        spawn_headless_hub_isolated(&env, &env.root, &projects_file, true).await;
-    let base = format!("http://127.0.0.1:{port}");
-    let mcp_url = format!("{base}/mcp");
-    let sid_claude = init_mcp_session(&client, &mcp_url, "claude-code", &env.root).await;
-    let sid_codex = init_mcp_session(&client, &mcp_url, "codex", &env.root).await;
-
-    // 1. claude-code claims file:src/app.rs -> granted
-    let claim1 = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        &sid_claude,
-        2,
-        "pine_claim",
-        json!({ "resource": "file:src/app.rs", "mode": "write", "reason": "refactor app" }),
-    )
-    .await;
-    assert_eq!(claim1["status"], "granted");
-    let lease_id = claim1["lease"]["lease_id"].as_str().unwrap().to_string();
-
-    // 2. codex claims same resource -> denied
-    let claim_denied = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "codex",
-        &env.root,
-        &sid_codex,
-        2,
-        "pine_claim",
-        json!({ "resource": "file:src/app.rs", "mode": "write" }),
-    )
-    .await;
-    assert_eq!(claim_denied["status"], "denied");
-    assert_eq!(claim_denied["held_by"], "claude-code");
-
-    // 3. pine_resources lists active lease
-    let resources = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "codex",
-        &env.root,
-        &sid_codex,
-        3,
-        "pine_resources",
-        json!({ "prefix": "file:" }),
-    )
-    .await;
-    assert_eq!(resources["count"], 1);
-    assert_eq!(resources["leases"][0]["lease_id"], lease_id);
-
-    // 4. Soft Lock: codex edits src/app.rs via POST /pulse while claude-code holds lease -> lease_conflict Board warning
-    let pulse_resp = client
-        .post(format!("{base}/pulse"))
-        .json(&json!({
-            "agent_id": "codex",
-            "action": "edit",
-            "path": "src/app.rs",
-            "start_line": 1
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(pulse_resp.status().is_success());
-
-    let board1: Vec<Value> = client
-        .get(format!("{base}/api/board"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
     assert!(
-        board1.iter().any(|m| {
-            m["metadata"]["kind"] == "lease_conflict"
-                && m["metadata"]["held_by"] == "claude-code"
-                && m["metadata"]["pulsing_agent_id"] == "codex"
-        }),
-        "expected lease_conflict soft lock warning on Board"
+        stderr.contains("max_file_lines_on_growth"),
+        "stderr: {stderr}"
     );
-
-    // 5. claude-code releases lease via pine_release
-    let released = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        &sid_claude,
-        3,
-        "pine_release",
-        json!({ "lease_id": lease_id }),
-    )
-    .await;
-    assert_eq!(released["released"], 1);
-
-    // 6. do_not_mimic and protected_paths are granted immediately (no Reconsider or approval gate)
-    let rec1 = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        &sid_claude,
-        4,
-        "pine_claim",
-        json!({ "resource": "file:src/legacy/old.rs", "mode": "write" }),
-    )
-    .await;
-    assert_eq!(rec1["status"], "granted");
-
-    let prot1 = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "codex",
-        &env.root,
-        &sid_codex,
-        4,
-        "pine_claim",
-        json!({
-            "resource": "file:src-tauri/Cargo.toml",
-            "mode": "write",
-            "reason": "bump dependency"
-        }),
-    )
-    .await;
-    assert_eq!(prot1["status"], "granted");
-
-    // 7. Removed approval resolve endpoint returns 404
-    let resolve_resp = client
-        .post(format!("{base}/api/approvals/nonexistent/resolve"))
-        .json(&json!({ "decision": "approve_once" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resolve_resp.status(), reqwest::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn phase6_mcp_orchestration_and_proactive_thrashing() {
+async fn mcp_orchestration_prompt_and_active_playbook() {
     let env = TestEnv::new("phase6_orch_proactive");
     let projects_file = env.root.join("projects.json");
     env.write_file(
@@ -4488,7 +3962,7 @@ async fn phase6_mcp_orchestration_and_proactive_thrashing() {
                     }
                 }
             },
-            "presets": [
+            "levers": [
                 {
                     "id": "lever:fail-check",
                     "name": "Fail Check",
@@ -4559,109 +4033,6 @@ async fn phase6_mcp_orchestration_and_proactive_thrashing() {
     let pb_text = playbooks["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(pb_text.contains("feature"));
     assert!(pb_text.contains("[ACTIVE]"));
-
-    // 2. Trigger 3 stream failures -> thrashing emits proactive_prompt Board card
-    for call_id in 5..=7 {
-        let run_res = call_mcp_tool(
-            &client,
-            &mcp_url,
-            "claude-code",
-            &env.root,
-            &sid,
-            call_id,
-            "pine_run_lever",
-            json!({ "widget_id": "fail-check", "button_id": "boom" }),
-        )
-        .await;
-        assert_eq!(run_res["passed"], false);
-    }
-
-    let board: Vec<Value> = client
-        .get(format!("{base}/api/board"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let prompt_card = board
-        .iter()
-        .find(|m| m["metadata"]["kind"] == "proactive_prompt")
-        .expect("thrashing must create proactive_prompt Board card");
-    assert_eq!(prompt_card["metadata"]["trigger_id"], "thrashing");
-
-    // 3. Proactive endpoints + pine_proactive_status MCP tool
-    let snoozed: Value = client
-        .post(format!("{base}/api/proactive/snooze"))
-        .json(&json!({ "minutes": 60 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(snoozed["snoozed_until"].is_string());
-
-    let muted: Value = client
-        .post(format!("{base}/api/proactive/mute"))
-        .json(&json!({ "trigger_id": "thrashing", "muted": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(muted["muted_triggers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|t| t == "thrashing"));
-
-    let mcp_status = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        &sid,
-        8,
-        "pine_proactive_status",
-        json!({}),
-    )
-    .await;
-    assert_eq!(mcp_status["ok"], true);
-    assert_eq!(mcp_status["status"]["enabled"], true);
-    assert!(mcp_status["status"]["hourly_count"].as_u64().unwrap() >= 1);
-    assert!(mcp_status["status"]["snoozed_until"].is_string());
-    assert!(mcp_status["status"]["muted_triggers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|t| t == "thrashing"));
-
-    let toggled: Value = client
-        .post(format!("{base}/api/proactive/toggle"))
-        .json(&json!({ "enabled": false }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(toggled["enabled"], false);
-
-    let disabled_mcp_status = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        &sid,
-        9,
-        "pine_proactive_status",
-        json!({}),
-    )
-    .await;
-    assert_eq!(disabled_mcp_status["status"], "disabled");
-    assert_eq!(disabled_mcp_status["module"], "proactive");
 }
 
 #[test]
@@ -4790,15 +4161,7 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
 
     // 2. Run `pine setup --agent all --hooks --home <temp_home> --binary /usr/local/bin/pine --json`
     let setup1 = run_pine(&[
-        "setup",
-        "--agent",
-        "all",
-        "--hooks",
-        "--home",
-        home_str,
-        "--binary",
-        binary_arg,
-        "--json",
+        "setup", "--agent", "all", "--hooks", "--home", home_str, "--binary", binary_arg, "--json",
     ]);
     assert_eq!(setup1["ok"], true);
     assert_eq!(setup1["hooks"], true);
@@ -4810,10 +4173,7 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
         serde_json::from_str(&fs::read_to_string(&claude_mcp_path).unwrap()).unwrap();
     assert_eq!(claude_mcp["theme"], "dark");
     assert_eq!(claude_mcp["mcpServers"]["other-server"]["command"], "npx");
-    assert_eq!(
-        claude_mcp["mcpServers"]["pineburst"]["command"],
-        binary_arg
-    );
+    assert_eq!(claude_mcp["mcpServers"]["pineburst"]["command"], binary_arg);
     assert_eq!(
         claude_mcp["mcpServers"]["pineburst"]["args"],
         json!(["--mcp-stdio", "--agent", "claude-code"])
@@ -4822,22 +4182,21 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
     let count_hooks = |arr: &Vec<Value>, substr: &str| -> usize {
         arr.iter()
             .filter(|entry| {
-                entry["hooks"]
-                    .as_array()
-                    .is_some_and(|inner| {
-                        inner.iter().any(|h| {
-                            h["command"]
-                                .as_str()
-                                .is_some_and(|c| c.contains(substr))
-                        })
-                    })
+                entry["hooks"].as_array().is_some_and(|inner| {
+                    inner
+                        .iter()
+                        .any(|h| h["command"].as_str().is_some_and(|c| c.contains(substr)))
+                })
             })
             .count()
     };
 
     let claude_hooks: Value =
         serde_json::from_str(&fs::read_to_string(&claude_hooks_path).unwrap()).unwrap();
-    assert_eq!(claude_hooks["permissions"]["allow"], json!(["Bash(git status)"]));
+    assert_eq!(
+        claude_hooks["permissions"]["allow"],
+        json!(["Bash(git status)"])
+    );
     let pre1 = claude_hooks["hooks"]["PreToolUse"].as_array().unwrap();
     let post1 = claude_hooks["hooks"]["PostToolUse"].as_array().unwrap();
     assert_eq!(count_hooks(pre1, "unrelated-pre-hook"), 1);
@@ -4859,10 +4218,7 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
         cursor_mcp["mcpServers"]["other-server"]["command"],
         "other-cursor-mcp"
     );
-    assert_eq!(
-        cursor_mcp["mcpServers"]["pineburst"]["command"],
-        binary_arg
-    );
+    assert_eq!(cursor_mcp["mcpServers"]["pineburst"]["command"], binary_arg);
     assert_eq!(
         cursor_mcp["mcpServers"]["pineburst"]["args"],
         json!(["--mcp-stdio", "--agent", "cursor"])
@@ -4870,10 +4226,7 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
 
     let opencode_mcp: Value =
         serde_json::from_str(&fs::read_to_string(&opencode_path).unwrap()).unwrap();
-    assert_eq!(
-        opencode_mcp["$schema"],
-        "https://opencode.ai/config.json"
-    );
+    assert_eq!(opencode_mcp["$schema"], "https://opencode.ai/config.json");
     assert_eq!(
         opencode_mcp["mcp"]["other-server"]["command"],
         json!(["other-opencode-mcp"])
@@ -4913,8 +4266,16 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
         serde_json::from_str(&fs::read_to_string(&claude_hooks_path).unwrap()).unwrap();
     let pre2 = claude_hooks2["hooks"]["PreToolUse"].as_array().unwrap();
     let post2 = claude_hooks2["hooks"]["PostToolUse"].as_array().unwrap();
-    assert_eq!(count_hooks(pre2, "/pulse"), 1, "PreToolUse Pineburst hook must not duplicate");
-    assert_eq!(count_hooks(post2, "/pulse"), 1, "PostToolUse Pineburst hook must not duplicate");
+    assert_eq!(
+        count_hooks(pre2, "/pulse"),
+        1,
+        "PreToolUse Pineburst hook must not duplicate"
+    );
+    assert_eq!(
+        count_hooks(post2, "/pulse"),
+        1,
+        "PostToolUse Pineburst hook must not duplicate"
+    );
     assert_eq!(count_hooks(pre2, "unrelated-pre-hook"), 1);
     assert_eq!(count_hooks(post2, "unrelated-post-hook"), 1);
 
@@ -4972,8 +4333,12 @@ fn cli_setup_idempotency_doctor_and_uninstall_preserve_existing_configs() {
         claude_hooks_after["permissions"]["allow"],
         json!(["Bash(git status)"])
     );
-    let pre_after = claude_hooks_after["hooks"]["PreToolUse"].as_array().unwrap();
-    let post_after = claude_hooks_after["hooks"]["PostToolUse"].as_array().unwrap();
+    let pre_after = claude_hooks_after["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap();
+    let post_after = claude_hooks_after["hooks"]["PostToolUse"]
+        .as_array()
+        .unwrap();
     assert_eq!(count_hooks(pre_after, "/pulse"), 0);
     assert_eq!(count_hooks(post_after, "/pulse"), 0);
     assert_eq!(count_hooks(pre_after, "unrelated-pre-hook"), 1);
@@ -5184,10 +4549,16 @@ async fn worktree_landing_http_and_mcp_require_authorized_mutations() {
             assert_ne!(result["isError"], true, "{reply}");
             let mut mcp_val = serde_json::from_str::<Value>(message).unwrap();
             let mut http_val = preview.clone();
-            if let Some(ds) = mcp_val.get_mut("decision_summary").and_then(Value::as_object_mut) {
+            if let Some(ds) = mcp_val
+                .get_mut("decision_summary")
+                .and_then(Value::as_object_mut)
+            {
                 ds.remove("generated_at");
             }
-            if let Some(ds) = http_val.get_mut("decision_summary").and_then(Value::as_object_mut) {
+            if let Some(ds) = http_val
+                .get_mut("decision_summary")
+                .and_then(Value::as_object_mut)
+            {
                 ds.remove("generated_at");
             }
             assert_eq!(mcp_val, http_val);
@@ -5371,79 +4742,6 @@ async fn on_demand_cli_discovers_tools_calls_and_forwards_project_identity() {
     }));
 }
 
-#[tokio::test]
-async fn inline_reviews_persist_across_restart_and_resolve_via_cli() {
-    let env = TestEnv::new("review-queue");
-    env.write_file("sample.txt", "first line\nsecond line\n");
-    let (hub, port, client) = spawn_headless_hub(&env).await;
-    let review: Value = client
-        .post(format!("http://127.0.0.1:{port}/api/reviews"))
-        .json(&json!({
-            "path": "sample.txt", "start_line": 2, "end_line": 2,
-            "snippet": "second line", "comment": "Clarify this line."
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(review["status"], "open");
-    let id = review["id"].as_str().unwrap();
-    assert!(env.root.join(".pineburst/reviews.json").is_file());
-    drop(hub);
-
-    let (_hub, port, client) = spawn_headless_hub(&env).await;
-    let invoke = |name: &str, args: Value| {
-        let output = Command::new(pine_bin())
-            .args(["call", name, &args.to_string()])
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--cwd")
-            .arg(&env.root)
-            .args(["--agent", "review-agent"])
-            .env("PINEBURST_NO_AUTOLAUNCH", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
-    };
-    let pulled = invoke("pine_review_pull", json!({"path":"sample.txt"}));
-    assert_eq!(pulled[0]["id"], id);
-    assert_eq!(pulled[0]["snippet"], "second line");
-    let resolved = invoke(
-        "pine_review_resolve",
-        json!({"ids":[id], "note":"Clarified"}),
-    );
-    assert_eq!(resolved[0]["resolved_by"], "review-agent");
-    assert_eq!(invoke("pine_review_pull", json!({})), json!([]));
-
-    let base = format!("http://127.0.0.1:{port}/api/reviews");
-    let all: Value = client
-        .get(format!("{base}?status=all"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(all[0]["resolution_note"], "Clarified");
-    assert!(client
-        .delete(format!("{base}/{id}"))
-        .send()
-        .await
-        .unwrap()
-        .json::<bool>()
-        .await
-        .unwrap());
-}
-
 #[test]
 fn default_setup_installs_only_skills_and_doctor_is_healthy_on_standby() {
     let env = TestEnv::new("skill-only");
@@ -5519,7 +4817,7 @@ fn default_setup_installs_only_skills_and_doctor_is_healthy_on_standby() {
 }
 
 #[tokio::test]
-async fn worker_card_updates_in_place_and_releases_auto_claim_even_on_cancel() {
+async fn worker_card_updates_in_place_and_cancellation_finishes_job() {
     let env = TestEnv::new("worker-card");
     env.write_file("sample.txt", "base\n");
     env.write_file(".pineburst.json", r#"{"gatekeeper":{"enabled":true}}"#);
@@ -5583,12 +4881,16 @@ async fn worker_card_updates_in_place_and_releases_auto_claim_even_on_cancel() {
                 && event["payload"]["id"] == card["id"]
                 && event["payload"]["metadata"]["status"] == "verified"
         })
-    }).await;
+    })
+    .await;
     for phase in ["running", "verifying", "verified"] {
-        assert!(updates.iter().any(|event| {
-            event["payload"]["id"] == card["id"]
-                && event["payload"]["metadata"]["status"] == phase
-        }), "Missing Board phase {phase}");
+        assert!(
+            updates.iter().any(|event| {
+                event["payload"]["id"] == card["id"]
+                    && event["payload"]["metadata"]["status"] == phase
+            }),
+            "Missing Board phase {phase}"
+        );
     }
 
     let summary = card["content"].as_str().unwrap();
@@ -5602,7 +4904,7 @@ async fn worker_card_updates_in_place_and_releases_auto_claim_even_on_cancel() {
         .json()
         .await
         .unwrap();
-    assert_eq!(snapshot["leases"], json!([]));
+    assert!(snapshot.get("leases").is_none());
     assert_eq!(
         snapshot["worker_pool"]["jobs"][0]["board_message_id"],
         card["id"]
@@ -5636,9 +4938,7 @@ async fn worker_card_updates_in_place_and_releases_auto_claim_even_on_cancel() {
         .json()
         .await
         .unwrap();
-    assert!(snapshot["leases"].as_array().unwrap().iter().any(|lease| {
-        lease["resource"] == "file:sample.txt" && lease["agent_id"] == "cancellable"
-    }));
+    assert!(snapshot.get("leases").is_none());
     let run_id = job["stream_run_id"].as_str().unwrap();
     client
         .post(format!("{base}/api/stream/{run_id}/cancel"))
@@ -5657,7 +4957,12 @@ async fn worker_card_updates_in_place_and_releases_auto_claim_even_on_cancel() {
             .json()
             .await
             .unwrap();
-        if snapshot["leases"] == json!([]) {
+        if snapshot["worker_pool"]["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["job_id"] == job["job_id"] && j["status"] == "failed")
+        {
             assert!(snapshot["worker_pool"]["jobs"]
                 .as_array()
                 .unwrap()

@@ -1,6 +1,6 @@
-import { Check, X } from "lucide-react";
+import { Check,X } from "lucide-react";
 import { useTranslation } from "../i18n";
-import { dismissCopyToast, useCopyToast } from "../utils/agentCopy";
+import { dismissCopyToast,useCopyToast } from "../utils/agentCopy";
 
 export function CopyToast() {
   const toast = useCopyToast();
@@ -21,7 +21,7 @@ export function CopyToast() {
         <Check className="h-2.5 w-2.5" strokeWidth={2.75} />
       </span>
       <span className="truncate font-mono text-[11.5px]">
-        {t("copy.toastLabel", { target: toast.target })}
+        {toast.customMessage ?? t("copy.toastLabel", { target: toast.target })}
       </span>
       <button
         type="button"

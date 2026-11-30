@@ -1,4 +1,3 @@
-import { useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -7,16 +6,24 @@ import {
   FileDiff,
   Flame,
   Loader2,
-  ShieldCheck,
   ShieldAlert,
+  ShieldCheck,
 } from "lucide-react";
+import { useState } from "react";
+import { useTranslation } from "../i18n";
+import { hubActions } from "../store/useHubStore";
 import type { DecisionSeverity, DecisionSummary } from "../types/pineburst";
 
 interface DecisionCardProps {
   summary: DecisionSummary;
   compact?: boolean;
+  onTeachDiff?: (summary: DecisionSummary) => void;
   onInspectFile?: (path: string, worktreePath?: string | null) => void;
-  onRunBreaker?: (worktreePath: string, workerId?: string | null, jobId?: string | null) => Promise<unknown> | void;
+  onRunBreaker?: (
+    worktreePath: string,
+    workerId?: string | null,
+    jobId?: string | null,
+  ) => Promise<unknown> | void;
 }
 
 function severityStyle(sev: DecisionSeverity): string {
@@ -34,9 +41,11 @@ function severityStyle(sev: DecisionSeverity): string {
 export function DecisionCard({
   summary,
   compact = false,
+  onTeachDiff,
   onInspectFile,
   onRunBreaker,
 }: DecisionCardProps) {
+  const { t } = useTranslation();
   const [diffExpanded, setDiffExpanded] = useState(false);
   const [runningBreaker, setRunningBreaker] = useState(false);
 
@@ -44,7 +53,11 @@ export function DecisionCard({
     if (!onRunBreaker || !summary.worktree_path || runningBreaker) return;
     setRunningBreaker(true);
     try {
-      await onRunBreaker(summary.worktree_path, summary.worker_id, summary.job_id);
+      await onRunBreaker(
+        summary.worktree_path,
+        summary.worker_id,
+        summary.job_id,
+      );
     } finally {
       setRunningBreaker(false);
     }
@@ -130,7 +143,9 @@ export function DecisionCard({
               {dec.path && onInspectFile && (
                 <button
                   type="button"
-                  onClick={() => onInspectFile(dec.path!, summary.worktree_path)}
+                  onClick={() =>
+                    onInspectFile(dec.path!, summary.worktree_path)
+                  }
                   className="shrink-0 rounded-md border border-[var(--pb-border)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-accent)] hover:bg-[var(--pb-hover)]"
                 >
                   {dec.path.split("/").pop()}
@@ -141,6 +156,57 @@ export function DecisionCard({
         </div>
       )}
 
+      {summary.adversarial_result && (
+        <div className="mt-2 space-y-1">
+          {(["must_fix", "consider", "dismissed"] as const).map((triage) => {
+            const findings = summary.adversarial_result!.findings.filter(
+              (f) => (f.triage ?? "must_fix") === triage,
+            );
+            return (
+              <details
+                key={triage}
+                open={triage !== "dismissed"}
+                className="rounded-lg bg-[var(--pb-subtle)] px-2 py-1"
+              >
+                <summary className="cursor-pointer font-medium text-[var(--pb-text-muted)]">
+                  {t(
+                    triage === "must_fix"
+                      ? "refactor.mustFix"
+                      : triage === "consider"
+                        ? "refactor.consider"
+                        : "refactor.dismissed",
+                  )}{" "}
+                  <span className="ml-1 font-mono text-[var(--pb-text-faint)]">
+                    {findings.length}
+                  </span>
+                </summary>
+                {findings.map((f, i) => (
+                  <div key={i} className="py-1.5">
+                    <strong className="text-[var(--pb-text)]">{f.title}</strong>
+                    <p className="text-[var(--pb-text-muted)]">{f.detail}</p>
+                    {f.path && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onInspectFile?.(f.path!, summary.worktree_path)
+                        }
+                        className="font-mono text-[var(--pb-accent)]"
+                      >
+                        {f.path}
+                      </button>
+                    )}
+                    {triage === "dismissed" && (
+                      <p className="mt-1 text-[var(--pb-text-faint)]">
+                        {f.dismiss_reason}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </details>
+            );
+          })}
+        </div>
+      )}
       {/* Behavioral Proofs */}
       {summary.proofs.length > 0 && (
         <div className="mt-2.5 flex flex-wrap gap-1.5">
@@ -184,11 +250,22 @@ export function DecisionCard({
           )}
           <FileDiff className="h-3 w-3" />
           <span>
-            {diffExpanded ? "Hide Diff Preview" : `Inspect Diff (${summary.changed_files.length} files)`}
+            {diffExpanded
+              ? "Hide Diff Preview"
+              : `Inspect Diff (${summary.changed_files.length} files)`}
           </span>
         </button>
 
         <div className="flex items-center gap-1.5">
+          {summary.changed_files.length > 0 && (
+            <button
+              type="button"
+              onClick={() => (onTeachDiff ?? hubActions.openTeachDiff)(summary)}
+              className="rounded px-2 py-0.5 text-[var(--pb-accent)] hover:bg-[var(--pb-hover)]"
+            >
+              {t("refactor.teachDiff")}
+            </button>
+          )}
           {onRunBreaker && summary.worktree_path && !summary.battle_tested && (
             <button
               type="button"
@@ -234,20 +311,21 @@ export function DecisionCard({
               ))}
             </div>
           )}
-          {diffProof && (diffProof.before_snapshot || diffProof.after_snapshot) && (
-            <div className="grid grid-cols-1 gap-1.5 font-mono text-[10px] sm:grid-cols-2">
-              {diffProof.before_snapshot && (
-                <pre className="overflow-x-auto rounded bg-rose-500/10 p-1.5 text-rose-700 dark:text-rose-300">
-                  {diffProof.before_snapshot}
-                </pre>
-              )}
-              {diffProof.after_snapshot && (
-                <pre className="overflow-x-auto rounded bg-emerald-500/10 p-1.5 text-emerald-700 dark:text-emerald-300">
-                  {diffProof.after_snapshot}
-                </pre>
-              )}
-            </div>
-          )}
+          {diffProof &&
+            (diffProof.before_snapshot || diffProof.after_snapshot) && (
+              <div className="grid grid-cols-1 gap-1.5 font-mono text-[10px] sm:grid-cols-2">
+                {diffProof.before_snapshot && (
+                  <pre className="overflow-x-auto rounded bg-rose-500/10 p-1.5 text-rose-700 dark:text-rose-300">
+                    {diffProof.before_snapshot}
+                  </pre>
+                )}
+                {diffProof.after_snapshot && (
+                  <pre className="overflow-x-auto rounded bg-emerald-500/10 p-1.5 text-emerald-700 dark:text-emerald-300">
+                    {diffProof.after_snapshot}
+                  </pre>
+                )}
+              </div>
+            )}
         </div>
       )}
     </div>

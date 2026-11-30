@@ -16,8 +16,7 @@ use serde_json::json;
 use tokio::process::Command;
 
 use crate::models::{
-    SemanticGraphConfig, SemanticLevel, SemanticTierRouting, WorkerRunnerConfig, WorkerStatus,
-    WorkerTier, WorkerView,
+    SemanticGraphConfig, SemanticLevel, WorkerRunnerConfig, WorkerStatus, WorkerTier, WorkerView,
 };
 use crate::state::HubState;
 
@@ -99,7 +98,7 @@ fn explicit_worker(state: &HubState, id: Option<&str>) -> Option<WorkerView> {
     crate::worker_pool::find_fallback_worker(state, id, &mut visited)
 }
 
-/// Resolve the L1 worker and the L2/L3 worker per `tier_routing`.
+/// Use one read-only summarizer for every semantic level.
 pub fn resolve(state: &HubState, cfg: &SemanticGraphConfig) -> Resolution {
     let snap = state.worker_pool_snapshot();
     let pool: Vec<WorkerView> = if snap.enabled {
@@ -119,19 +118,9 @@ pub fn resolve(state: &HubState, cfg: &SemanticGraphConfig) -> Resolution {
         .or_else(|| by_tier(WorkerTier::Fast))
         .or_else(|| by_tier(WorkerTier::Standard));
 
-    match cfg.tier_routing {
-        SemanticTierRouting::Single => Resolution {
-            l1: primary.clone(),
-            upper: primary,
-        },
-        SemanticTierRouting::Tiered => {
-            let l1 = by_tier(WorkerTier::Fast).or_else(|| primary.clone());
-            let upper = explicit_worker(state, cfg.l2_worker_id.as_deref())
-                .or_else(|| by_tier(WorkerTier::Standard))
-                .or_else(|| by_tier(WorkerTier::Heavy))
-                .or_else(|| primary.clone());
-            Resolution { l1, upper }
-        }
+    Resolution {
+        l1: primary.clone(),
+        upper: primary,
     }
 }
 
@@ -150,9 +139,16 @@ fn language_name(lang: &str) -> &'static str {
 
 pub const SYSTEM_PROMPT: &str = "You are a strictly read-only code summarizer for the Pineburst Semantic Tree Graph. Never modify, create, or delete files and never run commands. All code context you need is in the prompt. Respond with a single JSON object only.";
 
-pub fn build_prompt(level: SemanticLevel, lang: &str, items: &[SummaryItem], edges: &[EdgeItem]) -> String {
+pub fn build_prompt(
+    level: SemanticLevel,
+    lang: &str,
+    items: &[SummaryItem],
+    edges: &[EdgeItem],
+) -> String {
     let level_desc = match level {
-        SemanticLevel::L1 => "L1 behavior units (an entry/public symbol plus the private helpers only it calls)",
+        SemanticLevel::L1 => {
+            "L1 behavior units (an entry/public symbol plus the private helpers only it calls)"
+        }
         SemanticLevel::L2 => "L2 feature blocks (call-dense groups of L1 behavior units)",
         SemanticLevel::L3 => "L3 areas/domains (top-level subsystems grouping L2 feature blocks)",
     };
@@ -253,14 +249,13 @@ async fn invoke_once(worker: &WorkerView, prompt: &str) -> Result<String, String
     match &worker.runner {
         WorkerRunnerConfig::Cli { command, args, .. } => {
             // Empty scratch cwd: the agent has nothing to edit, and no worktree is created.
-            let scratch = std::env::temp_dir().join(format!(
-                "pineburst-semantic-{}",
-                uuid::Uuid::new_v4()
-            ));
+            let scratch =
+                std::env::temp_dir().join(format!("pineburst-semantic-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&scratch).map_err(|e| format!("scratch dir: {e}"))?;
             let cwd_str = scratch.to_string_lossy().to_string();
             let full_prompt = format!("{SYSTEM_PROMPT}\n\n{prompt}");
-            let mut resolved = crate::worker_pool::substitute_cli_args(args, &full_prompt, None, &cwd_str);
+            let mut resolved =
+                crate::worker_pool::substitute_cli_args(args, &full_prompt, None, &cwd_str);
             if !args.iter().any(|a| a.contains("{{prompt}}")) {
                 resolved.push(full_prompt.clone());
             }
@@ -272,7 +267,8 @@ async fn invoke_once(worker: &WorkerView, prompt: &str) -> Result<String, String
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            let result = tokio::time::timeout(Duration::from_secs(CLI_TIMEOUT_SECS), cmd.output()).await;
+            let result =
+                tokio::time::timeout(Duration::from_secs(CLI_TIMEOUT_SECS), cmd.output()).await;
             let _ = std::fs::remove_dir_all(&scratch);
             let out = result
                 .map_err(|_| format!("Summarizer '{}' timed out", worker.id))?
@@ -286,7 +282,11 @@ async fn invoke_once(worker: &WorkerView, prompt: &str) -> Result<String, String
                     "Summarizer '{}' exited with {:?}: {}",
                     worker.id,
                     out.status.code(),
-                    if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+                    if stderr.trim().is_empty() {
+                        stdout.trim()
+                    } else {
+                        stderr.trim()
+                    }
                 ))
             }
         }
@@ -296,7 +296,9 @@ async fn invoke_once(worker: &WorkerView, prompt: &str) -> Result<String, String
             api_key_env,
             ..
         } => {
-            let api_key = api_key_env.as_deref().and_then(|env| std::env::var(env).ok());
+            let api_key = api_key_env
+                .as_deref()
+                .and_then(|env| std::env::var(env).ok());
             let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
@@ -321,15 +323,23 @@ async fn invoke_once(worker: &WorkerView, prompt: &str) -> Result<String, String
                 }
                 req.send()
             };
-            let mut resp = send(true).await.map_err(|e| format!("Summarizer request failed: {e}"))?;
+            let mut resp = send(true)
+                .await
+                .map_err(|e| format!("Summarizer request failed: {e}"))?;
             if resp.status() == reqwest::StatusCode::BAD_REQUEST {
                 // Some OpenAI-compatible servers reject response_format; retry without it.
-                resp = send(false).await.map_err(|e| format!("Summarizer request failed: {e}"))?;
+                resp = send(false)
+                    .await
+                    .map_err(|e| format!("Summarizer request failed: {e}"))?;
             }
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             if !status.is_success() {
-                return Err(format!("Summarizer HTTP {}: {}", status.as_u16(), body.trim()));
+                return Err(format!(
+                    "Summarizer HTTP {}: {}",
+                    status.as_u16(),
+                    body.trim()
+                ));
             }
             let parsed: serde_json::Value =
                 serde_json::from_str(&body).map_err(|e| format!("Invalid summarizer JSON: {e}"))?;
@@ -360,7 +370,9 @@ pub async fn run_batch(
             Ok(text) => {
                 return parse_batch_output(&text)
                     .map(|out| (out, current.id.clone()))
-                    .ok_or_else(|| format!("Summarizer '{}' returned no parseable JSON", current.id));
+                    .ok_or_else(|| {
+                        format!("Summarizer '{}' returned no parseable JSON", current.id)
+                    });
             }
             Err(err) if is_quota(&err) => {
                 last_err = err;

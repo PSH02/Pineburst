@@ -5,13 +5,6 @@
     "label": "Focused: {{worker}} · {{branch}}",
     "workspace": "workspace"
   },
-  "review": {
-    "add": "Review",
-    "comment": "Enter a review comment",
-    "open": "Review · Open",
-    "count": "Reviews ({{count}})",
-    "empty": "No open reviews"
-  },
   "worktree": {
     "verifyFailed": "Post-landing verification failed",
     "land": "Land",
@@ -105,7 +98,12 @@
     "copySelection": "Copy for Agent",
     "copyDiff": "Copy Diff for Agent",
     "askAboutSelection": "Ask about Selection",
-    "inlineNotes": "Inline Notes"
+    "inlineNotes": "Inline Notes",
+    "quickOpenPlaceholder": "Quick Open file or symbol... (type @ for symbols in file)",
+    "quickOpenSymbolsEmpty": "No symbols indexed in this file",
+    "quickOpenFilesEmpty": "No matching files or symbols",
+    "quickOpenHint": "Click to Quick Open (Cmd/Ctrl+P)",
+    "semanticBreadcrumbTitle": "Focus in Semantic Tree"
   },
   "branch": {
     "title": "Graph",
@@ -151,7 +149,14 @@
     "semFanIn": "fan-in {{count}}",
     "semSelectNode": "Select a node to see its summary and evidence.",
     "semLabelSource": "Label: {{source}}",
-    "semChanged": "{{count}} changed"
+    "semChanged": "{{count}} changed",
+    "traceHere": "Trace here",
+    "historyBack": "Previous graph (Alt+[)",
+    "historyForward": "Next graph (Alt+])",
+    "semSearchPlaceholder": "Search node, summary, file, symbol...",
+    "semSearchNoMatch": "No matching nodes",
+    "semImpactedOnly": "Impacted only",
+    "semAskNode": "Ask"
   },
   "burst": {
     "title": "Burst",
@@ -242,7 +247,14 @@
     "copyQa": "Copy Q&A for Agent",
     "emptyTitle": "Ask anything read-only",
     "emptyHint": "Questions run in strict read-only mode with zero edits or worktrees.",
-    "noResponderError": "No standby worker available to answer."
+    "noResponderError": "No standby worker available to answer.",
+    "followUp": "Follow up",
+    "replyingTo": "Replying to: \"{{summary}}\"",
+    "saveNote": "Save Note",
+    "savedNote": "Saved",
+    "savedNoteToast": "Saved research note · {{path}}",
+    "stepPrev": "Previous reference",
+    "stepNext": "Next reference"
   },
   "copy": {
     "forAgent": "Copy for Agent",
@@ -323,27 +335,6 @@
     "welcomeSubtitle": "Connect an AI coding agent via MCP or /pulse to watch reads, edits, symbol branches, and verified worker runs live.",
     "quickTip": "Tip: Highlight code or select a stream to Copy for Agent with @path:line context."
   },
-  "gatekeeper": {
-    "title": "Resource Gatekeeper",
-    "activeLeases": "Active Leases",
-    "releaseLease": "Release",
-    "leaseModeRead": "Read",
-    "leaseModeWrite": "Write",
-    "leaseModeExclusive": "Exclusive",
-    "noLeases": "No active resource leases"
-  },
-  "proactive": {
-    "title": "Proactive Companion",
-    "snooze": "Snooze",
-    "snoozed": "Snoozed",
-    "muteTrigger": "Mute trigger",
-    "copyPrompt": "Copy Prompt for Agent",
-    "sendToBoard": "Send to Board",
-    "triggerThrashing": "Repeated Failures",
-    "triggerPostMilestone": "Post-Milestone Review",
-    "triggerHygieneAlert": "Hygiene Alert",
-    "triggerWelcomeBack": "Welcome Back"
-  },
   "projects": {
     "switcherLabel": "Project Switcher",
     "active": "Active",
@@ -400,5 +391,47 @@
       "failed": "Failed",
       "cancelled": "Cancelled"
     }
+  },
+  "refactor": {
+    "verification": "Verification",
+    "steer": "Steer",
+    "send": "Send",
+    "boardEmpty": "Start a conversation or run a swarm.",
+    "inspect": "Inspect",
+    "log": "Log",
+    "verify": "Verify",
+    "recipient": "Recipient",
+    "everyone": "Everyone",
+    "message": "Message",
+    "steerFix": "Steer / Fix",
+    "settings": "Settings",
+    "darkTheme": "Dark theme",
+    "librarian": "Code catalog & research",
+    "semantic_graph": "Semantic graph",
+    "architecture_guard": "Architecture guard",
+    "cliInstalled": "CLI linked",
+    "installCli": "Link CLI",
+    "connectAgents": "Connect agents",
+    "teachDiff": "Teach me this diff",
+    "mustFix": "Must Fix",
+    "consider": "Worth Considering",
+    "dismissed": "Dismissed (Noise)",
+    "absorb": "Absorb useful ideas from other candidates",
+    "loserNotes": "Optional direction for the improvement pass",
+    "parked": "Parked",
+    "how": "How · Execution flow",
+    "why": "Why · Design tradeoffs",
+    "teach": "Teach · Explain changes",
+    "detect": "Detect workers",
+    "role": "Role",
+    "tier": "Model tier",
+    "fallback": "Fallback worker",
+    "verifyCommand": "Verification command",
+    "recentFolders": "Recent folders",
+    "openFolder": "Open folder",
+    "liveSwarm": "Live Swarm",
+    "coordinator": "Coordinator",
+    "workers": "Workers",
+    "verifier": "Verifier"
   }
 }

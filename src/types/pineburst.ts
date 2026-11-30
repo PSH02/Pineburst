@@ -112,63 +112,17 @@ export interface BranchGraph {
 
 export type BurstScope = "agent" | "global";
 
-export type BurstComponent =
-  | {
-      type: "button";
-      id: string;
-      label: string;
-      command: string;
-      destructive?: boolean;
-      variant?: string | null;
-      cwd?: string | null;
-    }
-  | {
-      type: "checkbox";
-      id: string;
-      label: string;
-      default_value?: boolean;
-      description?: string | null;
-    }
-  | {
-      type: "input";
-      id: string;
-      label: string;
-      placeholder?: string | null;
-      default_value?: string | null;
-    }
-  | {
-      type: "select";
-      id: string;
-      label: string;
-      options: string[];
-      default_value?: string | null;
-    }
-  | {
-      type: "text";
-      id: string;
-      content: string;
-      variant?: string | null;
-    }
-  | {
-      type: "badge";
-      id: string;
-      label: string;
-      variant?: string | null;
-    }
-  | {
-      type: "divider";
-      id?: string | null;
-      label?: string | null;
-    }
-  | {
-      type: "ui_resource";
-      id: string;
-      uri: string;
-      html?: string | null;
-      height?: number | null;
-    };
+export type BurstComponent = {
+  type: "button";
+  id: string;
+  label: string;
+  command: string;
+  destructive?: boolean;
+  variant?: string | null;
+  cwd?: string | null;
+};
 
-export type BurstWidgetKind = "lever" | "action";
+export type BurstWidgetKind = "lever";
 
 export interface BurstWidget {
   widget_id: string;
@@ -177,8 +131,6 @@ export interface BurstWidget {
   agent_name: string | null;
   title: string;
   components: BurstComponent[];
-  ui_uri: string | null;
-  ui_html: string | null;
   kind?: BurstWidgetKind;
   updated_at: string;
 }
@@ -207,15 +159,13 @@ export interface StreamRun {
   chunks: StreamChunk[];
 }
 
-export interface BurstPreset {
+export interface VerificationLever {
   id: string;
   name: string;
   description?: string | null;
   scope: BurstScope;
   title: string;
   components: BurstComponent[];
-  ui_uri?: string | null;
-  ui_html?: string | null;
   kind?: BurstWidgetKind;
 }
 
@@ -226,7 +176,6 @@ export interface LspServerConfig {
 
 export interface HooksConfig {
   enabled: boolean;
-  auto_follow: boolean;
   destructive_patterns: string[];
 }
 
@@ -270,11 +219,7 @@ export interface WorkerPoolConfig {
 }
 
 export type WorkerStatus =
-  | "standby"
-  | "running"
-  | "verifying"
-  | "disabled"
-  | "exhausted";
+  "standby" | "running" | "verifying" | "disabled" | "exhausted";
 
 export interface WorkerView {
   id: string;
@@ -373,11 +318,7 @@ export interface WorktreeDiscardRequest extends WorktreePreflightRequest {
 }
 
 export type WorkerJobStatus =
-  | "running"
-  | "verifying"
-  | "verified"
-  | "done"
-  | "failed";
+  "running" | "verifying" | "verified" | "done" | "failed";
 
 export interface WorkerJob {
   board_message_id?: number | null;
@@ -493,13 +434,6 @@ export interface ToggleWorkerRequest {
   enabled: boolean;
 }
 
-export interface TidyRulesConfig {
-  max_moves_per_plan: number;
-  require_worktree: boolean;
-  require_verify_pass: boolean;
-  require_approval?: boolean;
-}
-
 export interface LibrarianConfig {
   enabled: boolean;
   worker_id: string;
@@ -508,7 +442,6 @@ export interface LibrarianConfig {
   default_brief_max_tokens: number;
   always_include_excluded_candidates: boolean;
   auto_inject_worker_brief: boolean;
-  tidy_rules: TidyRulesConfig;
 }
 
 export interface ResearchConfig {
@@ -545,21 +478,15 @@ export interface ArchitectureGuardConfig {
   max_file_lines_on_growth: number;
 }
 
-export interface ResourceLimitConfig {
-  max_concurrency: number;
-}
-
 export interface GatekeeperConfig {
-  enabled: boolean;
-  default_lease_ttl_sec: number;
-  soft_lock_warning: boolean;
+  build_concurrency: number;
   protected_paths: string[];
-  resource_limits: Record<string, ResourceLimitConfig>;
 }
 
 export type ExecutionMode = "single" | "parallel_subtasks" | "race";
 
-export type EscalationPolicy = "retry_then_escalate" | "race_fallback" | "fail_fast";
+export type EscalationPolicy =
+  "retry_then_escalate" | "race_fallback" | "fail_fast";
 
 export interface PlaybookConfig {
   mode?: ExecutionMode | null;
@@ -576,6 +503,8 @@ export interface PlaybookConfig {
 }
 
 export interface OrchestrationConfig {
+  reset_worktree_on_retry?: boolean;
+  thrashing_failure_threshold?: number;
   enabled: boolean;
   default_playbook?: string;
   auto_inject_hint_in_brief: boolean;
@@ -600,12 +529,7 @@ export type OrchestrationPhase =
   | "cancelled";
 
 export type OrchestrationSubtaskStatus =
-  | "pending"
-  | "running"
-  | "verified"
-  | "done"
-  | "failed"
-  | "cancelled";
+  "pending" | "running" | "verified" | "done" | "failed" | "cancelled";
 
 export interface OrchestrationPhaseRecord {
   phase: OrchestrationPhase;
@@ -623,6 +547,8 @@ export interface OrchestrationAttempt {
 }
 
 export interface OrchestrationSubtask {
+  consecutive_failures?: number;
+  pending_instructions?: string[];
   subtask_id: string;
   task: string;
   related_path?: string | null;
@@ -670,7 +596,6 @@ export interface OrchestrationRun {
   preflight?: unknown;
   agent_handoff?: string | null;
   warnings: string[];
-  lease_ids: string[];
   board_message_id?: number | null;
   error?: string | null;
   approved: boolean;
@@ -695,51 +620,15 @@ export interface OrchestrationRunRequest {
   wait_for_result?: boolean | null;
 }
 
-export type OrchestrationAction = "approve" | "retry" | "escalate" | "cancel";
+export type OrchestrationAction =
+  "approve" | "retry" | "escalate" | "cancel" | "steer";
 
 export interface OrchestrationActionRequest {
+  target_subtask_id?: string | null;
+  instruction?: string | null;
   action: OrchestrationAction;
   note?: string | null;
   wait_for_result?: boolean | null;
-}
-
-export interface ThrashingTriggerConfig {
-  enabled: boolean;
-  failure_threshold: number;
-  window_min: number;
-}
-
-export interface PostMilestoneTriggerConfig {
-  enabled: boolean;
-  min_diff_lines: number;
-  idle_after_sec: number;
-}
-
-export interface HygieneAlertTriggerConfig {
-  enabled: boolean;
-}
-
-export interface WelcomeBackTriggerConfig {
-  enabled: boolean;
-  away_threshold_hours: number;
-}
-
-export interface ProactiveTriggersConfig {
-  thrashing: ThrashingTriggerConfig;
-  post_milestone: PostMilestoneTriggerConfig;
-  hygiene_alert: HygieneAlertTriggerConfig;
-  welcome_back: WelcomeBackTriggerConfig;
-}
-
-export interface ProactiveConfig {
-  enabled: boolean;
-  worker_id: string;
-  prompt_language: string;
-  focus_guard_sec: number;
-  max_per_hour: number;
-  topic_cooldown_min: number;
-  max_prompt_chars: number;
-  triggers: ProactiveTriggersConfig;
 }
 
 export interface GitConfig {
@@ -750,7 +639,7 @@ export interface GitConfig {
 }
 
 export interface PineburstConfig {
-  presets: BurstPreset[];
+  levers: VerificationLever[];
   lsp: Record<string, LspServerConfig>;
   hooks: HooksConfig;
   worker_pool?: WorkerPoolConfig;
@@ -759,16 +648,11 @@ export interface PineburstConfig {
   architecture_guard?: ArchitectureGuardConfig;
   gatekeeper?: GatekeeperConfig;
   orchestration?: OrchestrationConfig;
-  proactive?: ProactiveConfig;
   git?: GitConfig;
   board?: {
     auto_post_events?: boolean;
   };
   adversarial_gate?: AdversarialGateConfig;
-  taste_compiler?: TasteCompilerConfig;
-  speculative?: SpeculativeConfig;
-  pr_receipt?: PrReceiptConfig;
-  cost_router?: CostRouterConfig;
   semantic_graph?: SemanticGraphConfig;
 }
 
@@ -832,6 +716,8 @@ export interface TrajectoryEvent {
 }
 
 export interface QaContext {
+  mode?: "how" | "why" | "teach";
+  prompt?: string;
   path: string;
   start_line: number;
   end_line: number;
@@ -876,8 +762,6 @@ export interface ProjectEntry {
   id: string;
   name: string;
   root_path: string;
-  pinned: boolean;
-  hidden: boolean;
   last_active_at: string;
 }
 
@@ -886,23 +770,12 @@ export interface ProjectRegistry {
   projects: ProjectEntry[];
 }
 
-export interface ProjectAgentBadge {
-  id: string;
-  name: string;
-  avatar: string;
-  color: string;
-  status: AgentStatus;
-}
-
 export interface ProjectView {
   id: string;
   name: string;
   root_path: string;
-  pinned: boolean;
-  hidden: boolean;
   last_active_at: string;
   is_active: boolean;
-  active_agents: ProjectAgentBadge[];
 }
 
 export interface ProjectRegistrySnapshot {
@@ -988,27 +861,11 @@ export interface BriefingPackage {
   semantic_context?: SemanticBriefEntry[];
 }
 
-export interface TidyMove {
-  from: string;
-  to: string;
-  reason: string;
-  affected_refs: string[];
-}
-
-export interface TidyPlan {
-  plan_id: string;
-  created_at: string;
-  moves: TidyMove[];
-  estimated_blast_radius: number;
-  status: string;
-}
-
 export interface AuditReport {
   target: string;
   broken_links: Record<string, unknown>[];
   stale_research: ResearchDoc[];
   debt_hotspots: Record<string, unknown>[];
-  tidy_plan?: TidyPlan | null;
   summary: string;
 }
 
@@ -1025,94 +882,6 @@ export interface ArchGuardReport {
   summary: string;
 }
 
-export type LeaseMode = "read" | "write" | "exclusive";
-
-export interface ResourceLease {
-  lease_id: string;
-  resource: string;
-  agent_id: string;
-  agent_name: string;
-  agent_avatar: string;
-  agent_color: string;
-  mode: LeaseMode;
-  acquired_at: string;
-  expires_at: string;
-  reason?: string | null;
-}
-
-export type ClaimStatus = "granted" | "denied";
-
-export interface ClaimRequest {
-  agent_id?: string | null;
-  resource: string;
-  mode: LeaseMode;
-  ttl_sec?: number | null;
-  reason?: string | null;
-}
-
-export interface ClaimResponse {
-  status: ClaimStatus;
-  lease?: ResourceLease | null;
-  held_by?: string | null;
-  expires_in_sec?: number | null;
-  reason?: string | null;
-}
-
-export type ProactiveTriggerId =
-  | "thrashing"
-  | "post_milestone"
-  | "hygiene_alert"
-  | "welcome_back";
-
-export interface ProactivePromptRecord {
-  id: string;
-  trigger_id: ProactiveTriggerId;
-  headline: string;
-  prompt_text: string;
-  related_paths: string[];
-  created_at: string;
-}
-
-export interface ProactiveStatus {
-  enabled: boolean;
-  snoozed_until?: string | null;
-  muted_triggers: ProactiveTriggerId[];
-  hourly_count: number;
-  max_per_hour: number;
-  recent_prompts: ProactivePromptRecord[];
-}
-
-export interface CreateReviewRequest {
-  path: string;
-  start_line: number;
-  end_line: number;
-  snippet?: string | null;
-  comment: string;
-  branch_name?: string | null;
-  worktree_path?: string | null;
-  job_id?: string | null;
-}
-
-export interface ReviewItem extends CreateReviewRequest {
-  id: string;
-  status: "open" | "resolved";
-  created_at: string;
-  resolved_at?: string | null;
-  resolved_by?: string | null;
-  resolution_note?: string | null;
-}
-
-export interface ReviewQuery {
-  status?: "open" | "all";
-  path?: string;
-  job_id?: string;
-}
-
-export interface ResolveReviewRequest {
-  resolved_by?: string;
-  resolution_note?: string;
-}
-
 export interface HubStateSnapshot {
   workspace_root: string;
   hub_port: number;
@@ -1127,19 +896,13 @@ export interface HubStateSnapshot {
   widgets: BurstWidget[];
   streams: StreamRun[];
   board?: BoardMessage[];
-  reviews?: ReviewItem[];
   trajectory?: TrajectoryEvent[];
   worker_pool?: WorkerPoolSnapshot;
   qa_history?: QaEntry[];
-  leases?: ResourceLease[];
-  proactive_status?: ProactiveStatus | null;
   active_playbook?: string | null;
   project_registry?: ProjectRegistrySnapshot;
   races?: RaceSession[];
   orchestration_runs?: OrchestrationRun[];
-  taste_rules?: TasteRule[];
-  speculative_inbox?: SpeculativeItem[];
-  cost_savings?: CostSavingsReport;
   config: PineburstConfig;
 }
 
@@ -1174,13 +937,16 @@ export type HubEvent =
       };
     }
   | { type: "board_posted" | "board_message_updated"; payload: BoardMessage }
-  | { type: "reviews_updated"; payload: ReviewItem[] }
   | { type: "trajectory_recorded"; payload: TrajectoryEvent }
   | { type: "config_updated"; payload: PineburstConfig }
   | { type: "worker_pool_updated"; payload: WorkerPoolSnapshot }
   | {
       type: "worktree_updated";
-      payload: { worktree_path: string; status: WorktreeLandStatus; job_id: string | null };
+      payload: {
+        worktree_path: string;
+        status: WorktreeLandStatus;
+        job_id: string | null;
+      };
     }
   | { type: "worker_job_updated"; payload: WorkerJob }
   | { type: "ask_started"; payload: QaEntry }
@@ -1188,14 +954,9 @@ export type HubEvent =
   | { type: "ask_finished"; payload: QaEntry }
   | { type: "ask_deleted"; payload: { id: string } }
   | { type: "workspace_changed"; payload: { workspace_root: string } }
-  | { type: "leases_updated"; payload: ResourceLease[] }
-  | { type: "proactive_status_updated"; payload: ProactiveStatus }
   | { type: "catalog_updated"; payload: CatalogSnapshot }
   | { type: "project_registry_updated"; payload: ProjectRegistrySnapshot }
   | { type: "race_updated"; payload: RaceSession }
-  | { type: "taste_rules_updated"; payload: TasteRule[] }
-  | { type: "speculative_inbox_updated"; payload: SpeculativeItem[] }
-  | { type: "cost_savings_updated"; payload: CostSavingsReport }
   | { type: "orchestration_updated"; payload: OrchestrationRun };
 
 export type UpdatePhase =
@@ -1268,31 +1029,6 @@ export interface AdversarialGateConfig {
   min_diff_lines_to_trigger: number;
 }
 
-export interface TasteCompilerConfig {
-  enabled: boolean;
-  auto_extract_from_reviews: boolean;
-  require_approval_for_new_rules: boolean;
-  share_in_repo_path: string;
-}
-
-export interface SpeculativeConfig {
-  enabled: boolean;
-  allowed_tiers: WorkerTier[];
-  daily_budget_usd: number;
-  triggers: string[];
-}
-
-export interface PrReceiptConfig {
-  enabled: boolean;
-  include_breaker_summary: boolean;
-  include_blast_radius: boolean;
-}
-
-export interface CostRouterConfig {
-  auto_downgrade_retries_to_fast: boolean;
-  track_estimated_savings: boolean;
-}
-
 export type DecisionSeverity = "high" | "medium" | "low";
 
 export interface KeyDecision {
@@ -1328,6 +1064,8 @@ export interface BehaviorProof {
 }
 
 export interface AdversarialFinding {
+  triage: "must_fix" | "consider" | "dismissed";
+  dismiss_reason?: string | null;
   title: string;
   severity: DecisionSeverity;
   category: string;
@@ -1383,10 +1121,7 @@ export interface AdversarialVerifyRequest {
 }
 
 export type RaceSessionStatus =
-  | "running"
-  | "completed"
-  | "winner_selected"
-  | "failed";
+  "running" | "completed" | "winner_selected" | "failed";
 
 export interface RaceCandidateScore {
   worker_id: string;
@@ -1432,118 +1167,14 @@ export interface RaceDispatchRequest {
 }
 
 export interface RaceSelectWinnerRequest {
+  absorb_from_losers?: boolean | null;
+  loser_notes?: string | null;
   worker_id: string;
   reason?: string | null;
   cleanup_losers?: boolean | null;
   land_winner?: boolean | null;
   land_mode?: WorktreeLandMode | null;
   commit_message?: string | null;
-}
-
-export type TasteSignalKind =
-  | "review_comment"
-  | "direct_edit_diff"
-  | "race_selection"
-  | "worktree_rejected"
-  | "destructive_denied";
-
-export interface TasteSignal {
-  id: string;
-  kind: TasteSignalKind;
-  summary: string;
-  path?: string | null;
-  snippet?: string | null;
-  tags: string[];
-  created_at: string;
-}
-
-export type TasteRuleScope = "repo" | "global";
-export type TasteRuleStatus = "pending" | "approved" | "dismissed";
-
-export interface TasteRule {
-  id: string;
-  title: string;
-  instruction: string;
-  rationale: string;
-  scope: TasteRuleScope;
-  status: TasteRuleStatus;
-  confidence: number;
-  evidence_count: number;
-  source_signals: string[];
-  do_not_mimic_pattern?: string | null;
-  prefer_instead?: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface TasteCompileReport {
-  signals_analyzed: number;
-  newly_proposed: TasteRule[];
-  all_rules: TasteRule[];
-  draft_markdown_path: string;
-  repo_yaml_path: string;
-  global_yaml_path?: string | null;
-}
-
-export interface TasteRuleDecisionRequest {
-  approve: boolean;
-  scope?: TasteRuleScope | null;
-  add_to_arch_guard?: boolean | null;
-}
-
-export interface RecordTasteSignalRequest {
-  kind: TasteSignalKind;
-  summary: string;
-  path?: string | null;
-  snippet?: string | null;
-  tags?: string[];
-}
-
-export type SpeculativeTriggerKind =
-  | "test_failure"
-  | "todo_pine"
-  | "assigned_issue"
-  | "thrashing";
-
-export type SpeculativeStatus = "running" | "ready" | "landed" | "discarded";
-
-export interface SpeculativeItem {
-  id: string;
-  trigger: SpeculativeTriggerKind;
-  title: string;
-  summary: string;
-  source_ref?: string | null;
-  worktree_path: string;
-  branch_name?: string | null;
-  worker_id: string;
-  job_id?: string | null;
-  status: SpeculativeStatus;
-  verified: boolean;
-  battle_tested: boolean;
-  estimated_cost_usd: number;
-  decision_summary?: DecisionSummary | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface TriggerSpeculativeRequest {
-  trigger: SpeculativeTriggerKind;
-  title: string;
-  task: string;
-  source_ref?: string | null;
-  related_path?: string | null;
-  verify_cmd?: string | null;
-}
-
-export interface CostSavingsReport {
-  total_routed_tasks: number;
-  fast_downgraded_retries: number;
-  estimated_saved_usd: number;
-  estimated_saved_hours: number;
-  daily_speculative_spent_usd: number;
-  daily_speculative_budget_usd: number;
-  remaining_speculative_budget_usd: number;
-  updated_at: string;
 }
 
 // ============================================================================
@@ -1624,8 +1255,6 @@ export interface SemanticBriefEntry {
 export interface SemanticGraphConfig {
   enabled: boolean;
   worker_id?: string | null;
-  tier_routing: "single" | "tiered";
-  l2_worker_id?: string | null;
   language: string;
   max_depth: number;
   max_l1_lines: number;

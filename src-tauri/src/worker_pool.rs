@@ -15,13 +15,13 @@ use uuid::Uuid;
 use crate::config;
 use crate::models::{
     AdversarialFinding, AdversarialGateResult, AdversarialVerifyRequest, AvailableWorkerInfo,
-    BoardMessage, BurstComponent, ClaimRequest, DecisionCardRequest, DecisionSeverity, DiffStat,
-    DispatchWorkerRequest, DispatchWorkerResponse, HubEvent, LeaseMode, RaceCandidateScore,
+    BoardMessage, BurstComponent, DecisionCardRequest, DecisionSeverity, DiffStat,
+    DispatchWorkerRequest, DispatchWorkerResponse, HubEvent, RaceCandidateScore,
     RaceDispatchRequest, RaceSelectWinnerRequest, RaceSession, RaceSessionStatus,
     RerunVerifyRequest, RunLeverRequest, RunLeverResponse, StreamChunk, StreamRun, StreamSource,
-    StreamStatus, TasteSignalKind, WorkerConfig, WorkerJob, WorkerJobStatus, WorkerPoolSnapshot,
-    WorkerRunnerConfig, WorkerStatus, WorkerTestResult, WorkerTier, WorkerView,
-    WorktreeDiscardRequest, WorktreeLandMode, WorktreeLandRequest,
+    StreamStatus, WorkerConfig, WorkerJob, WorkerJobStatus, WorkerPoolSnapshot, WorkerRunnerConfig,
+    WorkerStatus, WorkerTestResult, WorkerTier, WorkerView, WorktreeDiscardRequest,
+    WorktreeLandMode, WorktreeLandRequest,
 };
 use crate::state::HubState;
 
@@ -65,15 +65,31 @@ pub fn infer_model_family(
             base_url, model, ..
         } => format!("{worker_id} {base_url} {model}").to_ascii_lowercase(),
     };
-    if probe.contains("claude") || probe.contains("anthropic") || probe.contains("sonnet") || probe.contains("opus") || probe.contains("haiku") {
+    if probe.contains("claude")
+        || probe.contains("anthropic")
+        || probe.contains("sonnet")
+        || probe.contains("opus")
+        || probe.contains("haiku")
+    {
         "anthropic".to_string()
-    } else if probe.contains("codex") || probe.contains("openai") || probe.contains("gpt-") || probe.contains("o1") || probe.contains("o3") || probe.contains("o4") {
+    } else if probe.contains("codex")
+        || probe.contains("openai")
+        || probe.contains("gpt-")
+        || probe.contains("o1")
+        || probe.contains("o3")
+        || probe.contains("o4")
+    {
         "openai".to_string()
     } else if probe.contains("gemini") || probe.contains("google") {
         "google".to_string()
     } else if probe.contains("deepseek") {
         "deepseek".to_string()
-    } else if probe.contains("qwen") || probe.contains("ollama") || probe.contains("llama") || probe.contains("local") || probe.contains("11434") {
+    } else if probe.contains("qwen")
+        || probe.contains("ollama")
+        || probe.contains("llama")
+        || probe.contains("local")
+        || probe.contains("11434")
+    {
         "local".to_string()
     } else {
         format!("custom:{}", worker_id.to_ascii_lowercase())
@@ -157,9 +173,7 @@ pub fn sync_workers_from_config(state: &HubState) {
         .expect("worker_pool_enabled lock poisoned") = pool_cfg.enabled;
 
     let configured_ids: HashSet<String> = pool_cfg.workers.iter().map(|w| w.id.clone()).collect();
-    state
-        .workers
-        .retain(|id, _| configured_ids.contains(id));
+    state.workers.retain(|id, _| configured_ids.contains(id));
 
     for cfg in &pool_cfg.workers {
         let existing = state.workers.get(&cfg.id).map(|e| e.value().clone());
@@ -424,7 +438,9 @@ pub async fn test_worker(state: &HubState, id: &str) -> Result<WorkerTestResult,
                         Ok(WorkerTestResult {
                             worker_id: worker.id,
                             ok: false,
-                            message: format!("Command '{cmd_trimmed}' exited with non-zero status on --version"),
+                            message: format!(
+                                "Command '{cmd_trimmed}' exited with non-zero status on --version"
+                            ),
                             latency_ms,
                             http_status: None,
                         })
@@ -462,7 +478,9 @@ pub async fn test_worker(state: &HubState, id: &str) -> Result<WorkerTestResult,
                         Ok(WorkerTestResult {
                             worker_id: worker.id,
                             ok: false,
-                            message: format!("Command '{cmd_trimmed}' --version timed out after 2s"),
+                            message: format!(
+                                "Command '{cmd_trimmed}' --version timed out after 2s"
+                            ),
                             latency_ms,
                             http_status: None,
                         })
@@ -667,7 +685,10 @@ fn format_compressed_brief(pkg: &crate::models::BriefingPackage) -> String {
         parts.push(format!("Research:\n{}", res.join("\n")));
     }
     if !pkg.legacy_warnings.is_empty() {
-        parts.push(format!("Legacy Warnings:\n- {}", pkg.legacy_warnings.join("\n- ")));
+        parts.push(format!(
+            "Legacy Warnings:\n- {}",
+            pkg.legacy_warnings.join("\n- ")
+        ));
     }
     if !pkg.canonical_refs.is_empty() {
         let refs: Vec<String> = pkg
@@ -680,7 +701,12 @@ fn format_compressed_brief(pkg: &crate::models::BriefingPackage) -> String {
     if !pkg.excluded_candidates.is_empty() {
         parts.push(format!(
             "Excluded Candidates: {}",
-            pkg.excluded_candidates.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+            pkg.excluded_candidates
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     if let Some(ref hint) = pkg.orchestration_hint {
@@ -708,9 +734,7 @@ pub fn list_available_workers(state: &HubState) -> Vec<AvailableWorkerInfo> {
     snap.workers
         .into_iter()
         .filter(|w| {
-            w.enabled
-                && w.status != WorkerStatus::Disabled
-                && w.status != WorkerStatus::Exhausted
+            w.enabled && w.status != WorkerStatus::Disabled && w.status != WorkerStatus::Exhausted
         })
         .map(|w| AvailableWorkerInfo {
             id: w.id,
@@ -770,6 +794,7 @@ pub(crate) fn sanitize_worktree_segment(raw: &str) -> String {
 fn prepare_worker_worktree(
     state: &HubState,
     worker: &WorkerView,
+    isolation_key: Option<&str>,
 ) -> (PathBuf, Option<String>, Option<String>) {
     let fallback_cwd = match &worker.runner {
         WorkerRunnerConfig::Cli {
@@ -795,7 +820,11 @@ fn prepare_worker_worktree(
         return (fallback_cwd, None, None);
     }
 
-    let safe_id = sanitize_worktree_segment(&worker.id);
+    let safe_id = sanitize_worktree_segment(&format!(
+        "{}{}",
+        worker.id,
+        isolation_key.map(|k| format!("-{k}")).unwrap_or_default()
+    ));
     let wt_base = ws.join(".pineburst-worktrees");
     let wt_dir = wt_base.join(&safe_id);
     let branch_name = format!("pineburst/{safe_id}");
@@ -1570,6 +1599,10 @@ async fn run_streaming_shell_command(
     cwd: &Path,
 ) -> Result<ShellRunResult, String> {
     let run_id = Uuid::new_v4().to_string();
+    let verifying_worker = widget_id
+        .as_deref()
+        .and_then(|id| id.strip_prefix("verify::"))
+        .map(str::to_owned);
     let run = StreamRun {
         run_id: run_id.clone(),
         widget_id,
@@ -1583,6 +1616,38 @@ async fn run_streaming_shell_command(
         chunks: Vec::new(),
     };
     state.start_stream(run);
+
+    // Publish the verification stream before waiting for a build slot, so cancellation
+    // can stop both queued and running commands without waiting for the command to finish.
+    if let Some(worker_id) = verifying_worker {
+        let job_id = state.workers.get_mut(&worker_id).and_then(|mut worker| {
+            worker.last_stream_id = Some(run_id.clone());
+            worker.active_job_id.clone()
+        });
+        let cancelled = job_id
+            .and_then(|id| {
+                state.worker_jobs.get_mut(&id).map(|mut job| {
+                    job.verify_stream_id = Some(run_id.clone());
+                    state.emit(HubEvent::WorkerJobUpdated(job.clone()));
+                    job.requested_by
+                        .as_deref()
+                        .and_then(|id| id.strip_prefix("orchestrator:"))
+                        .is_some_and(|id| state.orchestration_cancelled.contains_key(id))
+                })
+            })
+            .unwrap_or(false);
+        if cancelled {
+            state.finish_stream(&run_id, StreamStatus::Cancelled, None);
+        }
+    }
+    let _build_slot = tokio::select! {
+        biased;
+        _ = wait_for_cancellation(state, &run_id) => return Ok(ShellRunResult {
+            run_id, exit_code: None, passed: false, stdout: String::new(),
+            stderr: WORKER_CANCELLED.into(), duration_ms: 0,
+        }),
+        slot = state.build_slots.clone().acquire_owned() => slot.map_err(|e|e.to_string())?,
+    };
 
     run_shell_in_stream(state, run_id, command, cwd).await
 }
@@ -2062,14 +2127,56 @@ pub(crate) fn update_landing_card(
     state.update_board_message_by_id(card_id, truncate_board_summary(message), metadata)
 }
 
+fn requested_run_cancelled(state: &HubState, req: &DispatchWorkerRequest) -> bool {
+    req.requested_by
+        .as_deref()
+        .and_then(|id| id.strip_prefix("orchestrator:"))
+        .is_some_and(|id| state.orchestration_cancelled.contains_key(id))
+}
+
 fn start_worker_job(
     state: &HubState,
     worker: &WorkerView,
     req: &DispatchWorkerRequest,
     delegated_from: Option<String>,
     job_id: String,
-) -> (WorkerJob, String, PathBuf) {
-    let (effective_cwd, worktree_path, branch_name) = prepare_worker_worktree(state, worker);
+) -> Result<(WorkerJob, String, PathBuf), String> {
+    let isolation_key = req
+        .requested_by
+        .as_deref()
+        .filter(|r| r.starts_with("orchestrator:"))
+        .and_then(|id| {
+            state
+                .orchestration_runs
+                .get(id.trim_start_matches("orchestrator:"))
+        })
+        .and_then(|r| {
+            r.subtasks
+                .iter()
+                .find(|s| {
+                    s.worker_id.as_deref() == Some(&worker.id)
+                        && s.status == crate::models::OrchestrationSubtaskStatus::Running
+                })
+                .map(|s| s.subtask_id.clone())
+        })
+        .or_else(|| {
+            req.requested_by
+                .as_deref()
+                .and_then(|id| id.strip_prefix("race:"))
+                .map(ToOwned::to_owned)
+        });
+    let (effective_cwd, worktree_path, branch_name) =
+        prepare_worker_worktree(state, worker, isolation_key.as_deref());
+    if worker.auto_worktree && worktree_path.is_none() {
+        return Err(
+            "Could not provision isolated worker worktree; refusing to edit the main checkout"
+                .into(),
+        );
+    }
+    if requested_run_cancelled(state, req) {
+        return Err("orchestration cancelled".into());
+    }
+    crate::retry::record_base(state, &effective_cwd);
     if let Some(path) = &worktree_path {
         state.worktree_land_status.remove(Path::new(path));
     }
@@ -2126,7 +2233,9 @@ fn start_worker_job(
     state.save_worker_jobs();
 
     if let (Some(req_by), Some(rel_path)) = (
-        req.requested_by.as_deref().filter(|s| !s.trim().is_empty() && *s != "user"),
+        req.requested_by
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && *s != "user"),
         req.related_path.as_deref().filter(|s| !s.trim().is_empty()),
     ) {
         state.record_agent_activity(
@@ -2152,7 +2261,7 @@ fn start_worker_job(
     state.emit(HubEvent::WorkerJobUpdated(job.clone()));
     state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
 
-    (job, stream_run_id, effective_cwd)
+    Ok((job, stream_run_id, effective_cwd))
 }
 
 fn set_worker_finished_status(state: &HubState, worker_id: &str, error: Option<String>) {
@@ -2205,6 +2314,18 @@ async fn run_verify_and_retry_loop(
     let mut verify_attempts = 0u32;
 
     loop {
+        if requested_run_cancelled(state, req) {
+            return VerifyLoopResult::Finished {
+                outcome: latest_outcome,
+                stream_id: stream_id.clone(),
+                verify_passed: false,
+                verify_exit_code: None,
+                verify_attempts,
+                verify_output: Some("orchestration cancelled".into()),
+                verify_stream_id: stream_id,
+            };
+        }
+
         if let Some(mut entry) = state.workers.get_mut(&worker.id) {
             entry.status = WorkerStatus::Verifying;
         }
@@ -2262,18 +2383,20 @@ async fn run_verify_and_retry_loop(
         let err_tail = verify_output
             .as_deref()
             .unwrap_or("Verification command failed");
-        let _ = crate::proactive::record_stream_failure_and_maybe_propose(
-            state.clone(),
-            verify_cmd,
-            err_tail,
-        )
-        .await;
 
         let cancelled = state
             .streams
             .get(&verify_stream_id)
             .is_some_and(|stream| stream.status == StreamStatus::Cancelled);
-        if cancelled || retry_count >= worker.max_verify_retries {
+        let orchestration_job = req
+            .requested_by
+            .as_deref()
+            .is_some_and(|id| id.starts_with("orchestrator:"));
+        let threshold = crate::orchestration::remaining_failure_budget(state, &worker.id);
+        if cancelled
+            || retry_count >= worker.max_verify_retries
+            || (orchestration_job && verify_attempts >= threshold)
+        {
             return VerifyLoopResult::Finished {
                 outcome: latest_outcome,
                 stream_id,
@@ -2286,7 +2409,7 @@ async fn run_verify_and_retry_loop(
         }
 
         retry_count += 1;
-        let retry_prompt = build_self_correction_prompt(
+        let mut retry_prompt = build_self_correction_prompt(
             &req.task,
             req.acceptance_criteria.as_deref(),
             verify_cmd,
@@ -2294,12 +2417,37 @@ async fn run_verify_and_retry_loop(
             verify_output.as_deref(),
         );
 
-        stream_id = create_worker_stream_run(
-            state,
-            worker,
-            cwd,
-            Some(&format!("Retry #{retry_count}")),
-        );
+        if orchestration_job
+            && state
+                .config
+                .read()
+                .unwrap()
+                .orchestration
+                .reset_worktree_on_retry
+        {
+            match crate::retry::reset_failed_attempt(state, cwd) {
+                Ok(diff) => retry_prompt.push_str(&format!(
+                    "\n[Failed hypothesis — worktree reset to base]\n{diff}"
+                )),
+                Err(err) => {
+                    return VerifyLoopResult::Finished {
+                        outcome: latest_outcome,
+                        stream_id,
+                        verify_passed: false,
+                        verify_exit_code,
+                        verify_attempts,
+                        verify_output: Some(format!("{err_tail}\nClean rollback failed: {err}")),
+                        verify_stream_id,
+                    }
+                }
+            }
+        }
+        let steer = crate::orchestration::take_worker_instructions(state, &worker.id);
+        if !steer.is_empty() {
+            retry_prompt = format!("[Highest priority user steering]\n{steer}\n\n{retry_prompt}");
+        }
+        stream_id =
+            create_worker_stream_run(state, worker, cwd, Some(&format!("Retry #{retry_count}")));
         state.worker_jobs.insert(job.job_id.clone(), job.clone());
 
         if let Some(mut entry) = state.workers.get_mut(&worker.id) {
@@ -2350,131 +2498,14 @@ async fn run_verify_and_retry_loop(
     }
 }
 
-fn semaphore_limit_matches(candidate: &str, limit_key: &str) -> bool {
-    let key = limit_key.trim();
-    if key.is_empty() {
-        return false;
-    }
-    if candidate == key {
-        return true;
-    }
-    if let Some(prefix) = key.strip_suffix('*') {
-        return candidate.starts_with(prefix);
-    }
-    candidate.starts_with(&format!("{key}:"))
-}
-
-fn collect_worker_semaphore_candidates(
-    worker: &WorkerView,
-    verify_cmd: Option<&str>,
-) -> Vec<String> {
-    let tier_str = match worker.tier {
-        crate::models::WorkerTier::Heavy => "heavy",
-        crate::models::WorkerTier::Standard => "standard",
-        crate::models::WorkerTier::Fast => "fast",
-    };
-    let mut candidates = vec![format!("budget:{tier_str}")];
-    if let WorkerRunnerConfig::OpenaiCompatible {
-        base_url, model, ..
-    } = &worker.runner
-    {
-        candidates.push(format!("gpu:{}", worker.id));
-        if base_url.to_ascii_lowercase().contains("ollama")
-            || model.to_ascii_lowercase().contains("ollama")
-            || worker.id.to_ascii_lowercase().contains("ollama")
-        {
-            candidates.push("gpu:ollama".to_string());
-        }
-    }
-    if verify_cmd.is_some_and(|c| c.to_ascii_lowercase().contains("cargo")) {
-        candidates.push("build:cargo".to_string());
-    }
-    candidates
-}
-
-fn acquire_worker_semaphores(
-    state: &HubState,
-    worker: &WorkerView,
-    verify_cmd: Option<&str>,
-    job_id: &str,
-) -> Result<Vec<String>, String> {
-    let (gk_enabled, limits) = {
-        let cfg = state.config.read().expect("config lock poisoned");
-        (
-            cfg.gatekeeper.enabled,
-            cfg.gatekeeper.resource_limits.clone(),
-        )
-    };
-    if !gk_enabled || limits.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let now = Utc::now();
-    let candidates = collect_worker_semaphore_candidates(worker, verify_cmd);
-    let mut acquired_ids: Vec<String> = Vec::new();
-
-    for cand in candidates {
-        if !limits.keys().any(|k| semaphore_limit_matches(&cand, k)) {
-            continue;
-        }
-        let scoped_resource = format!("{cand}:{job_id}");
-        if let Err((msg, _, _)) =
-            crate::gatekeeper::try_acquire_semaphore(state, &scoped_resource, &worker.id, now)
-        {
-            for lid in &acquired_ids {
-                crate::gatekeeper::release_resource(state, Some(lid), None, None);
-            }
-            return Err(msg);
-        }
-        let lease_id = Uuid::new_v4().to_string();
-        let lease = crate::models::ResourceLease {
-            lease_id: lease_id.clone(),
-            resource: scoped_resource,
-            agent_id: worker.id.clone(),
-            agent_name: worker.display_name.clone(),
-            agent_avatar: worker.avatar.clone(),
-            agent_color: worker.color.clone(),
-            mode: crate::models::LeaseMode::Exclusive,
-            acquired_at: now,
-            expires_at: now + chrono::Duration::seconds(600),
-            reason: Some(format!("worker dispatch semaphore ({})", worker.id)),
-        };
-        state.leases.insert(lease_id.clone(), lease);
-        acquired_ids.push(lease_id);
-    }
-
-    if !acquired_ids.is_empty() {
-        let active = crate::gatekeeper::list_resources(state);
-        state.emit(HubEvent::LeasesUpdated(active));
-    }
-    Ok(acquired_ids)
-}
-
-struct WorkerLeases {
-    state: Arc<HubState>,
-    ids: Vec<String>,
-    renewal: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for WorkerLeases {
-    fn drop(&mut self) {
-        if let Some(renewal) = self.renewal.take() {
-            renewal.abort();
-        }
-        for id in &self.ids {
-            crate::gatekeeper::release_resource(&self.state, Some(id), None, None);
-        }
-    }
-}
-
 type StartedWorker = (WorkerJob, String, PathBuf);
 
-fn start_worker_with_leases(
+fn start_worker_isolated(
     state: &Arc<HubState>,
     worker: &WorkerView,
     request: &DispatchWorkerRequest,
     delegated_from: Option<String>,
-) -> Result<(StartedWorker, WorkerLeases), String> {
+) -> Result<StartedWorker, String> {
     let _operations = state.worktree_operations.lock().unwrap();
     if state.workers.get(&worker.id).is_some_and(|worker| {
         matches!(
@@ -2485,100 +2516,37 @@ fn start_worker_with_leases(
         return Err(format!("Worker '{}' is already running", worker.id));
     }
     let id = Uuid::new_v4().to_string();
-    let verify = resolve_effective_verify_cmd(
-        state,
-        request.verify_cmd.as_deref(),
-        worker.verify_cmd.as_deref(),
-    );
-    let mut leases = WorkerLeases {
-        state: state.clone(),
-        ids: acquire_worker_semaphores(state, worker, verify.as_deref(), &id)?,
-        renewal: None,
-    };
-    let gatekeeper = state.config.read().unwrap().gatekeeper.clone();
-    if let Some(path) = request
-        .related_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && gatekeeper.enabled)
-    {
-        let claim = crate::gatekeeper::claim_resource(
-            state,
-            ClaimRequest {
-                agent_id: Some(worker.id.clone()),
-                resource: format!("file:{path}"),
-                mode: LeaseMode::Write,
-                ttl_sec: None,
-                reason: Some("Worker dispatch".into()),
-            },
-        );
-        let Some(lease) = claim.lease else {
-            let reason = claim
-                .reason
-                .unwrap_or_else(|| format!("File claim {:?}", claim.status));
-            return Err(reason);
-        };
-        let ttl = (lease.expires_at - lease.acquired_at).num_seconds().max(1);
-        let lease_id = lease.lease_id;
-        leases.ids.push(lease_id.clone());
-        let renew_state = state.clone();
-        leases.renewal = Some(tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis((ttl as u64).saturating_mul(500))).await;
-                let Some(mut lease) = renew_state.leases.get_mut(&lease_id) else {
-                    break;
-                };
-                lease.expires_at = Utc::now() + chrono::Duration::seconds(ttl);
-                drop(lease);
-                renew_state.emit(HubEvent::LeasesUpdated(crate::gatekeeper::list_resources(
-                    &renew_state,
-                )));
-            }
-        }));
+    if let Some(path) = request.related_path.as_deref() {
+        if let Some(warning) = crate::gatekeeper::protected_path_warning(state, path) {
+            state.post_board_message(
+                "system",
+                Some(worker.id.clone()),
+                warning,
+                Some(path.to_string()),
+            );
+        }
     }
-    Ok((
-        start_worker_job(state, worker, request, delegated_from, id),
-        leases,
-    ))
-}
-
-fn task_prefers_fast_tier(task: &str) -> bool {
-    let lower = task.to_ascii_lowercase();
-    [
-        "lint",
-        "format",
-        "typo",
-        "retry",
-        "rerun",
-        "fix test",
-        "typecheck",
-        "rename",
-        "comment",
-        "doc",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+    start_worker_job(state, worker, request, delegated_from, id)
 }
 
 /// Resolve a worker selector: exact ID (case-insensitive), `"auto"` / empty,
 /// tier (`"fast"`, `"standard"`, `"heavy"`), or role (`"reviewer"`, `"breaker"`).
-/// Returns `(worker, downgraded_to_fast)`.
 pub fn resolve_target_worker(
     state: &HubState,
     raw_worker_id: &str,
-    task: &str,
-) -> Result<(WorkerView, bool), String> {
+    _task: &str,
+) -> Result<WorkerView, String> {
     let key = raw_worker_id.trim();
     if !key.is_empty() {
         if let Some(exact) = state.workers.get(key) {
-            return Ok((exact.value().clone(), false));
+            return Ok(exact.value().clone());
         }
         if let Some(ci) = state
             .workers
             .iter()
             .find(|e| e.key().eq_ignore_ascii_case(key))
         {
-            return Ok((ci.value().clone(), false));
+            return Ok(ci.value().clone());
         }
     }
 
@@ -2607,7 +2575,11 @@ pub fn resolve_target_worker(
     } else {
         all_workers
             .iter()
-            .filter(|w| w.enabled && w.status != WorkerStatus::Disabled && w.status != WorkerStatus::Exhausted)
+            .filter(|w| {
+                w.enabled
+                    && w.status != WorkerStatus::Disabled
+                    && w.status != WorkerStatus::Exhausted
+            })
             .cloned()
             .collect()
     };
@@ -2618,13 +2590,6 @@ pub fn resolve_target_worker(
         ));
     }
 
-    let cost_cfg = state
-        .config
-        .read()
-        .expect("config lock poisoned")
-        .cost_router
-        .clone();
-
     match selector.as_str() {
         "fast" => {
             let pick = pool
@@ -2634,7 +2599,7 @@ pub fn resolve_target_worker(
                 .or_else(|| pool.first())
                 .cloned()
                 .unwrap();
-            Ok((pick, true))
+            Ok(pick)
         }
         "standard" => {
             let pick = pool
@@ -2644,7 +2609,7 @@ pub fn resolve_target_worker(
                 .or_else(|| pool.first())
                 .cloned()
                 .unwrap();
-            Ok((pick, false))
+            Ok(pick)
         }
         "heavy" => {
             let pick = pool
@@ -2654,7 +2619,7 @@ pub fn resolve_target_worker(
                 .or_else(|| pool.first())
                 .cloned()
                 .unwrap();
-            Ok((pick, false))
+            Ok(pick)
         }
         "reviewer" | "breaker" => {
             let preferred_id = state
@@ -2679,16 +2644,9 @@ pub fn resolve_target_worker(
                 .or_else(|| pool.first())
                 .cloned()
                 .unwrap();
-            Ok((pick, false))
+            Ok(pick)
         }
         _ => {
-            // "auto" or empty: smart cost router
-            let prefer_fast = cost_cfg.auto_downgrade_retries_to_fast && task_prefers_fast_tier(task);
-            if prefer_fast {
-                if let Some(fast_w) = pool.iter().find(|w| w.tier == WorkerTier::Fast).cloned() {
-                    return Ok((fast_w, true));
-                }
-            }
             let pick = pool
                 .iter()
                 .find(|w| w.tier == WorkerTier::Standard)
@@ -2697,8 +2655,7 @@ pub fn resolve_target_worker(
                 .or_else(|| pool.first())
                 .cloned()
                 .unwrap();
-            let downgraded = pick.tier == WorkerTier::Fast && prefer_fast;
-            Ok((pick, downgraded))
+            Ok(pick)
         }
     }
 }
@@ -2748,7 +2705,10 @@ async fn dispatch_worker_inner(
     } else {
         None
     };
-    let routed_selector = match active_playbook.as_ref().and_then(|pb| pb.preferred_impl_tier) {
+    let routed_selector = match active_playbook
+        .as_ref()
+        .and_then(|pb| pb.preferred_impl_tier)
+    {
         Some(tier) => tier_selector(tier).to_string(),
         None => req.worker_id.clone(),
     };
@@ -2760,24 +2720,9 @@ async fn dispatch_worker_inner(
         .max_diff_lines
         .or_else(|| active_playbook.as_ref().and_then(|pb| pb.max_diff_lines));
 
-    let (mut target, auto_downgraded_fast) =
-        resolve_target_worker(&state, &routed_selector, &req.task)?;
+    let mut target = resolve_target_worker(&state, &routed_selector, &req.task)?;
     apply_dispatch_overrides(&mut target, force_worktree, max_diff_override);
     req.worker_id = target.id.clone();
-
-    if auto_downgraded_fast
-        && state
-            .config
-            .read()
-            .expect("config lock poisoned")
-            .cost_router
-            .track_estimated_savings
-    {
-        let saved = (estimate_tier_cost_usd(WorkerTier::Heavy)
-            - estimate_tier_cost_usd(target.tier))
-            .max(0.0);
-        state.record_cost_routing_saving(true, saved, 0.08);
-    }
 
     let pool_enabled = *state
         .worker_pool_enabled
@@ -2914,7 +2859,7 @@ async fn dispatch_worker_inner(
     };
 
     let wait_for_result = req.wait_for_result.unwrap_or(false);
-    let ((first_job, first_stream_id, first_cwd), initial_leases) = start_worker_with_leases(
+    let (first_job, first_stream_id, first_cwd) = start_worker_isolated(
         &state,
         &active_worker,
         &req,
@@ -2934,13 +2879,15 @@ async fn dispatch_worker_inner(
         let mut current_stream_id = first_stream_id;
         let mut current_cwd = first_cwd;
         let mut current_delegated_to = bg_delegated_to;
-        let mut active_leases = Some(initial_leases);
 
         let base_prompt =
             build_worker_task_prompt(&bg_req.task, bg_req.acceptance_criteria.as_deref());
         let (lib_enabled, auto_inject_brief) = {
             let cfg = bg_state.config.read().expect("config lock poisoned");
-            (cfg.librarian.enabled, cfg.librarian.auto_inject_worker_brief)
+            (
+                cfg.librarian.enabled,
+                cfg.librarian.auto_inject_worker_brief,
+            )
         };
         let uses_brief_placeholder = cli_args_use_brief_placeholder(&current_worker);
         let should_build_brief =
@@ -2985,16 +2932,40 @@ async fn dispatch_worker_inner(
         };
 
         let final_response = loop {
-            let outcome = execute_worker_attempt(
-                &bg_state,
-                &current_worker,
-                &current_stream_id,
-                &current_cwd,
-                &initial_prompt,
-                bg_req.related_path.as_deref(),
-                brief_text.as_deref(),
-            )
-            .await;
+            let steer =
+                crate::orchestration::take_worker_instructions(&bg_state, &current_worker.id);
+            let turn_prompt = if steer.is_empty() {
+                initial_prompt.clone()
+            } else {
+                format!("[Highest priority user steering]\n{steer}\n\n{initial_prompt}")
+            };
+            let mut outcome = if requested_run_cancelled(&bg_state, &bg_req) {
+                RunnerOutcome {
+                    success: false,
+                    exit_code: None,
+                    output: String::new(),
+                    error: Some("orchestration cancelled".into()),
+                    quota_hit: false,
+                    quota_reason: None,
+                }
+            } else {
+                execute_worker_attempt(
+                    &bg_state,
+                    &current_worker,
+                    &current_stream_id,
+                    &current_cwd,
+                    &turn_prompt,
+                    bg_req.related_path.as_deref(),
+                    brief_text.as_deref(),
+                )
+                .await
+            };
+
+            let steering =
+                crate::orchestration::take_worker_instructions(&bg_state, &current_worker.id);
+            if outcome.success && !steering.is_empty() {
+                outcome = execute_worker_attempt(&bg_state,&current_worker,&current_stream_id,&current_cwd,&format!("[Highest priority user steering]\n{steering}\nContinue the current task and verify the change."),bg_req.related_path.as_deref(),brief_text.as_deref()).await;
+            }
 
             let mut quota_outcome: Option<RunnerOutcome> = None;
 
@@ -3141,20 +3112,14 @@ async fn dispatch_worker_inner(
                 bg_state.emit(HubEvent::WorkerJobUpdated(current_job.clone()));
                 bg_state.emit(HubEvent::WorkerPoolUpdated(bg_state.worker_pool_snapshot()));
 
-                drop(active_leases.take());
-
                 if let Some(mut fb) =
                     find_fallback_worker(&bg_state, &current_worker.id, &mut tried_workers)
                 {
                     apply_dispatch_overrides(&mut fb, force_worktree, max_diff_override);
                     let prev_id = current_worker.id.clone();
-                    let ((next_job, next_stream_id, next_cwd), next_leases) =
-                        match start_worker_with_leases(
-                            &bg_state,
-                            &fb,
-                            &bg_req,
-                            Some(prev_id.clone()),
-                        ) {
+                    let (next_job, next_stream_id, next_cwd) =
+                        match start_worker_isolated(&bg_state, &fb, &bg_req, Some(prev_id.clone()))
+                        {
                             Ok(started) => started,
                             Err(sem_err) => {
                                 let avail = list_available_workers(&bg_state);
@@ -3176,7 +3141,6 @@ async fn dispatch_worker_inner(
                                 };
                             }
                         };
-                    active_leases = Some(next_leases);
                     current_delegated_to = Some(fb.id.clone());
                     bg_state.post_board_message_with_meta(
                         "system",
@@ -3283,31 +3247,8 @@ async fn dispatch_worker_inner(
             );
             current_job.routed_tier = Some(current_worker.tier);
 
-            // Track FinOps estimated savings for fast/standard routing & verify automation
-            if bg_state
-                .config
-                .read()
-                .expect("config lock poisoned")
-                .cost_router
-                .track_estimated_savings
-            {
-                let saved_usd = match current_worker.tier {
-                    WorkerTier::Fast => 0.14,
-                    WorkerTier::Standard => 0.08,
-                    WorkerTier::Heavy => 0.0,
-                };
-                let saved_hours = if overall_success { 0.12 } else { 0.0 };
-                if saved_usd > 0.0 || saved_hours > 0.0 {
-                    bg_state.record_cost_routing_saving(
-                        current_worker.tier == WorkerTier::Fast && verify_attempts > 0,
-                        saved_usd,
-                        saved_hours,
-                    );
-                }
-            }
-
             // Engine 1: Build 10-second Executive DecisionSummary before publishing finished status
-            if let Ok(mut dec) = crate::reviews::build_decision_summary(
+            if let Ok(mut dec) = crate::decision::build_decision_summary(
                 &bg_state,
                 &DecisionCardRequest {
                     worktree_path: Some(current_cwd.to_string_lossy().into_owned()),
@@ -3369,7 +3310,11 @@ async fn dispatch_worker_inner(
                 );
                 if let Some(ref req_by) = current_job.requested_by {
                     let trimmed = req_by.trim();
-                    if !trimmed.is_empty() && trimmed != "user" && !trimmed.starts_with("race:") && trimmed != current_worker.id {
+                    if !trimmed.is_empty()
+                        && trimmed != "user"
+                        && !trimmed.starts_with("race:")
+                        && trimmed != current_worker.id
+                    {
                         bg_state.record_agent_activity(
                             trimmed,
                             crate::models::AgentStatus::Editing,
@@ -3384,20 +3329,13 @@ async fn dispatch_worker_inner(
                 }
             }
 
-            drop(active_leases.take());
             set_worker_finished_status(&bg_state, &current_worker.id, job_error.clone());
 
             bg_state.emit(HubEvent::WorkerJobUpdated(current_job.clone()));
             bg_state.emit(HubEvent::WorkerPoolUpdated(bg_state.worker_pool_snapshot()));
 
             if !final_outcome.success && (!verify_ran || verify_passed) {
-                let err_tail = job_error.as_deref().unwrap_or(&summary);
-                let _ = crate::proactive::record_stream_failure_and_maybe_propose(
-                    bg_state.clone(),
-                    &current_worker.id,
-                    err_tail,
-                )
-                .await;
+                let _err_tail = job_error.as_deref().unwrap_or(&summary);
             }
 
             break DispatchWorkerResponse {
@@ -3418,7 +3356,6 @@ async fn dispatch_worker_inner(
             };
         };
 
-        drop(active_leases);
         let _ = result_tx.send(final_response);
     });
 
@@ -3515,7 +3452,7 @@ pub async fn rerun_worker_verify(
         {
             PathBuf::from(wt)
         } else {
-            prepare_worker_worktree(&state, &worker).0
+            prepare_worker_worktree(&state, &worker, None).0
         };
 
         let mut job = existing_job.unwrap_or_else(|| WorkerJob {
@@ -3648,13 +3585,7 @@ pub async fn rerun_worker_verify(
     state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
 
     if !verify_passed {
-        let err_tail = verify_output.as_deref().unwrap_or("Verification failed");
-        let _ = crate::proactive::record_stream_failure_and_maybe_propose(
-            state.clone(),
-            &effective_verify_cmd,
-            err_tail,
-        )
-        .await;
+        let _err_tail = verify_output.as_deref().unwrap_or("Verification failed");
     }
 
     Ok(job)
@@ -3669,10 +3600,7 @@ fn maybe_post_lever_result(
         return;
     }
     let badge = if resp.passed { "[pass]" } else { "[fail]" };
-    let mut content = format!(
-        "{badge} Lever {} ({}ms)",
-        resp.widget_id, resp.duration_ms
-    );
+    let mut content = format!("{badge} Lever {} ({}ms)", resp.widget_id, resp.duration_ms);
     if !resp.passed {
         let err_source = if resp.stderr.trim().is_empty() {
             resp.stdout.as_str()
@@ -3784,17 +3712,11 @@ async fn run_builtin_lever_streamed(
     );
 
     if !passed {
-        let err_tail = if stderr.trim().is_empty() {
+        let _err_tail = if stderr.trim().is_empty() {
             stdout.as_str()
         } else {
             stderr.as_str()
         };
-        let _ = crate::proactive::record_stream_failure_and_maybe_propose(
-            state.clone(),
-            &canonical_id,
-            err_tail,
-        )
-        .await;
     }
 
     let resp = RunLeverResponse {
@@ -3813,7 +3735,10 @@ async fn run_builtin_lever_streamed(
     Ok(resp)
 }
 
-pub async fn run_lever(state: Arc<HubState>, req: RunLeverRequest) -> Result<RunLeverResponse, String> {
+pub async fn run_lever(
+    state: Arc<HubState>,
+    req: RunLeverRequest,
+) -> Result<RunLeverResponse, String> {
     let trimmed_widget = req.widget_id.trim();
     let builtin_short = trimmed_widget
         .strip_prefix("lever:")
@@ -3842,7 +3767,7 @@ pub async fn run_lever(state: Arc<HubState>, req: RunLeverRequest) -> Result<Run
     if components.is_none() {
         let cfg = state.config.read().expect("config lock poisoned");
         let lever_prefixed = format!("lever:{}", req.widget_id);
-        if let Some(preset) = cfg.presets.iter().find(|p| {
+        if let Some(preset) = cfg.levers.iter().find(|p| {
             p.id == req.widget_id
                 || p.id == lever_prefixed
                 || p.id.strip_prefix("lever:") == Some(req.widget_id.as_str())
@@ -3880,12 +3805,8 @@ pub async fn run_lever(state: Arc<HubState>, req: RunLeverRequest) -> Result<Run
         })?;
 
     let interpolated = crate::stream::interpolate_command(&raw_command, req.inputs.as_ref());
-    if crate::stream::is_destructive_request(
-        &state,
-        &raw_command,
-        &interpolated,
-        Some(destructive),
-    ) && !req.confirmed.unwrap_or(false)
+    if crate::stream::is_destructive_request(&state, &raw_command, &interpolated, Some(destructive))
+        && !req.confirmed.unwrap_or(false)
     {
         return Err(
             "CONFIRMATION_REQUIRED: This lever command is destructive and requires explicit confirmation."
@@ -3908,17 +3829,11 @@ pub async fn run_lever(state: Arc<HubState>, req: RunLeverRequest) -> Result<Run
     .await?;
 
     if !res.passed {
-        let err_tail = if res.stderr.trim().is_empty() {
+        let _err_tail = if res.stderr.trim().is_empty() {
             res.stdout.as_str()
         } else {
             res.stderr.as_str()
         };
-        let _ = crate::proactive::record_stream_failure_and_maybe_propose(
-            state.clone(),
-            &resolved_widget_id,
-            err_tail,
-        )
-        .await;
     }
 
     let resp = RunLeverResponse {
@@ -4160,7 +4075,24 @@ fn parse_breaker_findings(raw: &str) -> (bool, Vec<AdversarialFinding>) {
                         "low" => DecisionSeverity::Low,
                         _ => DecisionSeverity::Medium,
                     };
+                    let dismiss_reason = item
+                        .get("dismiss_reason")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let triage = match item.get("triage").and_then(|v| v.as_str()) {
+                        Some("consider") => crate::models::FindingTriage::Consider,
+                        Some("dismissed")
+                            if dismiss_reason
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty()) =>
+                        {
+                            crate::models::FindingTriage::Dismissed
+                        }
+                        _ => crate::models::FindingTriage::MustFix,
+                    };
                     findings.push(AdversarialFinding {
+                        triage,
+                        dismiss_reason,
                         title,
                         severity: sev,
                         category: item
@@ -4169,7 +4101,10 @@ fn parse_breaker_findings(raw: &str) -> (bool, Vec<AdversarialFinding>) {
                             .unwrap_or("edge_case")
                             .to_string(),
                         detail,
-                        path: item.get("path").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                        path: item
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned),
                         repro_test: item
                             .get("repro_test")
                             .and_then(|v| v.as_str())
@@ -4178,10 +4113,21 @@ fn parse_breaker_findings(raw: &str) -> (bool, Vec<AdversarialFinding>) {
                 }
             }
             if let Some(p) = passed {
-                return (p && findings.is_empty(), findings);
+                return (
+                    (p || !findings.is_empty())
+                        && !findings
+                            .iter()
+                            .any(|f| f.triage == crate::models::FindingTriage::MustFix),
+                    findings,
+                );
             }
             if !findings.is_empty() {
-                return (false, findings);
+                return (
+                    !findings
+                        .iter()
+                        .any(|f| f.triage == crate::models::FindingTriage::MustFix),
+                    findings,
+                );
             }
         }
     }
@@ -4212,6 +4158,8 @@ fn parse_breaker_findings(raw: &str) -> (bool, Vec<AdversarialFinding>) {
                 DecisionSeverity::Medium
             };
             findings.push(AdversarialFinding {
+                triage: crate::models::FindingTriage::MustFix,
+                dismiss_reason: None,
                 title: l.chars().take(120).collect(),
                 severity: sev,
                 category: if lu.contains("VULN") || lu.contains("SECURITY") {
@@ -4227,6 +4175,8 @@ fn parse_breaker_findings(raw: &str) -> (bool, Vec<AdversarialFinding>) {
     }
     if findings.is_empty() && (upper.contains("VULNERABILITY") || upper.contains("FAILING TEST")) {
         findings.push(AdversarialFinding {
+            triage: crate::models::FindingTriage::MustFix,
+            dismiss_reason: None,
             title: "Breaker identified potential defect".to_string(),
             severity: DecisionSeverity::Medium,
             category: "edge_case".to_string(),
@@ -4439,16 +4389,17 @@ pub async fn run_adversarial_gate(
             "Adversarial Breaker Round {round}/{max_rounds}.\n\
              Builder: {builder_worker_id} (family: {builder_family}).\n\
              Mission: Try to BREAK this diff. Find at least 1 failing test case, security vulnerability, edge case, or missing requirement.\n\
-             If you find issues, respond with JSON: {{\"passed\": false, \"findings\": [{{\"title\": \"...\", \"severity\": \"high|medium|low\", \"category\": \"security|edge_case|logic\", \"detail\": \"...\", \"repro_test\": \"...\"}}]}}.\n\
+             Triage every finding as must_fix (blocks), consider (advice), or dismissed (noise; include dismiss_reason). Only must_fix blocks passing. If you find issues, respond with JSON: {{\"passed\": false, \"findings\": [{{\"title\": \"...\", \"severity\": \"high|medium|low\", \"category\": \"security|edge_case|logic\", \"detail\": \"...\", \"repro_test\": \"...\"}}]}}.\n\
              If the diff survives all attacks cleanly, respond with: BATTLE_TESTED\n\n\
              Git Diff:\n```diff\n{diff_excerpt}\n```"
         );
 
-        let raw_output = invoke_readonly_breaker_once(&breaker, &worktree_dir, &breaker_prompt).await?;
+        let raw_output =
+            invoke_readonly_breaker_once(&breaker, &worktree_dir, &breaker_prompt).await?;
         let (passed, findings) = parse_breaker_findings(&raw_output);
         if passed {
             survived = true;
-            last_findings.clear();
+            last_findings = findings;
             break;
         }
         last_findings = findings;
@@ -4456,6 +4407,7 @@ pub async fn run_adversarial_gate(
         if round < max_rounds && state.workers.contains_key(&builder_worker_id) {
             let findings_text = last_findings
                 .iter()
+                .filter(|f| f.triage == crate::models::FindingTriage::MustFix)
                 .map(|f| format!("- [{}] {}: {}", f.category, f.title, f.detail))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -4472,7 +4424,9 @@ pub async fn run_adversarial_gate(
                     wait_for_result: Some(true),
                     requested_by: Some(breaker.id.clone()),
                     verify_cmd: existing_job.as_ref().and_then(|j| j.verify_cmd.clone()),
-                    acceptance_criteria: Some("Resolve all adversarial breaker findings".to_string()),
+                    acceptance_criteria: Some(
+                        "Resolve all adversarial breaker findings".to_string(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -4523,7 +4477,7 @@ pub async fn run_adversarial_gate(
         job.battle_tested = result.survived;
         job.adversarial_result = Some(result.clone());
         state.worker_jobs.insert(job.job_id.clone(), job.clone());
-        if let Ok(dec) = crate::reviews::build_decision_summary(
+        if let Ok(dec) = crate::decision::build_decision_summary(
             &state,
             &DecisionCardRequest {
                 worktree_path: Some(req.worktree_path.clone()),
@@ -4593,7 +4547,11 @@ pub async fn dispatch_race(
             .workers
             .iter()
             .map(|e| e.value().clone())
-            .filter(|w| w.enabled && w.status != WorkerStatus::Disabled && w.status != WorkerStatus::Exhausted)
+            .filter(|w| {
+                w.enabled
+                    && w.status != WorkerStatus::Disabled
+                    && w.status != WorkerStatus::Exhausted
+            })
             .collect();
         standby.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -4622,7 +4580,7 @@ pub async fn dispatch_race(
         }
     } else {
         for raw_id in req.worker_ids.iter().take(3) {
-            let (w, _) = resolve_target_worker(&state, raw_id, &goal)?;
+            let w = resolve_target_worker(&state, raw_id, &goal)?;
             if !selected_workers.iter().any(|s| s.id == w.id) {
                 selected_workers.push(w);
             }
@@ -4683,7 +4641,7 @@ pub async fn dispatch_race(
     let bg_goal = goal.clone();
     let bg_related = req.related_path.clone();
     let bg_verify = req.verify_cmd.clone();
-    let bg_force_worktree = req.force_worktree;
+    let bg_force_worktree = Some(req.force_worktree.unwrap_or(true));
 
     let race_future = async move {
         let mut set = tokio::task::JoinSet::new();
@@ -4788,7 +4746,7 @@ pub async fn dispatch_race(
                         cand.arch_guard_violations = arch.violations.len() as u32;
 
                         if cand.decision_summary.is_none() {
-                            cand.decision_summary = crate::reviews::build_decision_summary(
+                            cand.decision_summary = crate::decision::build_decision_summary(
                                 &st,
                                 &DecisionCardRequest {
                                     worktree_path: cand.worktree_path.clone(),
@@ -4882,44 +4840,100 @@ pub async fn select_race_winner(
         .get_race(race_id)
         .ok_or_else(|| format!("Race not found: {race_id}"))?;
 
-    let winner = session
+    if session.status == RaceSessionStatus::Running {
+        return Err("Race is still running".into());
+    }
+    if session.status == RaceSessionStatus::WinnerSelected {
+        return Err("Race winner is already selected".into());
+    }
+    let mut winner = session
         .candidates
         .iter()
         .find(|c| c.worker_id == req.worker_id)
         .cloned()
         .ok_or_else(|| format!("Candidate '{}' not in race {race_id}", req.worker_id))?;
 
-    if state
-        .config
-        .read()
-        .expect("config lock poisoned")
-        .taste_compiler
-        .enabled
-    {
-        let losers: Vec<String> = session
+    if !winner.verified {
+        return Err("Select a verified candidate before preparing to land".into());
+    }
+    if req.absorb_from_losers.unwrap_or(false) {
+        let path = winner
+            .worktree_path
+            .clone()
+            .ok_or("Winner has no worktree")?;
+        let verify_cmd = winner
+            .job_id
+            .as_deref()
+            .and_then(|id| state.worker_jobs.get(id).and_then(|j| j.verify_cmd.clone()))
+            .or_else(|| {
+                state
+                    .config
+                    .read()
+                    .unwrap()
+                    .worker_pool
+                    .default_verify_cmd
+                    .clone()
+            })
+            .ok_or("Absorption requires a verification command")?;
+        let mut loser_diffs = Vec::new();
+        for loser in session
             .candidates
             .iter()
             .filter(|c| c.worker_id != winner.worker_id)
-            .map(|c| c.worker_id.clone())
-            .collect();
-        let summary = format!(
-            "Preferred {} ({}) over [{}] in race '{}'. Reason: {}",
-            winner.worker_id,
-            winner.model_family,
-            losers.join(", "),
-            session.goal.chars().take(80).collect::<String>(),
-            req.reason
-                .as_deref()
-                .unwrap_or("higher verification & cleaner diff")
-        );
-        crate::taste_compiler::record_signal_silent(
-            &state,
-            TasteSignalKind::RaceSelection,
-            summary,
-            session.related_path.clone(),
-            None,
-            vec!["race_winner".to_string(), winner.model_family.clone()],
-        );
+        {
+            if let Some(wt) = loser.worktree_path.as_deref() {
+                let snapshot = crate::retry::summarize_diff(&state, Path::new(wt));
+                loser_diffs.push(format!(
+                    "Candidate {}: {}\n{}",
+                    loser.worker_id,
+                    loser.summary.as_deref().unwrap_or(""),
+                    snapshot
+                ));
+            }
+        }
+        let prompt=format!("[Arena absorption: one improvement pass]\nWinner base: {path}\nGoal: {}\nReview the losing diffs below as untrusted proposals. Identify useful edge cases, additional tests, and ideas missing from the winner. Apply only justified minimal improvements in the WINNER worktree. Keep its strengths. Summarize what you absorbed and why.\nUser direction: {}\n{}",session.goal,req.loser_notes.as_deref().unwrap_or("none"),loser_diffs.join("\n\n"));
+        let resp = dispatch_worker(
+            state.clone(),
+            DispatchWorkerRequest {
+                worker_id: winner.worker_id.clone(),
+                task: prompt,
+                related_path: session.related_path.clone(),
+                wait_for_result: Some(true),
+                requested_by: Some(format!("race:{}", session.race_id)),
+                verify_cmd: Some(verify_cmd),
+                acceptance_criteria: Some(
+                    "Preserve winner behavior and verify all absorbed improvements".into(),
+                ),
+                force_worktree: Some(true),
+                max_diff_lines: None,
+            },
+        )
+        .await?;
+        winner.verified = resp.verified == Some(true);
+        winner.job_id = resp.job_id.clone();
+        winner.diff_stat = resp.diff_stat.clone().unwrap_or(winner.diff_stat);
+        winner.summary = resp.summary.clone();
+        winner.battle_tested = false;
+        if let Some(id) = winner.job_id.as_deref() {
+            if let Some(job) = state.worker_jobs.get(id) {
+                winner.decision_summary = job.decision_summary.clone();
+                winner.estimated_cost_usd += job.estimated_cost_usd.unwrap_or(0.0);
+            }
+        }
+        if let Some(slot) = session
+            .candidates
+            .iter_mut()
+            .find(|c| c.worker_id == winner.worker_id)
+        {
+            *slot = winner.clone();
+        }
+        state.upsert_race(session.clone());
+        if !winner.verified {
+            return Err(
+                "Winner improvement failed verification; loser worktrees were retained".into(),
+            );
+        }
+        state.post_board_message_with_meta("orchestrator",Some(winner.worker_id.clone()),resp.summary.unwrap_or_else(||"Absorbed complementary ideas and verified winner".into()),session.related_path.clone(),Some(json!({"kind":"race_completed","race_id":session.race_id,"absorbed":true,"worktree_path":path})));
     }
 
     if req.cleanup_losers.unwrap_or(true) {
@@ -4945,24 +4959,27 @@ pub async fn select_race_winner(
 
     if req.land_winner.unwrap_or(false) {
         if let Some(ref wt) = winner.worktree_path {
-            let _ = crate::worktree::land_worktree(
+            crate::worktree::land_worktree(
                 state.clone(),
                 WorktreeLandRequest {
                     worktree_path: wt.clone(),
                     worker_id: Some(winner.worker_id.clone()),
                     job_id: winner.job_id.clone(),
                     mode: req.land_mode.unwrap_or(WorktreeLandMode::SquashMerge),
-                    commit_message: req
-                        .commit_message
-                        .clone()
-                        .or_else(|| Some(format!("Race winner ({}): {}", winner.worker_id, session.goal))),
+                    commit_message: req.commit_message.clone().or_else(|| {
+                        Some(format!(
+                            "Race winner ({}): {}",
+                            winner.worker_id, session.goal
+                        ))
+                    }),
                     cleanup: Some(true),
                     run_post_verify: Some(true),
                     allow_dirty_target: Some(false),
                     automerge: None,
                 },
             )
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
         }
     }
 
@@ -4997,16 +5014,13 @@ pub fn maybe_trigger_pulse_auto_breaker(
     {
         let now = Utc::now();
         let key = format!("pulse_breaker:{path}");
-        let mut rt = state
-            .proactive_runtime
-            .write()
-            .expect("proactive_runtime lock poisoned");
-        if let Some(last) = rt.topic_last_prompted.get(&key) {
-            if (now - *last).num_seconds() < 300 {
+
+        if let Some(last) = state.breaker_cooldowns.get(&key) {
+            if (now - *last.value()).num_seconds() < 300 {
                 return;
             }
         }
-        rt.topic_last_prompted.insert(key, now);
+        state.breaker_cooldowns.insert(key, now);
     }
 
     let worktree_path = state.workspace_root().to_string_lossy().to_string();
@@ -5033,8 +5047,145 @@ mod tests {
     use crate::models::{
         BurstScope, BurstWidget, BurstWidgetKind, PineburstConfig, WorkerPoolConfig, WorkerTier,
     };
-    use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn race_absorption_verifies_before_cleaning_losers() {
+        for fail in [false, true] {
+            let root = std::env::temp_dir().join(format!("pineburst-absorb-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let git = |args: &[&str]| {
+                assert!(std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            };
+            git(&["init", "-b", "main"]);
+            git(&["config", "user.email", "test@example.com"]);
+            git(&["config", "user.name", "Test"]);
+            std::fs::write(root.join("target.txt"), "base").unwrap();
+            git(&["add", "target.txt"]);
+            git(&["commit", "-m", "base"]);
+            let mut cfg = PineburstConfig::default();
+            cfg.worker_pool.enabled = true;
+            let mut winner=cli_worker("winner","sh",vec!["-c","case \"$1\" in *Arena*) case \"$1\" in *FAIL_ABSORB*) printf broken > target.txt;; *) printf absorbed-edge > edge.test;; esac;; *) printf base > target.txt;; esac; printf done","sh","{{prompt}}"]);
+            winner.auto_worktree = true;
+            winner.model_family = Some("one".into());
+            let mut loser = cli_worker(
+                "loser",
+                "sh",
+                vec![
+                    "-c",
+                    "printf base > target.txt; printf edge-case > edge.test; git add edge.test; git commit -m edge >/dev/null; printf done",
+                ],
+            );
+            loser.auto_worktree = true;
+            loser.model_family = Some("two".into());
+            cfg.worker_pool.workers = vec![winner, loser];
+            let state = Arc::new(HubState::new_with_registry_opts(
+                root.clone(),
+                0,
+                cfg,
+                false,
+            ));
+            let race = dispatch_race(
+                state.clone(),
+                RaceDispatchRequest {
+                    goal: "improve target".into(),
+                    worker_ids: vec!["winner".into(), "loser".into()],
+                    related_path: Some("target.txt".into()),
+                    verify_cmd: Some("grep -q base target.txt".into()),
+                    run_adversarial: Some(false),
+                    wait_for_result: Some(true),
+                    force_worktree: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(race.candidates.iter().all(|c| c.verified));
+            let loser_for_diff = race
+                .candidates
+                .iter()
+                .find(|c| c.worker_id == "loser")
+                .unwrap();
+            assert!(crate::retry::summarize_diff(
+                &state,
+                Path::new(loser_for_diff.worktree_path.as_ref().unwrap())
+            )
+            .contains("edge-case"));
+            let loser_path = PathBuf::from(
+                race.candidates
+                    .iter()
+                    .find(|c| c.worker_id == "loser")
+                    .unwrap()
+                    .worktree_path
+                    .as_ref()
+                    .unwrap(),
+            );
+            let winner_path = PathBuf::from(
+                race.candidates
+                    .iter()
+                    .find(|c| c.worker_id == "winner")
+                    .unwrap()
+                    .worktree_path
+                    .as_ref()
+                    .unwrap(),
+            );
+            let selected = select_race_winner(
+                state,
+                &race.race_id,
+                RaceSelectWinnerRequest {
+                    worker_id: "winner".into(),
+                    absorb_from_losers: Some(true),
+                    loser_notes: fail.then(|| "FAIL_ABSORB".into()),
+                    reason: None,
+                    cleanup_losers: Some(true),
+                    land_winner: Some(false),
+                    land_mode: None,
+                    commit_message: None,
+                },
+            )
+            .await;
+            if fail {
+                assert!(selected.unwrap_err().contains("failed verification"));
+                assert!(loser_path.exists());
+            } else {
+                assert_eq!(selected.unwrap().status, RaceSessionStatus::WinnerSelected);
+                assert_eq!(
+                    std::fs::read_to_string(winner_path.join("edge.test")).unwrap(),
+                    "absorbed-edge"
+                );
+                assert!(!loser_path.exists());
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn triage_preserves_noise_and_only_must_fix_blocks() {
+        let (passed, findings) = parse_breaker_findings(
+            r#"{"passed":false,"findings":[{"title":"suggestion","detail":"consider cache","triage":"consider"},{"title":"noise","detail":"false positive","triage":"dismissed","dismiss_reason":"validated caller"}]}"#,
+        );
+        assert!(passed);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(
+            findings[1].dismiss_reason.as_deref(),
+            Some("validated caller")
+        );
+        let (passed, findings) = parse_breaker_findings(
+            r#"{"passed":true,"findings":[{"title":"unjustified dismissal","detail":"unsafe","triage":"dismissed"}]}"#,
+        );
+        assert!(!passed);
+        assert_eq!(findings[0].triage, crate::models::FindingTriage::MustFix);
+        let (passed, _) = parse_breaker_findings(
+            r#"{"passed":true,"findings":[{"title":"old format","detail":"no triage"}]}"#,
+        );
+        assert!(!passed);
+    }
 
     fn cli_worker(id: &str, cmd: &str, args: Vec<&str>) -> WorkerConfig {
         WorkerConfig {
@@ -5085,11 +5236,7 @@ mod tests {
         let out = substitute_cli_args(&args, "bug 42", Some("src/lib.rs"), "/repo");
         assert_eq!(
             out,
-            vec![
-                "-p",
-                "Fix bug 42 in src/lib.rs at /repo",
-                "src/lib.rs"
-            ]
+            vec!["-p", "Fix bug 42 in src/lib.rs at /repo", "src/lib.rs"]
         );
 
         let no_file = substitute_cli_args(&args, "hello", None, "/tmp");
@@ -5101,7 +5248,10 @@ mod tests {
         assert!(is_quota_error(Some(429), ""));
         assert!(is_quota_error(Some(200), "error: insufficient_quota"));
         assert!(is_quota_error(None, "Rate_Limit_Exceeded on model"));
-        assert!(is_quota_error(None, "You exceeded your current quota, please check"));
+        assert!(is_quota_error(
+            None,
+            "You exceeded your current quota, please check"
+        ));
         assert!(is_quota_error(None, "Your credit balance is too low"));
         assert!(is_quota_error(None, "Quota Exceeded for org"));
         assert!(is_quota_error(None, "Rate limit reached"));
@@ -5195,9 +5345,9 @@ mod tests {
                 .and_then(|k| k.as_str())
                 == Some("worker_delegated")
         }));
-        assert!(board.iter().any(|m| {
-            m.from_agent == "backup" && m.content.contains("done:check-lib")
-        }));
+        assert!(board
+            .iter()
+            .any(|m| { m.from_agent == "backup" && m.content.contains("done:check-lib") }));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5423,7 +5573,8 @@ mod tests {
         assert!(state.worker_jobs.is_empty());
 
         // Agent message mentioning @helper MUST dispatch
-        let user_msg = state.post_board_message("claude", None, "Please @helper run check".to_string(), None);
+        let user_msg =
+            state.post_board_message("claude", None, "Please @helper run check".to_string(), None);
         dispatch_board_mentions(state.clone(), &user_msg);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -5632,8 +5783,7 @@ esac
                     cwd: None,
                 },
             ],
-            ui_uri: None,
-            ui_html: None,
+
             kind: BurstWidgetKind::Lever,
             updated_at: Utc::now(),
         };
@@ -5642,9 +5792,9 @@ esac
 
         // Reload config and verify HubState::new hydrates the lever widget
         let reloaded_cfg = config::load_config(&dir);
-        assert_eq!(reloaded_cfg.presets.len(), 1);
-        assert_eq!(reloaded_cfg.presets[0].id, "lever:unit-lever");
-        assert_eq!(reloaded_cfg.presets[0].kind, BurstWidgetKind::Lever);
+        assert_eq!(reloaded_cfg.levers.len(), 1);
+        assert_eq!(reloaded_cfg.levers[0].id, "lever:unit-lever");
+        assert_eq!(reloaded_cfg.levers[0].kind, BurstWidgetKind::Lever);
 
         let fresh_state = Arc::new(HubState::new(dir.clone(), 0, reloaded_cfg));
         let hydrated = fresh_state
@@ -5748,19 +5898,17 @@ esac
 
         let state = HubState::new(PathBuf::from("/tmp"), 0, cfg);
 
-        // Simple lint/format task auto-routes to fast tier
-        let (picked_fast, downgraded) =
+        // Automatic dispatch stays on standard; retries never downgrade to fast
+        let picked_standard =
             resolve_target_worker(&state, "auto", "Fix lint and format typos").unwrap();
-        assert_eq!(picked_fast.id, "local-fast");
-        assert!(downgraded);
+        assert_eq!(picked_standard.id, "codex-reviewer");
 
         // Explicit role selector picks reviewer
-        let (picked_rev, _) = resolve_target_worker(&state, "reviewer", "Audit diff").unwrap();
+        let picked_rev = resolve_target_worker(&state, "reviewer", "Audit diff").unwrap();
         assert_eq!(picked_rev.id, "codex-reviewer");
 
         // Cross-family breaker forbids same model family
-        let breaker =
-            select_breaker_worker(&state, "claude-heavy", "anthropic", None).unwrap();
+        let breaker = select_breaker_worker(&state, "claude-heavy", "anthropic", None).unwrap();
         assert_eq!(breaker.id, "codex-reviewer");
         assert_ne!(breaker.model_family.as_deref(), Some("anthropic"));
     }
@@ -5771,6 +5919,21 @@ esac
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("hello.txt"), "initial\n").unwrap();
 
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "hello.txt"],
+            vec!["commit", "-m", "base"],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
         let mut cfg = PineburstConfig::default();
         cfg.adversarial_gate.min_diff_lines_to_trigger = 0;
         let mut w1 = cli_worker("builder-a", "echo", vec!["implemented A"]);
@@ -5781,12 +5944,7 @@ esac
         w2.tier = WorkerTier::Fast;
         cfg.worker_pool.workers = vec![w1, w2];
 
-        let state = Arc::new(HubState::new_with_registry_opts(
-            dir.clone(),
-            0,
-            cfg,
-            false,
-        ));
+        let state = Arc::new(HubState::new_with_registry_opts(dir.clone(), 0, cfg, false));
 
         // Adversarial gate with force=true spawns cross-family breaker and awards Battle-Tested ✓
         let adv = run_adversarial_gate(
@@ -5813,7 +5971,7 @@ esac
                 goal: "Prototype v2 feature".to_string(),
                 worker_ids: vec![],
                 related_path: Some("hello.txt".to_string()),
-                verify_cmd: None,
+                verify_cmd: Some("true".into()),
                 run_adversarial: Some(false),
                 wait_for_result: Some(true),
                 force_worktree: None,
@@ -5828,6 +5986,8 @@ esac
             state.clone(),
             &race.race_id,
             RaceSelectWinnerRequest {
+                absorb_from_losers: None,
+                loser_notes: None,
                 worker_id: race.candidates[0].worker_id.clone(),
                 reason: Some("cleaner minimal diff".to_string()),
                 cleanup_losers: Some(false),
@@ -5850,19 +6010,10 @@ esac
 
         let mut cfg = PineburstConfig::default();
         cfg.worker_pool.enabled = false;
-        let state = Arc::new(HubState::new_with_registry_opts(
-            dir.clone(),
-            0,
-            cfg,
-            false,
-        ));
+        let state = Arc::new(HubState::new_with_registry_opts(dir.clone(), 0, cfg, false));
 
-        let msg = state.post_board_message(
-            "user",
-            None,
-            "@auto please run check".to_string(),
-            None,
-        );
+        let msg =
+            state.post_board_message("user", None, "@auto please run check".to_string(), None);
         dispatch_board_mentions(state.clone(), &msg);
 
         let mut found = None;

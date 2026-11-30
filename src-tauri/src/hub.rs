@@ -11,29 +11,26 @@ use axum::{
 };
 use futures::stream::Stream;
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use serde_json::{json, Value};
+use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 use tower_http::cors::CorsLayer;
 
 use crate::config::{self, HubDiscoveryInfo};
 use crate::mcp::PineburstMcpServer;
 use crate::models::{
-    AskRequest, AuditReport, BoardMessage, BoardPostRequest, BranchGraph,
-    BriefingPackage, BurstPreset, BurstWidget, CatalogSnapshot, ClaimRequest, ClaimResponse,
-    CodeLocation, DispatchWorkerRequest, DispatchWorkerResponse, FilePayload, HideProjectRequest,
-    HubStateSnapshot, PinProjectRequest, PinQaRequest, PineburstConfig,
-    ProactiveStatus, ProactiveTriggerId, ProjectRegistrySnapshot, PulseAction, PulseCursor,
-    PulseRequest, QaEntry, RerunVerifyRequest, ResearchDoc, ResourceLease, RunCommandRequest,
+    AskRequest, BoardMessage, BoardPostRequest, BranchGraph, BriefingPackage, BurstWidget,
+    CatalogSnapshot, CodeLocation, DispatchWorkerRequest, DispatchWorkerResponse, FilePayload,
+    HubStateSnapshot, PinQaRequest, PineburstConfig, ProjectRegistrySnapshot, PulseAction,
+    PulseCursor, PulseRequest, QaEntry, RerunVerifyRequest, ResearchDoc, RunCommandRequest,
     RunLeverRequest, RunLeverResponse, StreamRun, SwitchProjectRequest, SwitchWorkspaceRequest,
-    TidyPlan, ToggleWorkerRequest, TrajectoryEvent, WorkerConfig, WorkerJob, WorkerPoolSnapshot,
-    WorkerTestResult, WorkerView,
-    WorktreeAvailability, WorktreeDiscardRequest, WorktreeLandRequest, WorktreeLandResponse,
-    WorktreeLandStatus, WorktreePreflightRequest, WorktreePreflightResponse,
+    ToggleWorkerRequest, TrajectoryEvent, WorkerConfig, WorkerJob, WorkerPoolSnapshot,
+    WorkerTestResult, WorkerView, WorktreeAvailability, WorktreeDiscardRequest,
+    WorktreeLandRequest, WorktreeLandResponse, WorktreeLandStatus, WorktreePreflightRequest,
+    WorktreePreflightResponse,
 };
-use crate::models::{CreateReviewRequest, ResolveReviewRequest, ReviewItem, ReviewQuery};
 use crate::setup::{CliInstallStatus, EnvironmentDetectResult};
 use crate::state::HubState;
 use crate::worktree::{self, LandingError};
@@ -142,42 +139,11 @@ pub struct LibrarianTidyHttpRequest {
 }
 
 #[derive(Deserialize)]
-pub struct ApproveTidyHttpRequest {
-    pub approved: bool,
-}
-
-#[derive(Deserialize)]
 pub struct ResearchQuery {
     #[serde(default)]
     pub stale_only: Option<bool>,
     #[serde(default)]
     pub include_inactive: Option<bool>,
-}
-
-#[derive(Deserialize)]
-pub struct ReleaseLeaseHttpRequest {
-    #[serde(default)]
-    pub lease_id: Option<String>,
-    #[serde(default)]
-    pub agent_id: Option<String>,
-    #[serde(default)]
-    pub resource: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct ToggleProactiveHttpRequest {
-    pub enabled: bool,
-}
-
-#[derive(Deserialize)]
-pub struct SnoozeProactiveHttpRequest {
-    pub minutes: u64,
-}
-
-#[derive(Deserialize)]
-pub struct MuteProactiveHttpRequest {
-    pub trigger_id: ProactiveTriggerId,
-    pub muted: bool,
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -266,26 +232,26 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/semantic-graph", get(handle_get_semantic_graph))
         .route("/api/semantic-graph", get(handle_get_semantic_graph))
         .route("/semantic-graph/build", post(handle_build_semantic_graph))
-        .route("/api/semantic-graph/build", post(handle_build_semantic_graph))
-        .route("/semantic-graph/expand", post(handle_expand_semantic_node))
-        .route("/api/semantic-graph/expand", post(handle_expand_semantic_node))
-        .route("/semantic-graph/labels", post(handle_save_semantic_labels))
-        .route("/api/semantic-graph/labels", post(handle_save_semantic_labels))
-        .route("/api/board", get(handle_get_board).post(handle_post_board))
         .route(
-            "/api/reviews",
-            get(handle_list_reviews).post(handle_create_review),
+            "/api/semantic-graph/build",
+            post(handle_build_semantic_graph),
         )
-        .route("/api/reviews/{id}/resolve", post(handle_resolve_review))
-        .route("/api/reviews/{id}", delete(handle_delete_review))
+        .route("/semantic-graph/expand", post(handle_expand_semantic_node))
+        .route(
+            "/api/semantic-graph/expand",
+            post(handle_expand_semantic_node),
+        )
+        .route("/semantic-graph/labels", post(handle_save_semantic_labels))
+        .route(
+            "/api/semantic-graph/labels",
+            post(handle_save_semantic_labels),
+        )
+        .route("/api/board", get(handle_get_board).post(handle_post_board))
         .route("/api/trajectory", get(handle_get_trajectory))
         .route("/api/run", post(handle_run))
         .route("/api/levers/run", post(handle_run_lever))
         .route("/api/stream/{run_id}/cancel", post(handle_cancel_stream))
         .route("/api/burst/{widget_id}", delete(handle_delete_burst))
-        .route("/api/presets", get(handle_list_presets).post(handle_save_preset))
-        .route("/api/presets/{preset_id}/apply", post(handle_apply_preset))
-        .route("/api/presets/{preset_id}", delete(handle_delete_preset))
         .route("/api/config", put(handle_update_config))
         .route("/api/hooks/config", get(handle_hooks_config))
         .route(
@@ -313,18 +279,12 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/workspace/switch", post(handle_switch_workspace))
         .route("/api/projects", get(handle_list_projects))
         .route("/api/projects/switch", post(handle_switch_project))
-        .route("/api/projects/{id}/pin", post(handle_pin_project))
-        .route("/api/projects/{id}/hide", post(handle_hide_project))
         .route("/api/catalog", get(handle_get_catalog))
         .route("/api/briefing", post(handle_build_briefing))
-        .route("/api/librarian/audit", post(handle_librarian_audit))
-        .route("/api/librarian/tidy", post(handle_librarian_tidy))
-        .route("/api/tidy/{plan_id}/approve", post(handle_approve_tidy))
-        .route("/api/research", get(handle_list_research))
-        .route("/api/leases", get(handle_list_leases))
-        .route("/api/leases/claim", post(handle_claim_lease))
-        .route("/api/leases/release", post(handle_release_lease_body))
-        .route("/api/leases/{lease_id}", delete(handle_delete_lease))
+        .route(
+            "/api/research",
+            get(handle_list_research).post(handle_save_research),
+        )
         .route("/api/orchestration/skill", get(handle_orchestration_skill))
         .route(
             "/api/orchestration/runs",
@@ -338,32 +298,17 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/orchestration/runs/{run_id}/action",
             post(handle_orchestration_action),
         )
-        .route("/api/proactive/status", get(handle_proactive_status))
-        .route("/api/proactive/toggle", post(handle_proactive_toggle))
-        .route("/api/proactive/snooze", post(handle_proactive_snooze))
-        .route("/api/proactive/mute", post(handle_proactive_mute))
         .route("/api/onboarding/detect", get(handle_onboarding_detect))
         .route("/api/setup/cli-status", get(handle_cli_status))
         .route("/api/setup/install-cli", post(handle_install_cli))
         .route("/api/decision-card", post(handle_decision_card))
         .route("/api/races", get(handle_list_races))
         .route("/api/races/dispatch", post(handle_dispatch_race))
-        .route("/api/races/{race_id}/winner", post(handle_select_race_winner))
+        .route(
+            "/api/races/{race_id}/winner",
+            post(handle_select_race_winner),
+        )
         .route("/api/adversarial/verify", post(handle_adversarial_verify))
-        .route("/api/taste/rules", get(handle_list_taste_rules))
-        .route("/api/taste/compile", post(handle_compile_taste_rules))
-        .route(
-            "/api/taste/rules/{id}/decision",
-            post(handle_decide_taste_rule),
-        )
-        .route("/api/taste/signals", post(handle_record_taste_signal))
-        .route("/api/speculative/inbox", get(handle_list_speculative_inbox))
-        .route("/api/speculative/trigger", post(handle_trigger_speculative))
-        .route(
-            "/api/speculative/{id}/discard",
-            post(handle_discard_speculative),
-        )
-        .route("/api/cost-savings", get(handle_cost_savings))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -376,10 +321,7 @@ pub async fn start_hub_server(state: Arc<HubState>, port: u16) -> Result<(), Str
         .await
         .map_err(|e| format!("failed to bind hub on {addr}: {e}"))?;
 
-    let bound_port = listener
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(port);
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
     state.set_hub_port(bound_port);
 
     let discovery = HubDiscoveryInfo {
@@ -428,7 +370,10 @@ async fn handle_file(
     .map_err(|e| api_error(StatusCode::NOT_FOUND, e, false))
 }
 
-pub fn read_file_payload_for_state(state: &HubState, raw_path: &str) -> Result<FilePayload, String> {
+pub fn read_file_payload_for_state(
+    state: &HubState,
+    raw_path: &str,
+) -> Result<FilePayload, String> {
     read_file_payload_scoped(state, raw_path, None, None)
 }
 
@@ -607,7 +552,12 @@ async fn handle_expand_semantic_node(
     State(state): State<Arc<HubState>>,
     Json(req): Json<crate::branch::semantic::SemanticExpandRequest>,
 ) -> Result<Json<BranchGraph>, ApiError> {
-    let cfg = state.config.read().expect("config lock poisoned").semantic_graph.clone();
+    let cfg = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .semantic_graph
+        .clone();
     crate::branch::semantic::ensure_enabled(&cfg).map_err(semantic_error)?;
     crate::branch::semantic::expand_semantic_node(state, req)
         .await
@@ -619,7 +569,12 @@ async fn handle_save_semantic_labels(
     State(state): State<Arc<HubState>>,
     Json(req): Json<crate::branch::semantic::SaveLabelsRequest>,
 ) -> Result<Json<crate::branch::semantic::SaveLabelsResult>, ApiError> {
-    let cfg = state.config.read().expect("config lock poisoned").semantic_graph.clone();
+    let cfg = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .semantic_graph
+        .clone();
     crate::branch::semantic::ensure_enabled(&cfg).map_err(semantic_error)?;
     crate::branch::semantic::save_external_labels(&state, req)
         .map(Json)
@@ -680,38 +635,6 @@ async fn handle_delete_burst(
     StatusCode::NO_CONTENT
 }
 
-async fn handle_list_presets(State(state): State<Arc<HubState>>) -> Json<Vec<BurstPreset>> {
-    let cfg = state.config.read().expect("config lock poisoned");
-    Json(cfg.presets.clone())
-}
-
-async fn handle_save_preset(
-    State(state): State<Arc<HubState>>,
-    Json(req): Json<SavePresetRequest>,
-) -> Result<Json<PineburstConfig>, ApiError> {
-    config::save_preset(&state, req.widget, req.name)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e, false))
-}
-
-async fn handle_apply_preset(
-    State(state): State<Arc<HubState>>,
-    AxumPath(preset_id): AxumPath<String>,
-) -> Result<Json<BurstWidget>, ApiError> {
-    config::apply_preset(&state, &preset_id)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::NOT_FOUND, e, false))
-}
-
-async fn handle_delete_preset(
-    State(state): State<Arc<HubState>>,
-    AxumPath(preset_id): AxumPath<String>,
-) -> Result<Json<PineburstConfig>, ApiError> {
-    config::delete_preset(&state, &preset_id)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e, false))
-}
-
 async fn handle_update_config(
     State(state): State<Arc<HubState>>,
     Json(cfg): Json<PineburstConfig>,
@@ -742,11 +665,6 @@ async fn handle_pulse(
             .get(&cursor.path)
             .map(|d| d.value().len() as u32)
             .unwrap_or(1);
-        let st = state.clone();
-        let path = cursor.path.clone();
-        tokio::spawn(async move {
-            let _ = crate::proactive::record_edit_and_check_hygiene(st, &path, diff_lines).await;
-        });
         crate::worker_pool::maybe_trigger_pulse_auto_breaker(
             state.clone(),
             &cursor.agent_id,
@@ -788,52 +706,6 @@ async fn handle_post_board(
     let msg = state.post_board_message(from, req.to_agent, req.content, req.related_path);
     crate::worker_pool::dispatch_board_mentions(state, &msg);
     Ok(Json(msg))
-}
-
-fn review_api_error(error: String) -> ApiError {
-    api_error(StatusCode::BAD_REQUEST, error, false)
-}
-
-async fn handle_list_reviews(
-    State(state): State<Arc<HubState>>,
-    Query(query): Query<ReviewQuery>,
-) -> Result<Json<Vec<ReviewItem>>, ApiError> {
-    crate::reviews::list(&state, query)
-        .map(Json)
-        .map_err(review_api_error)
-}
-
-async fn handle_create_review(
-    State(state): State<Arc<HubState>>,
-    Json(request): Json<CreateReviewRequest>,
-) -> Result<Json<ReviewItem>, ApiError> {
-    crate::reviews::create(&state, request)
-        .map(Json)
-        .map_err(review_api_error)
-}
-
-async fn handle_resolve_review(
-    State(state): State<Arc<HubState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(request): Json<ResolveReviewRequest>,
-) -> Result<Json<ReviewItem>, ApiError> {
-    crate::reviews::resolve(
-        &state,
-        &[id],
-        request.resolved_by.as_deref().unwrap_or("user"),
-        request.resolution_note.as_deref(),
-    )
-    .map(|mut items| Json(items.remove(0)))
-    .map_err(review_api_error)
-}
-
-async fn handle_delete_review(
-    State(state): State<Arc<HubState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<bool>, ApiError> {
-    crate::reviews::delete(&state, &id)
-        .map(Json)
-        .map_err(review_api_error)
 }
 
 async fn handle_list_workers(
@@ -1015,7 +887,13 @@ async fn handle_get_worker_job(
         .worker_jobs
         .get(&job_id)
         .map(|e| Json(e.value().clone()))
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("worker job not found: {job_id}"), false))
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                format!("worker job not found: {job_id}"),
+                false,
+            )
+        })
 }
 
 async fn handle_get_trajectory(
@@ -1086,7 +964,7 @@ async fn handle_switch_project(
             .expect("project_registry lock poisoned");
         reg.projects
             .iter()
-            .find(|p| p.id == req.project_id && !p.hidden)
+            .find(|p| p.id == req.project_id)
             .map(|p| p.root_path.clone())
     }
     .ok_or_else(|| {
@@ -1103,28 +981,6 @@ async fn handle_switch_project(
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
 }
 
-async fn handle_pin_project(
-    State(state): State<Arc<HubState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<PinProjectRequest>,
-) -> Result<Json<ProjectRegistrySnapshot>, ApiError> {
-    state
-        .pin_project(&id, req.pinned)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::NOT_FOUND, e, false))
-}
-
-async fn handle_hide_project(
-    State(state): State<Arc<HubState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<HideProjectRequest>,
-) -> Result<Json<ProjectRegistrySnapshot>, ApiError> {
-    state
-        .hide_project(&id, req.hidden)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::NOT_FOUND, e, false))
-}
-
 async fn handle_get_catalog(
     State(state): State<Arc<HubState>>,
     Query(query): Query<CatalogQuery>,
@@ -1137,7 +993,13 @@ async fn handle_get_catalog(
     let st = state.clone();
     let snap = tokio::task::spawn_blocking(move || crate::librarian::build_catalog(&st))
         .await
-        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("catalog task failed: {e}"), false))?;
+        .map_err(|e| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("catalog task failed: {e}"),
+                false,
+            )
+        })?;
     Ok(Json(snap))
 }
 
@@ -1156,65 +1018,6 @@ async fn handle_build_briefing(
     Json(pkg)
 }
 
-async fn handle_librarian_audit(
-    State(state): State<Arc<HubState>>,
-    body: axum::body::Bytes,
-) -> Result<Json<AuditReport>, ApiError> {
-    let req: LibrarianAuditHttpRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        LibrarianAuditHttpRequest::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}"), false))?
-    };
-    let st = state.clone();
-    let report = tokio::task::spawn_blocking(move || {
-        let scope = req.scope.as_deref().map(|s| {
-            if s.eq_ignore_ascii_case("folders") {
-                "tidy"
-            } else {
-                s
-            }
-        });
-        crate::librarian::audit_project(&st, req.target.as_deref(), scope)
-    })
-    .await
-    .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("audit task failed: {e}"), false))?;
-    Ok(Json(report))
-}
-
-async fn handle_librarian_tidy(
-    State(state): State<Arc<HubState>>,
-    Json(req): Json<LibrarianTidyHttpRequest>,
-) -> Result<Json<TidyPlan>, ApiError> {
-    let st = state.clone();
-    let dry_run = req.dry_run.unwrap_or(false);
-    let plan_id = req.plan_id;
-    let res = tokio::task::spawn_blocking(move || {
-        crate::librarian::execute_tidy_plan(&st, &plan_id, dry_run)
-    })
-    .await
-    .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("tidy task failed: {e}"), false))?;
-    res.map(Json).map_err(|e| {
-        let needs_approval = e.contains("APPROVAL_REQUIRED");
-        let status = if needs_approval {
-            StatusCode::CONFLICT
-        } else {
-            StatusCode::BAD_REQUEST
-        };
-        api_error(status, e, needs_approval)
-    })
-}
-
-async fn handle_approve_tidy(
-    State(state): State<Arc<HubState>>,
-    AxumPath(plan_id): AxumPath<String>,
-    Json(req): Json<ApproveTidyHttpRequest>,
-) -> Result<Json<TidyPlan>, ApiError> {
-    crate::librarian::approve_tidy_plan(&state, &plan_id, req.approved)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::NOT_FOUND, e, false))
-}
-
 async fn handle_list_research(
     State(state): State<Arc<HubState>>,
     Query(query): Query<ResearchQuery>,
@@ -1227,37 +1030,22 @@ async fn handle_list_research(
     Json(docs)
 }
 
-async fn handle_list_leases(State(state): State<Arc<HubState>>) -> Json<Vec<ResourceLease>> {
-    Json(crate::gatekeeper::list_resources(&state))
-}
-
-async fn handle_claim_lease(
+async fn handle_save_research(
     State(state): State<Arc<HubState>>,
-    Json(req): Json<ClaimRequest>,
-) -> Json<ClaimResponse> {
-    Json(crate::gatekeeper::claim_resource(&state, req))
-}
-
-async fn handle_release_lease_body(
-    State(state): State<Arc<HubState>>,
-    Json(req): Json<ReleaseLeaseHttpRequest>,
-) -> Json<Value> {
-    let released = crate::gatekeeper::release_resource(
-        &state,
-        req.lease_id.as_deref(),
-        req.agent_id.as_deref(),
-        req.resource.as_deref(),
-    );
-    Json(json!({ "released": released }))
-}
-
-async fn handle_delete_lease(
-    State(state): State<Arc<HubState>>,
-    AxumPath(lease_id): AxumPath<String>,
-) -> Json<bool> {
-    let removed =
-        crate::gatekeeper::release_resource(&state, Some(&lease_id), None, None) > 0;
-    Json(removed)
+    Json(req): Json<crate::librarian::SaveResearchRequest>,
+) -> Result<Json<ResearchDoc>, ApiError> {
+    let st = state.clone();
+    let doc = tokio::task::spawn_blocking(move || crate::librarian::save_research_doc(&st, req))
+        .await
+        .map_err(|e| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("save research task failed: {e}"),
+                false,
+            )
+        })?
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))?;
+    Ok(Json(doc))
 }
 
 async fn handle_orchestration_skill(State(state): State<Arc<HubState>>) -> Json<Value> {
@@ -1267,31 +1055,6 @@ async fn handle_orchestration_skill(State(state): State<Arc<HubState>>) -> Json<
         "source": source,
         "playbook": playbook,
     }))
-}
-
-async fn handle_proactive_status(State(state): State<Arc<HubState>>) -> Json<ProactiveStatus> {
-    Json(crate::proactive::status(&state))
-}
-
-async fn handle_proactive_toggle(
-    State(state): State<Arc<HubState>>,
-    Json(req): Json<ToggleProactiveHttpRequest>,
-) -> Json<ProactiveStatus> {
-    Json(crate::proactive::toggle_proactive(&state, req.enabled))
-}
-
-async fn handle_proactive_snooze(
-    State(state): State<Arc<HubState>>,
-    Json(req): Json<SnoozeProactiveHttpRequest>,
-) -> Json<ProactiveStatus> {
-    Json(crate::proactive::snooze_proactive(&state, req.minutes))
-}
-
-async fn handle_proactive_mute(
-    State(state): State<Arc<HubState>>,
-    Json(req): Json<MuteProactiveHttpRequest>,
-) -> Json<ProactiveStatus> {
-    Json(crate::proactive::mute_trigger(&state, req.trigger_id, req.muted))
 }
 
 async fn handle_onboarding_detect(
@@ -1315,17 +1078,11 @@ async fn handle_install_cli() -> Result<Json<CliInstallStatus>, ApiError> {
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e, false))
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct CompileTasteHttpRequest {
-    #[serde(default)]
-    min_occurrences: Option<u32>,
-}
-
 async fn handle_decision_card(
     State(state): State<Arc<HubState>>,
     Json(req): Json<crate::models::DecisionCardRequest>,
 ) -> Result<Json<crate::models::DecisionSummary>, ApiError> {
-    crate::reviews::build_decision_summary(&state, &req)
+    crate::decision::build_decision_summary(&state, &req)
         .map(Json)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
 }
@@ -1357,7 +1114,13 @@ async fn handle_get_orchestration_run(
 ) -> Result<Json<crate::models::OrchestrationRun>, ApiError> {
     crate::orchestration::get_run(&state, &run_id)
         .map(Json)
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("unknown orchestration run: {run_id}"), false))
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                format!("unknown orchestration run: {run_id}"),
+                false,
+            )
+        })
 }
 
 async fn handle_orchestration_action(
@@ -1409,72 +1172,6 @@ async fn handle_adversarial_verify(
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
 }
 
-async fn handle_list_taste_rules(
-    State(state): State<Arc<HubState>>,
-) -> Json<Vec<crate::models::TasteRule>> {
-    Json(state.list_taste_rules())
-}
-
-async fn handle_compile_taste_rules(
-    State(state): State<Arc<HubState>>,
-    body: Option<Json<CompileTasteHttpRequest>>,
-) -> Result<Json<crate::models::TasteCompileReport>, ApiError> {
-    let min_occ = body.and_then(|Json(b)| b.min_occurrences);
-    crate::taste_compiler::compile_taste_rules(&state, min_occ)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e, false))
-}
-
-async fn handle_decide_taste_rule(
-    State(state): State<Arc<HubState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<crate::models::TasteRuleDecisionRequest>,
-) -> Result<Json<crate::models::TasteRule>, ApiError> {
-    crate::taste_compiler::decide_taste_rule(&state, &id, req)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
-}
-
-async fn handle_record_taste_signal(
-    State(state): State<Arc<HubState>>,
-    Json(req): Json<crate::models::RecordTasteSignalRequest>,
-) -> Result<Json<crate::models::TasteSignal>, ApiError> {
-    crate::taste_compiler::record_signal(&state, req)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
-}
-
-async fn handle_list_speculative_inbox(
-    State(state): State<Arc<HubState>>,
-) -> Json<Vec<crate::models::SpeculativeItem>> {
-    Json(state.list_speculative_inbox())
-}
-
-async fn handle_trigger_speculative(
-    State(state): State<Arc<HubState>>,
-    Json(req): Json<crate::models::TriggerSpeculativeRequest>,
-) -> Result<Json<Option<crate::models::SpeculativeItem>>, ApiError> {
-    crate::proactive::trigger_speculative_execution(state, req)
-        .await
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
-}
-
-async fn handle_discard_speculative(
-    State(state): State<Arc<HubState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<bool>, ApiError> {
-    crate::proactive::discard_speculative_item(&state, &id)
-        .map(Json)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
-}
-
-async fn handle_cost_savings(
-    State(state): State<Arc<HubState>>,
-) -> Json<crate::models::CostSavingsReport> {
-    Json(state.cost_savings_report())
-}
-
 async fn handle_events(
     State(state): State<Arc<HubState>>,
 ) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
@@ -1494,13 +1191,23 @@ mod tests {
     use reqwest::header::{ACCEPT, CONTENT_TYPE};
     use uuid::Uuid;
 
-    async fn spawn_test_hub() -> (std::path::PathBuf, Arc<HubState>, u16, tokio::task::JoinHandle<()>) {
+    async fn spawn_test_hub() -> (
+        std::path::PathBuf,
+        Arc<HubState>,
+        u16,
+        tokio::task::JoinHandle<()>,
+    ) {
         spawn_test_hub_with_config(PineburstConfig::default()).await
     }
 
     async fn spawn_test_hub_with_config(
         cfg: PineburstConfig,
-    ) -> (std::path::PathBuf, Arc<HubState>, u16, tokio::task::JoinHandle<()>) {
+    ) -> (
+        std::path::PathBuf,
+        Arc<HubState>,
+        u16,
+        tokio::task::JoinHandle<()>,
+    ) {
         let dir = std::env::temp_dir().join(format!("pineburst-hub-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1590,11 +1297,25 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = format!("http://127.0.0.1:{port}");
 
-        let health: Value = client.get(format!("{base}/health")).send().await.unwrap().json().await.unwrap();
+        let health: Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(health["ok"], true);
         assert_eq!(health["port"], port);
 
-        let api_health: Value = client.get(format!("{base}/api/health")).send().await.unwrap().json().await.unwrap();
+        let api_health: Value = client
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(api_health["ok"], true);
 
         let file: FilePayload = client
@@ -1745,84 +1466,28 @@ mod tests {
             .collect();
         assert!(tool_names.contains(&"pine_open".to_string()));
         assert!(tool_names.contains(&"pine_graph".to_string()));
-        assert!(tool_names.contains(&"pine_burst".to_string()));
-        assert!(tool_names.contains(&"pine_clear_burst".to_string()));
-
-        // Both agents call pine_burst with the same widget_id and scope="agent"
-        let (_, _, _) = mcp_post(
-            &client,
-            &mcp_url,
-            "claude-code",
-            &cwd,
-            Some(&sid_claude),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "pine_burst",
-                    "arguments": {
-                        "widget_id": "runner",
-                        "scope": "agent",
-                        "title": "Claude Panel",
-                        "components": [],
-                        "ui_uri": "ui://pineburst/claude-app",
-                        "ui_html": "<div>Claude App</div>"
-                    }
-                }
-            }),
-        )
-        .await;
-
-        let (_, _, _) = mcp_post(
-            &client,
-            &mcp_url,
-            "codex",
-            &cwd,
-            Some(&sid_codex),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "pine_burst",
-                    "arguments": {
-                        "widget_id": "runner",
-                        "scope": "agent",
-                        "title": "Codex Panel",
-                        "components": []
-                    }
-                }
-            }),
-        )
-        .await;
-
-        assert_eq!(state.widgets.len(), 2);
-        assert!(state.widgets.contains_key("claude-code::runner"));
-        assert!(state.widgets.contains_key("codex::runner"));
+        assert!(!tool_names.contains(&"pine_burst".to_string()));
+        assert!(!tool_names.contains(&"pine_clear_burst".to_string()));
 
         // Verify distinct colors for claude-code and codex
         let claude_color = state.agents.get("claude-code").unwrap().color.clone();
         let codex_color = state.agents.get("codex").unwrap().color.clone();
         assert_ne!(claude_color, codex_color);
 
-        // Read ui:// resource
-        let (_, _, res_read) = mcp_post(
+        let (_, _, resources) = mcp_post(
             &client,
             &mcp_url,
             "claude-code",
             &cwd,
             Some(&sid_claude),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "resources/read",
-                "params": { "uri": "ui://pineburst/claude-app" }
-            }),
+            json!({"jsonrpc":"2.0","id":4,"method":"resources/list","params":{}}),
         )
         .await;
-        let contents = &res_read.unwrap()["result"]["contents"][0];
-        assert_eq!(contents["text"], "<div>Claude App</div>");
+        assert!(resources.unwrap()["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| !r["uri"].as_str().unwrap().starts_with("ui://")));
 
         // pine_open populates baseline & location
         let (_, _, _) = mcp_post(
@@ -1848,29 +1513,11 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(state.active_location.read().unwrap().as_ref().unwrap().path, "src_sample.rs");
+        assert_eq!(
+            state.active_location.read().unwrap().as_ref().unwrap().path,
+            "src_sample.rs"
+        );
         assert!(state.file_baselines.contains_key("src_sample.rs"));
-
-        // pine_clear_burst only removes claude-code's widget
-        let (_, _, _) = mcp_post(
-            &client,
-            &mcp_url,
-            "claude-code",
-            &cwd,
-            Some(&sid_claude),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": {
-                    "name": "pine_clear_burst",
-                    "arguments": { "widget_id": "runner" }
-                }
-            }),
-        )
-        .await;
-        assert!(!state.widgets.contains_key("claude-code::runner"));
-        assert!(state.widgets.contains_key("codex::runner"));
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1892,8 +1539,7 @@ mod tests {
 
     #[tokio::test]
     async fn board_trajectory_and_worktree_diff_isolation_rest_and_mcp() {
-        let base_dir =
-            std::env::temp_dir().join(format!("pineburst-hub-wt-{}", Uuid::new_v4()));
+        let base_dir = std::env::temp_dir().join(format!("pineburst-hub-wt-{}", Uuid::new_v4()));
         let main_repo = base_dir.join("main");
         let wt_repo = base_dir.join("wt-codex");
         std::fs::create_dir_all(&main_repo).unwrap();
@@ -1906,7 +1552,13 @@ mod tests {
         run_git(&main_repo, &["commit", "-m", "initial"]);
         run_git(
             &main_repo,
-            &["worktree", "add", "-b", "feat/codex", wt_repo.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/codex",
+                wt_repo.to_str().unwrap(),
+            ],
         );
 
         let state = Arc::new(HubState::new(
@@ -2135,40 +1787,10 @@ mod tests {
         )
         .await;
 
-        // 1. pine_burst with kind: "lever" persists to .pineburst.json and runs via pine_run_lever + REST
-        let (_, _, burst_res) = mcp_post(
-            &client,
-            &mcp_url,
-            "claude-code",
-            &dir.to_string_lossy(),
-            Some(&sid),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "pine_burst",
-                    "arguments": {
-                        "widget_id": "verify-lever",
-                        "scope": "global",
-                        "kind": "lever",
-                        "title": "Verify Lever",
-                        "components": [
-                            { "type": "button", "id": "echo", "label": "Echo", "command": "echo ok-{{tag}}" },
-                            { "type": "button", "id": "danger", "label": "Danger", "command": "rm -rf /tmp/x", "destructive": true }
-                        ]
-                    }
-                }
-            }),
-        )
-        .await;
-        let burst_txt = burst_res.unwrap()["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let burst_val: Value = serde_json::from_str(&burst_txt).unwrap();
-        assert_eq!(burst_val["kind"], "lever");
-        assert!(dir.join(".pineburst.json").exists());
+        // Persist command-only levers through workspace configuration.
+        let widget:crate::models::BurstWidget=serde_json::from_value(json!({"widget_id":"verify-lever","scope":"global","agent_id":null,"agent_name":null,"kind":"lever","title":"Verify Lever","updated_at":chrono::Utc::now(),"components":[{"type":"button","id":"echo","label":"Verify","command":"printf ok-{{tag}}"},{"type":"button","id":"danger","label":"Danger","command":"rm -rf /tmp/x","destructive":true}]})).unwrap();
+        crate::config::upsert_lever_preset(&state, &widget).unwrap();
+        state.upsert_burst(widget);
 
         let (_, _, lever_mcp_res) = mcp_post(
             &client,
@@ -2295,8 +1917,6 @@ mod tests {
     async fn mcp_prompts_resources_new_tools_and_rest_routes_end_to_end() {
         let mut cfg = PineburstConfig::default();
         cfg.librarian.enabled = true;
-        cfg.gatekeeper.enabled = true;
-        cfg.proactive.enabled = true;
         cfg.orchestration.enabled = true;
         let (dir, state, port, handle) = spawn_test_hub_with_config(cfg).await;
         let dir2 = std::env::temp_dir().join(format!("pineburst-hub-ws2-{}", Uuid::new_v4()));
@@ -2361,14 +1981,8 @@ mod tests {
         for expected in [
             "pine_catalog",
             "pine_brief",
-            "pine_librarian_audit",
-            "pine_librarian_tidy",
             "pine_research_save",
             "pine_research_list",
-            "pine_claim",
-            "pine_release",
-            "pine_resources",
-            "pine_proactive_status",
         ] {
             assert!(
                 tool_names.contains(&expected.to_string()),
@@ -2458,53 +2072,6 @@ mod tests {
         assert!(prompt_msg.contains("Verify wiring"));
         assert!(prompt_msg.contains("Pineburst Orchestration"));
 
-        // Test pine_claim -> pine_resources -> pine_release
-        let (_, _, claim_res) = mcp_post(
-            &client,
-            &mcp_url,
-            "claude-code",
-            &dir.to_string_lossy(),
-            Some(&sid),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 7,
-                "method": "tools/call",
-                "params": {
-                    "name": "pine_claim",
-                    "arguments": { "resource": "file:src_sample.rs", "mode": "write" }
-                }
-            }),
-        )
-        .await;
-        let claim_val: Value = serde_json::from_str(
-            claim_res.unwrap()["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(claim_val["status"], "granted");
-        let lease_id = claim_val["lease"]["lease_id"].as_str().unwrap().to_string();
-
-        let leases_rest: Vec<ResourceLease> = client
-            .get(format!("{base_url}/api/leases"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(leases_rest.len(), 1);
-
-        let deleted: bool = client
-            .delete(format!("{base_url}/api/leases/{lease_id}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(deleted);
-
         // Test REST endpoints: /api/catalog, /api/briefing, /api/orchestration/skill, /api/proactive/*, /api/workspace/switch
         let cat_rest: CatalogSnapshot = client
             .get(format!("{base_url}/api/catalog?refresh=true"))
@@ -2539,28 +2106,6 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Pineburst Orchestration Protocol"));
-
-        let snoozed: ProactiveStatus = client
-            .post(format!("{base_url}/api/proactive/snooze"))
-            .json(&json!({ "minutes": 15 }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(snoozed.snoozed_until.is_some());
-
-        let muted: ProactiveStatus = client
-            .post(format!("{base_url}/api/proactive/mute"))
-            .json(&json!({ "trigger_id": "hygiene_alert", "muted": true }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(muted.muted_triggers.contains(&ProactiveTriggerId::HygieneAlert));
 
         let switched: HubStateSnapshot = client
             .post(format!("{base_url}/api/workspace/switch"))
@@ -2636,7 +2181,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 25);
+        assert_eq!(tool_names.len(), 20);
         assert!(tool_names.contains(&"pine_open".to_string()));
         assert!(tool_names.contains(&"pine_orchestrate_run".to_string()));
         assert!(tool_names.contains(&"pine_orchestrate_status".to_string()));
@@ -2644,7 +2189,7 @@ mod tests {
         assert!(tool_names.contains(&"pine_race_dispatch".to_string()));
         assert!(tool_names.contains(&"pine_adversarial_verify".to_string()));
         assert!(tool_names.contains(&"pine_decision_card".to_string()));
-        assert!(tool_names.contains(&"pine_taste_compile".to_string()));
+        assert!(!tool_names.contains(&"pine_taste_compile".to_string()));
         assert!(!tool_names.contains(&"pine_catalog".to_string()));
         assert!(!tool_names.contains(&"pine_claim".to_string()));
         assert!(!tool_names.contains(&"pine_proactive_status".to_string()));
@@ -2667,10 +2212,9 @@ mod tests {
         assert_eq!(call_st, StatusCode::OK);
         let call_val = call_res.unwrap();
         assert_ne!(call_val["result"]["isError"], true);
-        let payload: Value = serde_json::from_str(
-            call_val["result"]["content"][0]["text"].as_str().unwrap(),
-        )
-        .unwrap();
+        let payload: Value =
+            serde_json::from_str(call_val["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(payload["status"], "disabled");
         assert_eq!(payload["module"], "librarian");
         assert_eq!(

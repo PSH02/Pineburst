@@ -1,39 +1,17 @@
 {
-  "presets": [
-    {
-      "id": "lever:rust-check",
-      "name": "Rust Check",
-      "description": "Run core Rust unit tests and checks",
-      "scope": "global",
-      "title": "Rust Verification Lever",
-      "kind": "lever",
-      "components": [
-        {
-          "type": "button",
-          "id": "run-tests",
-          "label": "Run Cargo Test",
-          "command": "cargo test --manifest-path src-tauri/Cargo.toml --lib"
-        },
-        {
-          "type": "button",
-          "id": "run-check",
-          "label": "Run Cargo Check",
-          "command": "cargo check --manifest-path src-tauri/Cargo.toml --all-targets"
-        }
-      ]
-    }
-  ],
   "lsp": {},
   "hooks": {
     "enabled": false,
-    "auto_follow": false,
     "destructive_patterns": []
   },
   "git": {
     "auto_branch": true,
     "branch_prefix": "pine/",
     "pr_automerge_label": false,
-    "base_branches": ["main", "master"]
+    "base_branches": [
+      "main",
+      "master"
+    ]
   },
   "worker_pool": {
     "enabled": true,
@@ -54,7 +32,12 @@
         "runner": {
           "type": "cli",
           "command": "codex",
-          "args": ["exec", "--cwd", "{{cwd}}", "{{prompt}}"]
+          "args": [
+            "exec",
+            "--cwd",
+            "{{cwd}}",
+            "{{prompt}}"
+          ]
         }
       },
       {
@@ -77,17 +60,21 @@
   "librarian": {
     "enabled": true,
     "worker_id": "librarian",
-    "doc_roots": ["docs", "README.md", "ARCHITECTURE.md"],
-    "ignore_patterns": [".git", "node_modules", "target", "dist", ".pineburst-worktrees"],
+    "doc_roots": [
+      "docs",
+      "README.md",
+      "ARCHITECTURE.md"
+    ],
+    "ignore_patterns": [
+      ".git",
+      "node_modules",
+      "target",
+      "dist",
+      ".pineburst-worktrees"
+    ],
     "default_brief_max_tokens": 2400,
     "always_include_excluded_candidates": true,
-    "auto_inject_worker_brief": true,
-    "tidy_rules": {
-      "max_moves_per_plan": 20,
-      "require_worktree": true,
-      "require_verify_pass": true,
-      "require_approval": true
-    }
+    "auto_inject_worker_brief": true
   },
   "research": {
     "root": "docs/research",
@@ -105,13 +92,12 @@
     "max_file_lines_on_growth": 500
   },
   "gatekeeper": {
-    "enabled": true,
-    "default_lease_ttl_sec": 300,
-    "soft_lock_warning": true,
-    "protected_paths": [".pineburst.json", "src-tauri/Cargo.toml", "package.json"],
-    "resource_limits": {
-      "build:cargo": { "max_concurrency": 1 }
-    }
+    "build_concurrency": 1,
+    "protected_paths": [
+      ".pineburst.json",
+      "package.json",
+      "src-tauri/Cargo.toml"
+    ]
   },
   "orchestration": {
     "enabled": true,
@@ -119,34 +105,32 @@
     "default_escalation_policy": "retry_then_escalate",
     "external_skill_path": null,
     "custom_rules": [],
-    "playbooks": {}
+    "playbooks": {},
+    "reset_worktree_on_retry": true,
+    "thrashing_failure_threshold": 3
   },
-  "proactive": {
-    "enabled": true,
-    "worker_id": "librarian",
-    "prompt_language": "en",
-    "focus_guard_sec": 45,
-    "max_per_hour": 3,
-    "topic_cooldown_min": 60,
-    "max_prompt_chars": 350,
-    "triggers": {
-      "thrashing": {
-        "enabled": true,
-        "failure_threshold": 3,
-        "window_min": 10
-      },
-      "post_milestone": {
-        "enabled": true,
-        "min_diff_lines": 40,
-        "idle_after_sec": 120
-      },
-      "hygiene_alert": {
-        "enabled": true
-      },
-      "welcome_back": {
-        "enabled": true,
-        "away_threshold_hours": 4
-      }
+  "levers": [
+    {
+      "id": "lever:rust-check",
+      "name": "Rust Check",
+      "description": "Run core Rust unit tests and checks",
+      "scope": "global",
+      "title": "Rust Verification Lever",
+      "kind": "lever",
+      "components": [
+        {
+          "type": "button",
+          "id": "run-tests",
+          "label": "Run Cargo Test",
+          "command": "cargo test --manifest-path src-tauri/Cargo.toml --lib"
+        },
+        {
+          "type": "button",
+          "id": "run-check",
+          "label": "Run Cargo Check",
+          "command": "cargo check --manifest-path src-tauri/Cargo.toml --all-targets"
+        }
+      ]
     }
-  }
+  ]
 }

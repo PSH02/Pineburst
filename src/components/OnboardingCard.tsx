@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   Bot,
@@ -14,19 +13,29 @@ import {
   Terminal,
   Upload,
 } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { useTranslation } from "../i18n";
 import { detectEnvironment, isTauri } from "../lib/api";
 import { hubActions } from "../store/useHubStore";
 import type {
-  BurstPreset,
-  DetectedCliAgent,
-  DetectedLocalServer,
   EnvironmentDetectResult,
   PineburstConfig,
   ProjectView,
+  VerificationLever,
   WorkerConfig,
-  WorkerTier,
 } from "../types/pineburst";
+import {
+  buildCliWorkerConfig,
+  buildLocalServerWorkerConfig,
+  isLikelyStandbyPath,
+} from "../utils/workerDefaults";
 import { PineappleMascot } from "./FruitIcons";
 
 export interface OnboardingCardProps {
@@ -36,82 +45,6 @@ export interface OnboardingCardProps {
   onUpdateConfig: (nextConfig: PineburstConfig) => Promise<unknown>;
   onSwitchWorkspace: (workspaceRoot: string) => Promise<unknown>;
   onOpenWorkerSettings?: () => void;
-}
-
-const CLI_DEFAULT_ARGS: Record<string, { args: string[]; tier: WorkerTier; fruit: string }> = {
-  claude: { args: ["-p", "{{prompt}}"], tier: "heavy", fruit: "pineapple" },
-  codex: { args: ["exec", "{{prompt}}"], tier: "standard", fruit: "orange" },
-  opencode: { args: ["run", "{{prompt}}"], tier: "standard", fruit: "lime" },
-  cursor: { args: ["--print", "{{prompt}}"], tier: "standard", fruit: "blueberry" },
-  aider: { args: ["--message", "{{prompt}}", "--yes-always"], tier: "fast", fruit: "grape" },
-};
-
-function isLikelyStandbyPath(path: string): boolean {
-  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
-  return (
-    normalized.endsWith("/.pineburst/standby") ||
-    normalized.endsWith("/pineburst-standby")
-  );
-}
-
-function normalizeOpenAiBaseUrl(endpoint: string): string {
-  const trimmed = endpoint.replace(/\/+$/, "");
-  return trimmed.endsWith("/v1") ? trimmed : `${trimmed}/v1`;
-}
-
-function buildCliWorkerConfig(
-  agent: DetectedCliAgent,
-  verifyCmd: string | null,
-): WorkerConfig {
-  const preset = CLI_DEFAULT_ARGS[agent.id] ?? {
-    args: ["{{prompt}}"],
-    tier: "standard" as WorkerTier,
-    fruit: "orange",
-  };
-  return {
-    id: agent.id,
-    display_name: agent.display_name,
-    role: `${agent.display_name} CLI Worker`,
-    fruit_icon: preset.fruit,
-    enabled: true,
-    auto_worktree: true,
-    tier: preset.tier,
-    verify_cmd: verifyCmd,
-    max_verify_retries: 1,
-    max_diff_lines: 400,
-    runner: {
-      type: "cli",
-      command: agent.command,
-      args: preset.args,
-      cwd: null,
-    },
-  };
-}
-
-function buildLocalServerWorkerConfig(
-  server: DetectedLocalServer,
-  model: string,
-  verifyCmd: string | null,
-): WorkerConfig {
-  return {
-    id: server.id,
-    display_name: `${server.display_name} (${model})`,
-    role: `Local LLM (${server.display_name})`,
-    fruit_icon: server.id === "ollama" ? "mango" : "kiwi",
-    enabled: true,
-    auto_worktree: false,
-    tier: "fast",
-    verify_cmd: verifyCmd,
-    max_verify_retries: 0,
-    max_diff_lines: 300,
-    runner: {
-      type: "openai_compatible",
-      base_url: normalizeOpenAiBaseUrl(server.endpoint),
-      model,
-      api_key_env: null,
-      system_prompt: null,
-    },
-  };
 }
 
 export function OnboardingCard({
@@ -243,9 +176,7 @@ export function OnboardingCard({
 
   const recentNonStandbyProjects = useMemo(
     () =>
-      projects.filter(
-        (p) => !p.hidden && !p.is_active && !isLikelyStandbyPath(p.root_path),
-      ),
+      projects.filter((p) => !p.is_active && !isLikelyStandbyPath(p.root_path)),
     [projects],
   );
 
@@ -273,9 +204,9 @@ export function OnboardingCard({
         }
       }
 
-      const presets: BurstPreset[] = [...(config.presets ?? [])];
-      if (verifyCmd && !presets.some((p) => p.id === "verify-gate")) {
-        presets.push({
+      const levers: VerificationLever[] = [...(config.levers ?? [])];
+      if (verifyCmd && !levers.some((p) => p.id === "verify-gate")) {
+        levers.push({
           id: "verify-gate",
           name: t("onboarding.defaultVerifyPresetName"),
           description:
@@ -299,7 +230,7 @@ export function OnboardingCard({
 
       const nextConfig: PineburstConfig = {
         ...config,
-        presets,
+        levers,
         worker_pool: {
           enabled: true,
           default_verify_cmd: verifyCmd,

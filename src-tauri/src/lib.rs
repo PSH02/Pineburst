@@ -2,19 +2,18 @@ pub mod ask;
 pub mod branch;
 pub mod cli_bridge;
 pub mod config;
+pub mod decision;
 pub mod gatekeeper;
 pub mod hub;
 pub mod librarian;
 pub mod mcp;
 pub mod models;
 pub mod orchestration;
-pub mod proactive;
-pub mod reviews;
+pub mod retry;
 pub mod setup;
 pub mod state;
 pub mod stdio_proxy;
 pub mod stream;
-pub mod taste_compiler;
 pub mod updater;
 pub mod watcher;
 pub mod worker_pool;
@@ -28,17 +27,15 @@ use chrono::Utc;
 use tauri::{Emitter, Manager};
 
 use crate::models::{
-    AgentSession, AgentStatus, AskRequest, BoardMessage, BoardPostRequest,
-    BranchGraph, BriefingPackage, BurstWidget, CatalogSnapshot, CodeLocation,
-    DispatchWorkerRequest, DispatchWorkerResponse, FilePayload, HubEvent, HubStateSnapshot,
-    PineburstConfig, ProactiveStatus, ProactiveTriggerId,
-    ProjectRegistrySnapshot, QaEntry, RerunVerifyRequest, ResearchDoc, ResourceLease,
-    RunCommandRequest, RunLeverRequest, RunLeverResponse, StreamRun, TidyPlan, TrajectoryEvent,
-    WorkerConfig, WorkerJob, WorkerPoolSnapshot, WorkerStatus, WorkerTestResult, WorkerView,
-    WorktreeAvailability, WorktreeDiscardRequest, WorktreeLandRequest, WorktreeLandResponse,
-    WorktreeLandStatus, WorktreePreflightRequest, WorktreePreflightResponse,
+    AgentSession, AgentStatus, AskRequest, BoardMessage, BoardPostRequest, BranchGraph,
+    BriefingPackage, CatalogSnapshot, CodeLocation, DispatchWorkerRequest, DispatchWorkerResponse,
+    FilePayload, HubEvent, HubStateSnapshot, PineburstConfig, ProjectRegistrySnapshot, QaEntry,
+    RerunVerifyRequest, ResearchDoc, RunCommandRequest, RunLeverRequest, RunLeverResponse,
+    StreamRun, TrajectoryEvent, WorkerConfig, WorkerJob, WorkerPoolSnapshot, WorkerStatus,
+    WorkerTestResult, WorkerView, WorktreeAvailability, WorktreeDiscardRequest,
+    WorktreeLandRequest, WorktreeLandResponse, WorktreeLandStatus, WorktreePreflightRequest,
+    WorktreePreflightResponse,
 };
-use crate::models::{CreateReviewRequest, ResolveReviewRequest, ReviewItem, ReviewQuery};
 use crate::state::HubState;
 
 const PULSE_IDLE_TIMEOUT_SECS: i64 = 15;
@@ -114,15 +111,7 @@ fn open_location(
         .unwrap_or_else(|| "local".to_string());
     let start = start_line.max(1);
     let end = end_line.max(start);
-    state.record_open(
-        &aid,
-        path,
-        start,
-        end,
-        title,
-        note,
-        focus.unwrap_or(true),
-    )
+    state.record_open(&aid, path, start, end, title, note, focus.unwrap_or(true))
 }
 
 #[tauri::command]
@@ -175,7 +164,12 @@ async fn expand_semantic_node(
     state: tauri::State<'_, Arc<HubState>>,
     req: branch::semantic::SemanticExpandRequest,
 ) -> Result<BranchGraph, String> {
-    let cfg = state.config.read().expect("config lock poisoned").semantic_graph.clone();
+    let cfg = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .semantic_graph
+        .clone();
     branch::semantic::ensure_enabled(&cfg)?;
     branch::semantic::expand_semantic_node(state.inner().clone(), req).await
 }
@@ -185,7 +179,12 @@ async fn save_semantic_labels(
     state: tauri::State<'_, Arc<HubState>>,
     req: branch::semantic::SaveLabelsRequest,
 ) -> Result<branch::semantic::SaveLabelsResult, String> {
-    let cfg = state.config.read().expect("config lock poisoned").semantic_graph.clone();
+    let cfg = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .semantic_graph
+        .clone();
     branch::semantic::ensure_enabled(&cfg)?;
     branch::semantic::save_external_labels(state.inner(), req)
 }
@@ -220,31 +219,6 @@ fn clear_burst_widget(state: tauri::State<'_, Arc<HubState>>, widget_id: String)
 }
 
 #[tauri::command]
-fn save_burst_preset(
-    state: tauri::State<'_, Arc<HubState>>,
-    widget: BurstWidget,
-    name: Option<String>,
-) -> Result<PineburstConfig, String> {
-    config::save_preset(&state, widget, name)
-}
-
-#[tauri::command]
-fn apply_burst_preset(
-    state: tauri::State<'_, Arc<HubState>>,
-    preset_id: String,
-) -> Result<BurstWidget, String> {
-    config::apply_preset(&state, &preset_id)
-}
-
-#[tauri::command]
-fn delete_burst_preset(
-    state: tauri::State<'_, Arc<HubState>>,
-    preset_id: String,
-) -> Result<PineburstConfig, String> {
-    config::delete_preset(&state, &preset_id)
-}
-
-#[tauri::command]
 fn update_config(
     state: tauri::State<'_, Arc<HubState>>,
     config: PineburstConfig,
@@ -264,11 +238,7 @@ fn get_board_messages(
     mention_only: Option<bool>,
     agent_id: Option<String>,
 ) -> Vec<BoardMessage> {
-    state.read_board_messages(
-        agent_id.as_deref(),
-        since_id,
-        mention_only.unwrap_or(false),
-    )
+    state.read_board_messages(agent_id.as_deref(), since_id, mention_only.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -427,29 +397,11 @@ async fn switch_project(
             .expect("project_registry lock poisoned");
         reg.projects
             .iter()
-            .find(|p| p.id == project_id && !p.hidden)
+            .find(|p| p.id == project_id)
             .map(|p| p.root_path.clone())
     }
     .ok_or_else(|| format!("project not found: {project_id}"))?;
     hub::hot_swap_workspace(state.inner().clone(), PathBuf::from(root_path)).await
-}
-
-#[tauri::command]
-fn pin_project(
-    state: tauri::State<'_, Arc<HubState>>,
-    id: String,
-    pinned: bool,
-) -> Result<ProjectRegistrySnapshot, String> {
-    state.pin_project(&id, pinned)
-}
-
-#[tauri::command]
-fn hide_project(
-    state: tauri::State<'_, Arc<HubState>>,
-    id: String,
-    hidden: bool,
-) -> Result<ProjectRegistrySnapshot, String> {
-    state.hide_project(&id, hidden)
 }
 
 #[tauri::command]
@@ -504,46 +456,14 @@ async fn list_research(
 }
 
 #[tauri::command]
-fn list_leases(state: tauri::State<'_, Arc<HubState>>) -> Vec<ResourceLease> {
-    gatekeeper::list_resources(&state)
-}
-
-#[tauri::command]
-fn release_lease(state: tauri::State<'_, Arc<HubState>>, lease_id: String) -> bool {
-    gatekeeper::release_resource(&state, Some(&lease_id), None, None) > 0
-}
-
-#[tauri::command]
-fn approve_tidy_plan(
+async fn save_research(
     state: tauri::State<'_, Arc<HubState>>,
-    plan_id: String,
-    approved: bool,
-) -> Result<TidyPlan, String> {
-    librarian::approve_tidy_plan(&state, &plan_id, approved)
-}
-
-#[tauri::command]
-fn get_proactive_status(state: tauri::State<'_, Arc<HubState>>) -> ProactiveStatus {
-    proactive::status(&state)
-}
-
-#[tauri::command]
-fn toggle_proactive(state: tauri::State<'_, Arc<HubState>>, enabled: bool) -> ProactiveStatus {
-    proactive::toggle_proactive(&state, enabled)
-}
-
-#[tauri::command]
-fn snooze_proactive(state: tauri::State<'_, Arc<HubState>>, minutes: u64) -> ProactiveStatus {
-    proactive::snooze_proactive(&state, minutes)
-}
-
-#[tauri::command]
-fn mute_proactive_trigger(
-    state: tauri::State<'_, Arc<HubState>>,
-    trigger_id: ProactiveTriggerId,
-    muted: bool,
-) -> ProactiveStatus {
-    proactive::mute_trigger(&state, trigger_id, muted)
+    request: librarian::SaveResearchRequest,
+) -> Result<ResearchDoc, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || librarian::save_research_doc(&st, request))
+        .await
+        .map_err(|e| format!("save research task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -554,42 +474,6 @@ fn get_orchestration_skill(state: tauri::State<'_, Arc<HubState>>) -> serde_json
         "source": source,
         "playbook": playbook,
     })
-}
-
-#[tauri::command]
-fn list_reviews(
-    state: tauri::State<'_, Arc<HubState>>,
-    query: ReviewQuery,
-) -> Result<Vec<ReviewItem>, String> {
-    reviews::list(&state, query)
-}
-
-#[tauri::command]
-fn create_review(
-    state: tauri::State<'_, Arc<HubState>>,
-    request: CreateReviewRequest,
-) -> Result<ReviewItem, String> {
-    reviews::create(&state, request)
-}
-
-#[tauri::command]
-fn resolve_review(
-    state: tauri::State<'_, Arc<HubState>>,
-    id: String,
-    request: ResolveReviewRequest,
-) -> Result<ReviewItem, String> {
-    reviews::resolve(
-        &state,
-        &[id],
-        request.resolved_by.as_deref().unwrap_or("user"),
-        request.resolution_note.as_deref(),
-    )
-    .map(|mut items| items.remove(0))
-}
-
-#[tauri::command]
-fn delete_review(state: tauri::State<'_, Arc<HubState>>, id: String) -> Result<bool, String> {
-    reviews::delete(&state, &id)
 }
 
 #[tauri::command]
@@ -634,7 +518,7 @@ fn get_decision_card(
     state: tauri::State<'_, Arc<HubState>>,
     req: crate::models::DecisionCardRequest,
 ) -> Result<crate::models::DecisionSummary, String> {
-    reviews::build_decision_summary(&state, &req)
+    decision::build_decision_summary(&state, &req)
 }
 
 #[tauri::command]
@@ -649,7 +533,8 @@ fn get_orchestration_run(
     state: tauri::State<'_, Arc<HubState>>,
     run_id: String,
 ) -> Result<crate::models::OrchestrationRun, String> {
-    orchestration::get_run(&state, &run_id).ok_or_else(|| format!("unknown orchestration run: {run_id}"))
+    orchestration::get_run(&state, &run_id)
+        .ok_or_else(|| format!("unknown orchestration run: {run_id}"))
 }
 
 #[tauri::command]
@@ -704,64 +589,6 @@ async fn run_adversarial_verify(
     worker_pool::run_adversarial_gate(state.inner().clone(), req).await
 }
 
-#[tauri::command]
-fn list_taste_rules(state: tauri::State<'_, Arc<HubState>>) -> Vec<crate::models::TasteRule> {
-    state.list_taste_rules()
-}
-
-#[tauri::command]
-fn compile_taste_rules(
-    state: tauri::State<'_, Arc<HubState>>,
-    min_occurrences: Option<u32>,
-) -> Result<crate::models::TasteCompileReport, String> {
-    taste_compiler::compile_taste_rules(&state, min_occurrences)
-}
-
-#[tauri::command]
-fn decide_taste_rule(
-    state: tauri::State<'_, Arc<HubState>>,
-    id: String,
-    req: crate::models::TasteRuleDecisionRequest,
-) -> Result<crate::models::TasteRule, String> {
-    taste_compiler::decide_taste_rule(&state, &id, req)
-}
-
-#[tauri::command]
-fn record_taste_signal(
-    state: tauri::State<'_, Arc<HubState>>,
-    req: crate::models::RecordTasteSignalRequest,
-) -> Result<crate::models::TasteSignal, String> {
-    taste_compiler::record_signal(&state, req)
-}
-
-#[tauri::command]
-fn list_speculative_inbox(
-    state: tauri::State<'_, Arc<HubState>>,
-) -> Vec<crate::models::SpeculativeItem> {
-    state.list_speculative_inbox()
-}
-
-#[tauri::command]
-async fn trigger_speculative(
-    state: tauri::State<'_, Arc<HubState>>,
-    req: crate::models::TriggerSpeculativeRequest,
-) -> Result<Option<crate::models::SpeculativeItem>, String> {
-    proactive::trigger_speculative_execution(state.inner().clone(), req).await
-}
-
-#[tauri::command]
-fn discard_speculative_item(
-    state: tauri::State<'_, Arc<HubState>>,
-    id: String,
-) -> Result<bool, String> {
-    proactive::discard_speculative_item(&state, &id)
-}
-
-#[tauri::command]
-fn get_cost_savings(state: tauri::State<'_, Arc<HubState>>) -> crate::models::CostSavingsReport {
-    state.cost_savings_report()
-}
-
 fn maybe_post_agent_activity_summary(
     state: &HubState,
     session: &AgentSession,
@@ -799,11 +626,7 @@ fn maybe_post_agent_activity_summary(
     }
     let top3: Vec<&str> = edited_files.iter().take(3).map(String::as_str).collect();
     let extra = edited_files.len().saturating_sub(top3.len());
-    let mut summary = format!(
-        "Edited {} file(s): {}",
-        edited_files.len(),
-        top3.join(", ")
-    );
+    let mut summary = format!("Edited {} file(s): {}", edited_files.len(), top3.join(", "));
     if extra > 0 {
         summary.push_str(&format!(" (+{extra} more)"));
     }
@@ -845,9 +668,6 @@ pub async fn pulse_idle_decay_loop(state: Arc<HubState>) {
             }
             state.emit(HubEvent::AgentUpdated(session));
         }
-
-        let _ = gatekeeper::reap_expired_leases(&state);
-        let _ = proactive::check_post_milestone_on_idle(state.clone()).await;
     }
 }
 
@@ -858,11 +678,6 @@ pub async fn run_headless(workspace_root: PathBuf, port: u16) -> Result<(), Stri
 
     watcher::spawn_watcher(hub_state.clone());
     tokio::spawn(pulse_idle_decay_loop(hub_state.clone()));
-
-    let wb_state = hub_state.clone();
-    tokio::spawn(async move {
-        let _ = proactive::check_welcome_back(wb_state).await;
-    });
 
     hub::start_hub_server(hub_state, port).await
 }
@@ -892,11 +707,6 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             watcher::spawn_watcher(hub_state.clone());
             tauri::async_runtime::spawn(pulse_idle_decay_loop(hub_state.clone()));
 
-            let wb_state = hub_state.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = proactive::check_welcome_back(wb_state).await;
-            });
-
             let app_handle = app.handle().clone();
             let mut rx = hub_state.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -923,16 +733,9 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             run_lever,
             cancel_stream,
             clear_burst_widget,
-            save_burst_preset,
-            apply_burst_preset,
-            delete_burst_preset,
             update_config,
             get_hooks_config,
             get_board_messages,
-            list_reviews,
-            create_review,
-            resolve_review,
-            delete_review,
             post_board_message,
             get_trajectory,
             list_workers,
@@ -955,18 +758,10 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             switch_workspace,
             list_projects,
             switch_project,
-            pin_project,
-            hide_project,
             get_catalog,
             get_briefing,
             list_research,
-            list_leases,
-            release_lease,
-            approve_tidy_plan,
-            get_proactive_status,
-            toggle_proactive,
-            snooze_proactive,
-            mute_proactive_trigger,
+            save_research,
             get_orchestration_skill,
             get_update_status,
             check_for_updates,
@@ -983,14 +778,6 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             dispatch_race,
             select_race_winner,
             run_adversarial_verify,
-            list_taste_rules,
-            compile_taste_rules,
-            decide_taste_rule,
-            record_taste_signal,
-            list_speculative_inbox,
-            trigger_speculative,
-            discard_speculative_item,
-            get_cost_savings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pineburst Tauri application");

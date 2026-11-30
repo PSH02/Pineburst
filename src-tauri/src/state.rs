@@ -3,19 +3,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use dashmap::DashMap;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::models::{
     AgentSession, AgentStatus, BoardMessage, BranchGraph, BurstWidget, BurstWidgetKind,
-    CatalogSnapshot, CodeLocation, CostSavingsReport, HubEvent, HubStateSnapshot, InlineNote,
-    LineDiff, PineburstConfig, ProactiveRuntimeState, ProactiveStatus, ProjectAgentBadge,
-    ProjectEntry, ProjectRegistry, ProjectRegistrySnapshot, ProjectView, PulseAction, PulseCursor,
-    PulseRequest, QaEntry, RaceSession, ResourceLease, SpeculativeItem, StreamChunk, StreamRun,
-    StreamStatus, TasteRule, TidyPlan, TrajectoryEvent, TrajectoryKind, WorkerJob, WorkerJobStatus,
-    WorkerPoolSnapshot, WorkerStatus, WorkerView,
+    CatalogSnapshot, CodeLocation, HubEvent, HubStateSnapshot, InlineNote, LineDiff,
+    PineburstConfig, ProjectEntry, ProjectRegistry, ProjectRegistrySnapshot, ProjectView,
+    PulseAction, PulseCursor, PulseRequest, QaEntry, RaceSession, StreamChunk, StreamRun,
+    StreamStatus, TrajectoryEvent, TrajectoryKind, WorkerJob, WorkerJobStatus, WorkerPoolSnapshot,
+    WorkerStatus, WorkerView,
 };
 
 const AGENT_PALETTE: &[&str] = &[
@@ -95,7 +94,10 @@ fn load_and_reconcile_persisted(root: &Path) -> (Vec<BoardMessage>, u64, Vec<Wor
 
     let mut jobs_dirty = false;
     for job in &mut jobs {
-        if matches!(job.status, WorkerJobStatus::Running | WorkerJobStatus::Verifying) {
+        if matches!(
+            job.status,
+            WorkerJobStatus::Running | WorkerJobStatus::Verifying
+        ) {
             job.status = WorkerJobStatus::Failed;
             job.error = Some("Interrupted by Hub restart".to_string());
             if job.finished_at.is_none() {
@@ -138,6 +140,9 @@ fn load_and_reconcile_persisted(root: &Path) -> (Vec<BoardMessage>, u64, Vec<Wor
 }
 
 pub struct HubState {
+    pub build_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    pub retry_bases: DashMap<PathBuf, String>,
+    pub breaker_cooldowns: DashMap<String, chrono::DateTime<Utc>>,
     pub workspace_root: RwLock<PathBuf>,
     pub hub_port: RwLock<u16>,
     pub agents: DashMap<String, AgentSession>,
@@ -160,7 +165,6 @@ pub struct HubState {
     pub board_seq: AtomicU64,
     pub board_read_cursors: DashMap<String, u64>,
     pub(crate) board_auto_dedupe: DashMap<String, chrono::DateTime<Utc>>,
-    pub(crate) reviews: RwLock<Result<Vec<crate::models::ReviewItem>, String>>,
     pub trajectory: RwLock<Vec<TrajectoryEvent>>,
     pub trajectory_seq: AtomicU64,
     pub workers: DashMap<String, WorkerView>,
@@ -168,18 +172,11 @@ pub struct HubState {
     pub worker_pool_enabled: RwLock<bool>,
     pub qa_history: RwLock<Vec<QaEntry>>,
     pub catalog: RwLock<Option<CatalogSnapshot>>,
-    pub tidy_plans: DashMap<String, TidyPlan>,
-    pub leases: DashMap<String, ResourceLease>,
-    pub(crate) lease_claims: std::sync::Mutex<()>,
-    pub proactive_runtime: RwLock<ProactiveRuntimeState>,
     pub active_playbook: RwLock<Option<String>>,
     pub project_registry: RwLock<ProjectRegistry>,
     pub races: DashMap<String, RaceSession>,
     pub orchestration_runs: DashMap<String, crate::models::OrchestrationRun>,
     pub orchestration_cancelled: DashMap<String, ()>,
-    pub taste_rules: RwLock<Vec<TasteRule>>,
-    pub speculative_inbox: DashMap<String, SpeculativeItem>,
-    pub cost_savings: RwLock<CostSavingsReport>,
     pub config: RwLock<PineburstConfig>,
     pub events_tx: broadcast::Sender<HubEvent>,
 }
@@ -237,14 +234,13 @@ impl HubState {
             workers.insert(w.id.clone(), view);
         }
         let widgets = DashMap::new();
-        for preset in &config.presets {
+        for preset in &config.levers {
             if preset.kind == BurstWidgetKind::Lever {
                 let widget = crate::config::lever_widget_from_preset(preset);
                 widgets.insert(widget.widget_id.clone(), widget);
             }
         }
         let qa_history = crate::ask::load_qa_history(&workspace_root);
-        let reviews = crate::reviews::load(&workspace_root);
         let (persisted_board, persisted_board_seq, persisted_jobs) =
             load_and_reconcile_persisted(&workspace_root);
         let worker_jobs = DashMap::new();
@@ -265,10 +261,8 @@ impl HubState {
                     .iter_mut()
                     .find(|p| p.root_path == norm_str)
                 {
-                    if !existing.hidden {
-                        existing.last_active_at = now;
-                        project_registry.active_project_id = Some(existing.id.clone());
-                    }
+                    existing.last_active_at = now;
+                    project_registry.active_project_id = Some(existing.id.clone());
                 } else {
                     let name = norm_root
                         .file_name()
@@ -280,8 +274,7 @@ impl HubState {
                         id: Uuid::new_v4().to_string(),
                         name,
                         root_path: norm_str,
-                        pinned: false,
-                        hidden: false,
+
                         last_active_at: now,
                     };
                     project_registry.active_project_id = Some(entry.id.clone());
@@ -290,11 +283,12 @@ impl HubState {
                 let _ = crate::config::save_project_registry(&project_registry);
             }
         }
-        let taste_rules = crate::taste_compiler::load_all_rules(&workspace_root, &config);
-        let mut cost_savings = CostSavingsReport::default();
-        cost_savings.daily_speculative_budget_usd = config.speculative.daily_budget_usd.max(0.0);
-        cost_savings.remaining_speculative_budget_usd = cost_savings.daily_speculative_budget_usd;
         Self {
+            build_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                config.gatekeeper.build_concurrency.max(1) as usize,
+            )),
+            retry_bases: DashMap::new(),
+            breaker_cooldowns: DashMap::new(),
             workspace_root: RwLock::new(workspace_root),
             hub_port: RwLock::new(hub_port),
             agents: DashMap::new(),
@@ -323,20 +317,12 @@ impl HubState {
             worker_jobs,
             worker_pool_enabled: RwLock::new(pool_enabled),
             qa_history: RwLock::new(qa_history),
-            reviews: RwLock::new(reviews),
             catalog: RwLock::new(None),
-            tidy_plans: DashMap::new(),
-            leases: DashMap::new(),
-            lease_claims: std::sync::Mutex::new(()),
-            proactive_runtime: RwLock::new(ProactiveRuntimeState::default()),
             active_playbook: RwLock::new(None),
             project_registry: RwLock::new(project_registry),
             races: DashMap::new(),
             orchestration_runs: DashMap::new(),
             orchestration_cancelled: DashMap::new(),
-            taste_rules: RwLock::new(taste_rules),
-            speculative_inbox: DashMap::new(),
-            cost_savings: RwLock::new(cost_savings),
             config: RwLock::new(config),
             events_tx,
         }
@@ -397,9 +383,7 @@ impl HubState {
         } else {
             root.join(candidate)
         };
-        let clean = resolved
-            .canonicalize()
-            .unwrap_or_else(|_| resolved.clone());
+        let clean = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
         let clean_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         if let Ok(rel) = clean.strip_prefix(&clean_root) {
             rel.to_string_lossy().replace('\\', "/")
@@ -436,12 +420,7 @@ impl HubState {
                 if let Some(ref wt) = agent.worktree_path {
                     let root = PathBuf::from(wt);
                     let norm = self.normalize_path_for_root(&root, raw_path);
-                    return (
-                        root,
-                        norm,
-                        Some(wt.clone()),
-                        agent.branch_name.clone(),
-                    );
+                    return (root, norm, Some(wt.clone()), agent.branch_name.clone());
                 }
                 if let Some(ref cwd) = agent.cwd {
                     let info = crate::worktree::detect_worktree(Path::new(cwd));
@@ -482,37 +461,39 @@ impl HubState {
             }
         }
 
-        let norm_root: PathBuf = if let Some(Some(wt)) =
-            wt_from_cwd.as_ref().map(|i| i.worktree_path.as_ref())
-        {
-            PathBuf::from(wt)
-        } else if let Some(existing) = self.agents.get(&id) {
-            existing
-                .worktree_path
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| self.workspace_root())
-        } else {
-            self.workspace_root()
-        };
+        let norm_root: PathBuf =
+            if let Some(Some(wt)) = wt_from_cwd.as_ref().map(|i| i.worktree_path.as_ref()) {
+                PathBuf::from(wt)
+            } else if let Some(existing) = self.agents.get(&id) {
+                existing
+                    .worktree_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.workspace_root())
+            } else {
+                self.workspace_root()
+            };
 
         let normalized_file = active_file.map(|f| self.normalize_path_for_root(&norm_root, &f));
         let session = {
-            let mut entry = self.agents.entry(id.clone()).or_insert_with(|| AgentSession {
-                id: id.clone(),
-                name: name.clone().unwrap_or_else(|| id.clone()),
-                color: Self::color_for_agent(&id),
-                avatar: Self::avatar_for_agent(&id),
-                cwd: cwd.clone(),
-                client_name: client_name.clone(),
-                status,
-                last_seen: now,
-                active_file: normalized_file.clone(),
-                active_line,
-                branch_name: wt_from_cwd.as_ref().and_then(|i| i.branch_name.clone()),
-                worktree_path: wt_from_cwd.as_ref().and_then(|i| i.worktree_path.clone()),
-                is_worktree: wt_from_cwd.as_ref().is_some_and(|i| i.is_worktree),
-            });
+            let mut entry = self
+                .agents
+                .entry(id.clone())
+                .or_insert_with(|| AgentSession {
+                    id: id.clone(),
+                    name: name.clone().unwrap_or_else(|| id.clone()),
+                    color: Self::color_for_agent(&id),
+                    avatar: Self::avatar_for_agent(&id),
+                    cwd: cwd.clone(),
+                    client_name: client_name.clone(),
+                    status,
+                    last_seen: now,
+                    active_file: normalized_file.clone(),
+                    active_line,
+                    branch_name: wt_from_cwd.as_ref().and_then(|i| i.branch_name.clone()),
+                    worktree_path: wt_from_cwd.as_ref().and_then(|i| i.worktree_path.clone()),
+                    is_worktree: wt_from_cwd.as_ref().is_some_and(|i| i.is_worktree),
+                });
             if entry.avatar.is_empty() {
                 entry.avatar = Self::avatar_for_agent(&id);
             }
@@ -546,8 +527,16 @@ impl HubState {
         session
     }
 
-    fn find_overlapping_symbol(&self, norm_path: &str, start_line: u32, end_line: u32) -> Option<String> {
-        let guard = self.active_branch.read().expect("active_branch lock poisoned");
+    fn find_overlapping_symbol(
+        &self,
+        norm_path: &str,
+        start_line: u32,
+        end_line: u32,
+    ) -> Option<String> {
+        let guard = self
+            .active_branch
+            .read()
+            .expect("active_branch lock poisoned");
         let graph = guard.as_ref()?;
         graph
             .nodes
@@ -744,7 +733,10 @@ impl HubState {
                     worktree_path: worktree_path.clone(),
                     branch_name: branch_name.clone(),
                 };
-                self.notes.entry(norm_path.clone()).or_default().push(inline);
+                self.notes
+                    .entry(norm_path.clone())
+                    .or_default()
+                    .push(inline);
             }
         }
 
@@ -906,54 +898,54 @@ impl HubState {
             from_agent.trim()
         };
 
-        let (resolved_id, resolved_name, resolved_color, resolved_avatar) =
-            if sender_id == "system" {
-                (
-                    "system".to_string(),
-                    Some("System".to_string()),
-                    Some("#FBBF24".to_string()),
-                    None,
-                )
-            } else if sender_id.eq_ignore_ascii_case("user") {
-                (
-                    "user".to_string(),
-                    Some("User".to_string()),
-                    Some("#94A3B8".to_string()),
-                    None,
-                )
-            } else if let Some(worker) = self
-                .workers
+        let (resolved_id, resolved_name, resolved_color, resolved_avatar) = if sender_id == "system"
+        {
+            (
+                "system".to_string(),
+                Some("System".to_string()),
+                Some("#FBBF24".to_string()),
+                None,
+            )
+        } else if sender_id.eq_ignore_ascii_case("user") {
+            (
+                "user".to_string(),
+                Some("User".to_string()),
+                Some("#94A3B8".to_string()),
+                None,
+            )
+        } else if let Some(worker) = self
+            .workers
+            .get(sender_id)
+            .filter(|_| !self.agents.contains_key(sender_id))
+        {
+            (
+                worker.id.clone(),
+                Some(worker.display_name.clone()),
+                Some(worker.color.clone()),
+                Some(worker.avatar.clone()),
+            )
+        } else {
+            let existing_status = self
+                .agents
                 .get(sender_id)
-                .filter(|_| !self.agents.contains_key(sender_id))
-            {
-                (
-                    worker.id.clone(),
-                    Some(worker.display_name.clone()),
-                    Some(worker.color.clone()),
-                    Some(worker.avatar.clone()),
-                )
-            } else {
-                let existing_status = self
-                    .agents
-                    .get(sender_id)
-                    .map(|a| a.status)
-                    .unwrap_or(AgentStatus::Idle);
-                let agent = self.upsert_agent(
-                    sender_id.to_string(),
-                    None,
-                    None,
-                    None,
-                    existing_status,
-                    None,
-                    None,
-                );
-                (
-                    agent.id,
-                    Some(agent.name),
-                    Some(agent.color),
-                    Some(agent.avatar),
-                )
-            };
+                .map(|a| a.status)
+                .unwrap_or(AgentStatus::Idle);
+            let agent = self.upsert_agent(
+                sender_id.to_string(),
+                None,
+                None,
+                None,
+                existing_status,
+                None,
+                None,
+            );
+            (
+                agent.id,
+                Some(agent.name),
+                Some(agent.color),
+                Some(agent.avatar),
+            )
+        };
 
         let clean_to = to_agent
             .map(|s| s.trim().to_string())
@@ -963,8 +955,7 @@ impl HubState {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(|raw| {
-                let (_, norm, _, _) =
-                    self.resolve_path_for_agent(Some(&resolved_id), None, &raw);
+                let (_, norm, _, _) = self.resolve_path_for_agent(Some(&resolved_id), None, &raw);
                 norm
             });
 
@@ -1022,11 +1013,7 @@ impl HubState {
 
     pub fn save_worker_jobs(&self) {
         let root = self.workspace_root();
-        let jobs: Vec<WorkerJob> = self
-            .worker_jobs
-            .iter()
-            .map(|e| e.value().clone())
-            .collect();
+        let jobs: Vec<WorkerJob> = self.worker_jobs.iter().map(|e| e.value().clone()).collect();
         save_worker_jobs_to_root(&root, &jobs);
     }
 
@@ -1097,9 +1084,10 @@ impl HubState {
             .filter(|msg| !msg.from_agent.eq_ignore_ascii_case(key))
             .filter(|msg| msg.from_agent != "system")
             .filter(|msg| {
-                let to_matches = msg.to_agent.as_deref().is_some_and(|t| {
-                    t.eq_ignore_ascii_case(key) || t.eq_ignore_ascii_case("all")
-                });
+                let to_matches = msg
+                    .to_agent
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(key) || t.eq_ignore_ascii_case("all"));
                 let content_matches =
                     contains_mention(&msg.content, key) || contains_mention(&msg.content, "all");
                 to_matches || content_matches
@@ -1254,15 +1242,10 @@ impl HubState {
     }
 
     pub fn snapshot(&self) -> HubStateSnapshot {
-        let mut agents: Vec<AgentSession> =
-            self.agents.iter().map(|e| e.value().clone()).collect();
+        let mut agents: Vec<AgentSession> = self.agents.iter().map(|e| e.value().clone()).collect();
         agents.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
 
-        let history = self
-            .history
-            .read()
-            .expect("history lock poisoned")
-            .clone();
+        let history = self.history.read().expect("history lock poisoned").clone();
         let active_location = self
             .active_location
             .read()
@@ -1301,8 +1284,7 @@ impl HubState {
             self.widgets.iter().map(|e| e.value().clone()).collect();
         widgets.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
-        let mut streams: Vec<StreamRun> =
-            self.streams.iter().map(|e| e.value().clone()).collect();
+        let mut streams: Vec<StreamRun> = self.streams.iter().map(|e| e.value().clone()).collect();
         streams.sort_by(|a, b| b.started_at.cmp(&a.started_at));
 
         let board = self.board.read().expect("board lock poisoned").clone();
@@ -1319,15 +1301,6 @@ impl HubState {
             .read()
             .expect("qa_history lock poisoned")
             .clone();
-        let now = Utc::now();
-        let mut leases: Vec<ResourceLease> = self
-            .leases
-            .iter()
-            .map(|e| e.value().clone())
-            .filter(|l| l.expires_at > now)
-            .collect();
-        leases.sort_by(|a, b| b.acquired_at.cmp(&a.acquired_at));
-        let proactive_status = Some(self.proactive_status());
         let active_playbook = self
             .active_playbook
             .read()
@@ -1336,9 +1309,6 @@ impl HubState {
         let project_registry = self.project_registry_snapshot();
         let races = self.list_races();
         let orchestration_runs = crate::orchestration::list_runs(self);
-        let taste_rules = self.list_taste_rules();
-        let speculative_inbox = self.list_speculative_inbox();
-        let cost_savings = self.cost_savings_report();
 
         HubStateSnapshot {
             workspace_root: self.workspace_root().to_string_lossy().to_string(),
@@ -1354,25 +1324,13 @@ impl HubState {
             widgets,
             streams,
             board,
-            reviews: self
-                .reviews
-                .read()
-                .unwrap()
-                .as_ref()
-                .cloned()
-                .unwrap_or_default(),
             trajectory,
             worker_pool,
             qa_history,
-            leases,
-            proactive_status,
             active_playbook,
             project_registry,
             races,
             orchestration_runs,
-            taste_rules,
-            speculative_inbox,
-            cost_savings,
             config,
         }
     }
@@ -1391,145 +1349,6 @@ impl HubState {
 
     pub fn get_race(&self, race_id: &str) -> Option<RaceSession> {
         self.races.get(race_id).map(|e| e.value().clone())
-    }
-
-    pub fn list_taste_rules(&self) -> Vec<TasteRule> {
-        self.taste_rules
-            .read()
-            .expect("taste_rules lock poisoned")
-            .clone()
-    }
-
-    pub fn set_taste_rules(&self, rules: Vec<TasteRule>) {
-        *self.taste_rules.write().expect("taste_rules lock poisoned") = rules.clone();
-        self.emit(HubEvent::TasteRulesUpdated(rules));
-    }
-
-    pub fn upsert_speculative_item(&self, item: SpeculativeItem) {
-        self.speculative_inbox.insert(item.id.clone(), item);
-        self.emit(HubEvent::SpeculativeInboxUpdated(
-            self.list_speculative_inbox(),
-        ));
-    }
-
-    pub fn remove_speculative_item(&self, id: &str) -> Option<SpeculativeItem> {
-        let removed = self.speculative_inbox.remove(id).map(|(_, v)| v);
-        if removed.is_some() {
-            self.emit(HubEvent::SpeculativeInboxUpdated(
-                self.list_speculative_inbox(),
-            ));
-        }
-        removed
-    }
-
-    pub fn list_speculative_inbox(&self) -> Vec<SpeculativeItem> {
-        let mut items: Vec<SpeculativeItem> = self
-            .speculative_inbox
-            .iter()
-            .map(|e| e.value().clone())
-            .collect();
-        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        items.truncate(50);
-        items
-    }
-
-    pub fn cost_savings_report(&self) -> CostSavingsReport {
-        let cap = self
-            .config
-            .read()
-            .expect("config lock poisoned")
-            .speculative
-            .daily_budget_usd
-            .max(0.0);
-        let mut report = self
-            .cost_savings
-            .read()
-            .expect("cost_savings lock poisoned")
-            .clone();
-        report.daily_speculative_budget_usd = cap;
-        report.remaining_speculative_budget_usd =
-            (cap - report.daily_speculative_spent_usd).max(0.0);
-        report
-    }
-
-    pub fn record_cost_routing_saving(
-        &self,
-        downgraded_retry: bool,
-        saved_usd: f64,
-        saved_hours: f64,
-    ) -> CostSavingsReport {
-        let cap = self
-            .config
-            .read()
-            .expect("config lock poisoned")
-            .speculative
-            .daily_budget_usd
-            .max(0.0);
-        let report = {
-            let mut cs = self
-                .cost_savings
-                .write()
-                .expect("cost_savings lock poisoned");
-            cs.total_routed_tasks = cs.total_routed_tasks.saturating_add(1);
-            if downgraded_retry {
-                cs.fast_downgraded_retries = cs.fast_downgraded_retries.saturating_add(1);
-            }
-            cs.estimated_saved_usd += saved_usd.max(0.0);
-            cs.estimated_saved_hours += saved_hours.max(0.0);
-            cs.daily_speculative_budget_usd = cap;
-            cs.remaining_speculative_budget_usd =
-                (cap - cs.daily_speculative_spent_usd).max(0.0);
-            cs.updated_at = Utc::now();
-            cs.clone()
-        };
-        self.emit(HubEvent::CostSavingsUpdated(report.clone()));
-        report
-    }
-
-    pub fn record_speculative_spend(&self, spent_usd: f64) -> CostSavingsReport {
-        let cap = self
-            .config
-            .read()
-            .expect("config lock poisoned")
-            .speculative
-            .daily_budget_usd
-            .max(0.0);
-        let report = {
-            let mut cs = self
-                .cost_savings
-                .write()
-                .expect("cost_savings lock poisoned");
-            cs.daily_speculative_spent_usd += spent_usd.max(0.0);
-            cs.daily_speculative_budget_usd = cap;
-            cs.remaining_speculative_budget_usd =
-                (cap - cs.daily_speculative_spent_usd).max(0.0);
-            cs.updated_at = Utc::now();
-            cs.clone()
-        };
-        self.emit(HubEvent::CostSavingsUpdated(report.clone()));
-        report
-    }
-
-    pub fn proactive_status(&self) -> ProactiveStatus {
-        let cfg = self.config.read().expect("config lock poisoned").proactive.clone();
-        let runtime = self
-            .proactive_runtime
-            .read()
-            .expect("proactive_runtime lock poisoned");
-        let cutoff = Utc::now() - ChronoDuration::hours(1);
-        let hourly_count = runtime
-            .prompt_timestamps
-            .iter()
-            .filter(|ts| **ts >= cutoff)
-            .count() as u32;
-        ProactiveStatus {
-            enabled: cfg.enabled,
-            snoozed_until: runtime.snoozed_until,
-            muted_triggers: runtime.muted_triggers.clone(),
-            hourly_count,
-            max_per_hour: cfg.max_per_hour,
-            recent_prompts: runtime.recent_prompts.clone(),
-        }
     }
 
     pub fn switch_workspace(&self, new_root: PathBuf, new_config: PineburstConfig) {
@@ -1561,21 +1380,12 @@ impl HubState {
             .write()
             .expect("active_branch lock poisoned") = None;
         *self.catalog.write().expect("catalog lock poisoned") = None;
-        self.tidy_plans.clear();
-        self.leases.clear();
         self.races.clear();
-        self.speculative_inbox.clear();
         *self
             .active_playbook
             .write()
             .expect("active_playbook lock poisoned") = None;
 
-        *self.reviews.write().unwrap() = crate::reviews::load(&canon_new);
-        *self
-            .taste_rules
-            .write()
-            .expect("taste_rules lock poisoned") =
-            crate::taste_compiler::load_all_rules(&canon_new, &new_config);
         let reloaded_qa = crate::ask::load_qa_history(&canon_new);
         *self.qa_history.write().expect("qa_history lock poisoned") = reloaded_qa;
         self.worktree_land_status.clear();
@@ -1607,7 +1417,7 @@ impl HubState {
             if let Some(proj) = reg
                 .projects
                 .iter_mut()
-                .find(|p| !p.hidden && p.root_path == norm_new_str)
+                .find(|p| p.root_path == norm_new_str)
             {
                 proj.last_active_at = Utc::now();
                 reg.active_project_id = Some(proj.id.clone());
@@ -1664,9 +1474,6 @@ impl HubState {
                 .write()
                 .expect("project_registry lock poisoned");
             if let Some(existing) = reg.projects.iter_mut().find(|p| p.root_path == norm_str) {
-                if existing.hidden {
-                    return None;
-                }
                 existing.last_active_at = now;
                 if existing.name.trim().is_empty() {
                     existing.name = norm_root
@@ -1692,8 +1499,7 @@ impl HubState {
                     id: Uuid::new_v4().to_string(),
                     name,
                     root_path: norm_str,
-                    pinned: false,
-                    hidden: false,
+
                     last_active_at: now,
                 };
                 if !root_differs {
@@ -1718,179 +1524,24 @@ impl HubState {
     }
 
     pub fn project_registry_snapshot(&self) -> ProjectRegistrySnapshot {
-        let reg = self
-            .project_registry
-            .read()
-            .expect("project_registry lock poisoned")
-            .clone();
-        let current_root = self.workspace_root();
-        let current_canon = current_root.canonicalize().unwrap_or(current_root);
-        let current_str = current_canon.to_string_lossy().to_string();
-
-        let visible: Vec<&ProjectEntry> = reg.projects.iter().filter(|p| !p.hidden).collect();
-
-        // Map each agent to its matching project ID (longest matching root path wins).
-        let mut agents_by_project: HashMap<String, Vec<ProjectAgentBadge>> = HashMap::new();
-        for entry in self.agents.iter() {
-            let agent = entry.value();
-            let cand_path = agent
-                .worktree_path
-                .as_deref()
-                .or(agent.cwd.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let matched_project_id = if let Some(raw_p) = cand_path {
-                let raw_path = Path::new(raw_p);
-                let canon_p = raw_path.canonicalize().unwrap_or_else(|_| raw_path.to_path_buf());
-                let prefix_match = visible
-                    .iter()
-                    .filter(|proj| canon_p.starts_with(Path::new(&proj.root_path)))
-                    .max_by_key(|proj| proj.root_path.len())
-                    .map(|proj| proj.id.clone());
-
-                prefix_match.or_else(|| {
-                    crate::worktree::normalize_project_root(raw_path).and_then(|norm| {
-                        let norm_s = norm.to_string_lossy().to_string();
-                        visible
-                            .iter()
-                            .find(|proj| proj.root_path == norm_s)
-                            .map(|proj| proj.id.clone())
-                    })
-                })
-            } else {
-                visible
-                    .iter()
-                    .find(|proj| {
-                        reg.active_project_id.as_deref() == Some(proj.id.as_str())
-                            || proj.root_path == current_str
-                    })
-                    .map(|proj| proj.id.clone())
-            };
-
-            if let Some(pid) = matched_project_id {
-                agents_by_project
-                    .entry(pid)
-                    .or_default()
-                    .push(ProjectAgentBadge {
-                        id: agent.id.clone(),
-                        name: agent.name.clone(),
-                        avatar: agent.avatar.clone(),
-                        color: agent.color.clone(),
-                        status: agent.status,
-                    });
-            }
-        }
-
-        let mut views: Vec<ProjectView> = visible
-            .into_iter()
-            .map(|p| {
-                let is_active = reg.active_project_id.as_deref() == Some(p.id.as_str())
-                    || p.root_path == current_str;
-                let mut active_agents = agents_by_project.remove(&p.id).unwrap_or_default();
-                active_agents.sort_by(|a, b| {
-                    let a_active = a.status != AgentStatus::Idle;
-                    let b_active = b.status != AgentStatus::Idle;
-                    b_active.cmp(&a_active).then_with(|| a.name.cmp(&b.name))
-                });
-                ProjectView {
-                    id: p.id.clone(),
-                    name: p.name.clone(),
-                    root_path: p.root_path.clone(),
-                    pinned: p.pinned,
-                    hidden: p.hidden,
-                    last_active_at: p.last_active_at,
-                    is_active,
-                    active_agents,
-                }
+        let reg = self.project_registry.read().unwrap();
+        let mut projects: Vec<ProjectView> = reg
+            .projects
+            .iter()
+            .map(|p| ProjectView {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                root_path: p.root_path.clone(),
+                last_active_at: p.last_active_at,
+                is_active: reg.active_project_id.as_deref() == Some(&p.id),
             })
             .collect();
-
-        views.sort_by(|a, b| {
-            let a_busy = a
-                .active_agents
-                .iter()
-                .filter(|ag| ag.status != AgentStatus::Idle)
-                .count();
-            let b_busy = b
-                .active_agents
-                .iter()
-                .filter(|ag| ag.status != AgentStatus::Idle)
-                .count();
-            b_busy
-                .cmp(&a_busy)
-                .then_with(|| b.active_agents.len().cmp(&a.active_agents.len()))
-                .then_with(|| b.pinned.cmp(&a.pinned))
-                .then_with(|| b.last_active_at.cmp(&a.last_active_at))
-        });
-
+        projects.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
+        projects.truncate(10);
         ProjectRegistrySnapshot {
-            active_project_id: reg.active_project_id,
-            projects: views,
+            active_project_id: reg.active_project_id.clone(),
+            projects,
         }
-    }
-
-    pub fn pin_project(&self, id: &str, pinned: bool) -> Result<ProjectRegistrySnapshot, String> {
-        self.pin_project_with_persist(id, pinned, true)
-    }
-
-    pub fn pin_project_with_persist(
-        &self,
-        id: &str,
-        pinned: bool,
-        persist: bool,
-    ) -> Result<ProjectRegistrySnapshot, String> {
-        {
-            let mut reg = self
-                .project_registry
-                .write()
-                .expect("project_registry lock poisoned");
-            let target = reg
-                .projects
-                .iter_mut()
-                .find(|p| p.id == id)
-                .ok_or_else(|| format!("project not found: {id}"))?;
-            target.pinned = pinned;
-            if persist {
-                crate::config::save_project_registry(&reg)?;
-            }
-        }
-        let snap = self.project_registry_snapshot();
-        self.emit(HubEvent::ProjectRegistryUpdated(snap.clone()));
-        Ok(snap)
-    }
-
-    pub fn hide_project(&self, id: &str, hidden: bool) -> Result<ProjectRegistrySnapshot, String> {
-        self.hide_project_with_persist(id, hidden, true)
-    }
-
-    pub fn hide_project_with_persist(
-        &self,
-        id: &str,
-        hidden: bool,
-        persist: bool,
-    ) -> Result<ProjectRegistrySnapshot, String> {
-        {
-            let mut reg = self
-                .project_registry
-                .write()
-                .expect("project_registry lock poisoned");
-            let target = reg
-                .projects
-                .iter_mut()
-                .find(|p| p.id == id)
-                .ok_or_else(|| format!("project not found: {id}"))?;
-            target.hidden = hidden;
-            if hidden && reg.active_project_id.as_deref() == Some(id) {
-                reg.active_project_id = None;
-            }
-            if persist {
-                crate::config::save_project_registry(&reg)?;
-            }
-        }
-        let snap = self.project_registry_snapshot();
-        self.emit(HubEvent::ProjectRegistryUpdated(snap.clone()));
-        Ok(snap)
     }
 }
 
@@ -1904,7 +1555,10 @@ mod tests {
         let idx = HubState::palette_index("claude-code");
         assert!(idx < AGENT_PALETTE.len());
         assert_eq!(HubState::color_for_agent("claude-code"), AGENT_PALETTE[idx]);
-        assert_eq!(HubState::avatar_for_agent("claude-code"), AGENT_AVATARS[idx]);
+        assert_eq!(
+            HubState::avatar_for_agent("claude-code"),
+            AGENT_AVATARS[idx]
+        );
 
         let state = HubState::new(PathBuf::from("/tmp"), 0, PineburstConfig::default());
         let loc = state.record_open(
@@ -1931,12 +1585,8 @@ mod tests {
     fn board_posting_and_mention_filtering() {
         let base = std::env::temp_dir().join(format!("pineburst-board-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
-        let state = HubState::new_with_registry_opts(
-            base.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        );
+        let state =
+            HubState::new_with_registry_opts(base.clone(), 0, PineburstConfig::default(), false);
         state.upsert_agent(
             "claude".to_string(),
             Some("Claude".to_string()),
@@ -1956,8 +1606,14 @@ mod tests {
         assert_eq!(m1.id, 1);
         assert_eq!(m1.from_agent, "claude");
         // Posting preserved claude's existing Editing status and cwd
-        assert_eq!(state.agents.get("claude").unwrap().status, AgentStatus::Editing);
-        assert_eq!(state.agents.get("claude").unwrap().cwd.as_deref(), Some("/tmp"));
+        assert_eq!(
+            state.agents.get("claude").unwrap().status,
+            AgentStatus::Editing
+        );
+        assert_eq!(
+            state.agents.get("claude").unwrap().cwd.as_deref(),
+            Some("/tmp")
+        );
 
         let m2 = state.post_board_message(
             "codex",
@@ -1968,12 +1624,7 @@ mod tests {
         assert_eq!(m2.id, 2);
         assert!(state.agents.contains_key("codex"));
 
-        let m3 = state.post_board_message(
-            "gemini",
-            None,
-            "Hey @ALL, sync up!".to_string(),
-            None,
-        );
+        let m3 = state.post_board_message("gemini", None, "Hey @ALL, sync up!".to_string(), None);
         assert_eq!(m3.id, 3);
 
         // @claude-code must NOT match @claude boundary
@@ -1983,7 +1634,10 @@ mod tests {
 
         let for_claude_code_since_1 = state.read_board_messages(Some("claude-code"), Some(1), true);
         assert_eq!(
-            for_claude_code_since_1.iter().map(|m| m.id).collect::<Vec<_>>(),
+            for_claude_code_since_1
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
             vec![3]
         );
 
@@ -2059,6 +1713,7 @@ mod tests {
         crate::ask::save_qa_history(
             &ws2,
             &[QaEntry {
+                pinned: true,
                 id: "qa-ws2".to_string(),
                 created_at: Utc::now(),
                 project_path: ws2.to_string_lossy().to_string(),
@@ -2069,7 +1724,7 @@ mod tests {
                 responder_avatar: None,
                 responder_color: None,
                 context: None,
-                pinned: true,
+
                 status: crate::models::QaStatus::Done,
                 error: None,
             }],
@@ -2136,66 +1791,6 @@ mod tests {
     }
 
     #[test]
-    fn project_registry_auto_register_pin_hide_and_sorting() {
-        let base = std::env::temp_dir().join(format!("pineburst-projreg-state-{}", Uuid::new_v4()));
-        let p_a = base.join("proj_a");
-        let p_b = base.join("proj_b");
-        let p_c = base.join("proj_c");
-        std::fs::create_dir_all(&p_a).unwrap();
-        std::fs::create_dir_all(&p_b).unwrap();
-        std::fs::create_dir_all(&p_c).unwrap();
-
-        let state = HubState::new_with_registry_opts(
-            p_a.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        );
-        // With 0 non-idle agents, registering p_b should suggest auto-focus
-        let (entry_a, focus_a) = state
-            .register_project_from_path_with_opts(&p_a, true, false)
-            .unwrap();
-        assert!(!focus_a);
-        let (entry_b, focus_b) = state
-            .register_project_from_path_with_opts(&p_b, true, false)
-            .unwrap();
-        assert!(focus_b);
-
-        // Add an active Editing agent in p_c -> registering p_c should NOT auto-focus while active agent exists
-        state.upsert_agent(
-            "claude".to_string(),
-            Some("Claude".to_string()),
-            Some(p_c.to_string_lossy().to_string()),
-            None,
-            AgentStatus::Editing,
-            None,
-            None,
-        );
-        let (entry_c, focus_c) = state
-            .register_project_from_path_with_opts(&p_c, true, false)
-            .unwrap();
-        assert!(!focus_c);
-
-        // Pin proj_a, hide proj_b
-        state.pin_project_with_persist(&entry_a.id, true, false).unwrap();
-        state.hide_project_with_persist(&entry_b.id, true, false).unwrap();
-
-        // Hidden project cannot be re-registered
-        assert!(state
-            .register_project_from_path_with_opts(&p_b, true, false)
-            .is_none());
-
-        // Snapshot excludes hidden (p_b) and sorts Active agent (p_c) > Pinned (p_a)
-        let snap = state.project_registry_snapshot();
-        let ids: Vec<&str> = snap.projects.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec![entry_c.id.as_str(), entry_a.id.as_str()]);
-        assert_eq!(snap.projects[0].active_agents.len(), 1);
-        assert!(snap.projects[1].pinned);
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn board_and_worker_jobs_persist_and_reconcile_on_restart() {
         let base = std::env::temp_dir().join(format!("pineburst-persist-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
@@ -2256,12 +1851,8 @@ mod tests {
             state.save_worker_jobs();
         }
 
-        let reloaded = HubState::new_with_registry_opts(
-            base.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        );
+        let reloaded =
+            HubState::new_with_registry_opts(base.clone(), 0, PineburstConfig::default(), false);
         let board = reloaded.board.read().unwrap();
         assert_eq!(board.len(), 1);
         assert_eq!(board[0].id, 1);
@@ -2290,12 +1881,8 @@ mod tests {
         std::fs::create_dir_all(&ws_a).unwrap();
         std::fs::create_dir_all(&ws_b).unwrap();
 
-        let state = HubState::new_with_registry_opts(
-            ws_a.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        );
+        let state =
+            HubState::new_with_registry_opts(ws_a.clone(), 0, PineburstConfig::default(), false);
         state.post_board_message("user", None, "msg in A".to_string(), None);
         state.worker_jobs.insert(
             "job-a".to_string(),
@@ -2353,12 +1940,8 @@ mod tests {
     fn record_agent_activity_updates_active_file_and_deduplicates() {
         let base = std::env::temp_dir().join(format!("pineburst-activity-{}", Uuid::new_v4()));
         std::fs::create_dir_all(base.join("src")).unwrap();
-        let state = HubState::new_with_registry_opts(
-            base.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        );
+        let state =
+            HubState::new_with_registry_opts(base.clone(), 0, PineburstConfig::default(), false);
 
         let ev1 = state.record_agent_activity(
             "antigravity",
@@ -2417,12 +2000,8 @@ mod tests {
         std::fs::create_dir_all(&ws_a).unwrap();
         std::fs::create_dir_all(&ws_b).unwrap();
 
-        let state = HubState::new_with_registry_opts(
-            ws_a.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        );
+        let state =
+            HubState::new_with_registry_opts(ws_a.clone(), 0, PineburstConfig::default(), false);
         state.record_agent_activity(
             "opencode",
             AgentStatus::Editing,
@@ -2445,12 +2024,8 @@ mod tests {
     fn user_board_post_does_not_register_user_as_agent() {
         let base = std::env::temp_dir().join(format!("pineburst-user-board-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
-        let state = HubState::new_with_registry_opts(
-            base.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        );
+        let state =
+            HubState::new_with_registry_opts(base.clone(), 0, PineburstConfig::default(), false);
 
         let msg = state.post_board_message("user", None, "Hello team".to_string(), None);
         assert_eq!(msg.from_agent, "user");
@@ -2466,18 +2041,15 @@ mod tests {
 
     #[test]
     fn unread_board_mentions_respects_cursor_and_excludes_self_and_system() {
-        let base = std::env::temp_dir().join(format!("pineburst-unread-mentions-{}", Uuid::new_v4()));
+        let base =
+            std::env::temp_dir().join(format!("pineburst-unread-mentions-{}", Uuid::new_v4()));
         let ws_a = base.join("a");
         let ws_b = base.join("b");
         std::fs::create_dir_all(&ws_a).unwrap();
         std::fs::create_dir_all(&ws_b).unwrap();
 
-        let state = HubState::new_with_registry_opts(
-            ws_a.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        );
+        let state =
+            HubState::new_with_registry_opts(ws_a.clone(), 0, PineburstConfig::default(), false);
 
         let m1 = state.post_board_message(
             "user",
@@ -2497,18 +2069,9 @@ mod tests {
             "@claude-code system notice".to_string(),
             None,
         );
-        let m_all = state.post_board_message(
-            "codex",
-            None,
-            "Heads up @all check build".to_string(),
-            None,
-        );
-        let _other = state.post_board_message(
-            "user",
-            None,
-            "Hey @codex only".to_string(),
-            None,
-        );
+        let m_all =
+            state.post_board_message("codex", None, "Heads up @all check build".to_string(), None);
+        let _other = state.post_board_message("user", None, "Hey @codex only".to_string(), None);
 
         let unread = state.unread_board_mentions("claude-code", 5);
         assert_eq!(unread.len(), 2);

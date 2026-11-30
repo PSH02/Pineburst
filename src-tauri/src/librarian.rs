@@ -6,13 +6,14 @@ use std::sync::Arc;
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::branch::treesitter::SourceLang;
 use crate::models::{
     ArchGuardReport, ArchGuardViolation, ArchitectureGuardConfig, AuditReport, BriefPointer,
     BriefingPackage, CanonicalRule, CatalogEntry, CatalogSnapshot, HubEvent, PineburstConfig,
-    ResearchDoc, ResearchStatus, TidyMove, TidyPlan, TrajectoryKind,
+    ResearchDoc, ResearchStatus, TrajectoryKind,
 };
 use crate::state::HubState;
 
@@ -290,7 +291,8 @@ fn extract_markdown_headers_and_links(content: &str) -> (Vec<String>, Vec<String
                     let after_bracket = i + 1 + close_bracket + 1;
                     if trimmed.get(after_bracket..after_bracket + 1) == Some("(") {
                         if let Some(close_paren) = trimmed[after_bracket + 1..].find(')') {
-                            let raw_target = &trimmed[after_bracket + 1..after_bracket + 1 + close_paren];
+                            let raw_target =
+                                &trimmed[after_bracket + 1..after_bracket + 1 + close_paren];
                             let cleaned = raw_target
                                 .split_whitespace()
                                 .next()
@@ -405,7 +407,12 @@ fn extract_code_symbols(rel_path: &str, content: &str) -> Vec<String> {
         };
         if parser.set_language(&ts_lang).is_ok() {
             if let Some(tree) = parser.parse(content, None) {
-                collect_ts_symbols_recursive(tree.root_node(), content.as_bytes(), &mut out, &mut seen);
+                collect_ts_symbols_recursive(
+                    tree.root_node(),
+                    content.as_bytes(),
+                    &mut out,
+                    &mut seen,
+                );
                 return out;
             }
         }
@@ -572,7 +579,8 @@ pub fn build_catalog(state: &HubState) -> CatalogSnapshot {
 
     let mut entries = Vec::new();
     for (rel_path, abs_path) in files {
-        if let Some(entry) = build_single_entry(&rel_path, &abs_path, &cfg, prev_map.get(&rel_path)) {
+        if let Some(entry) = build_single_entry(&rel_path, &abs_path, &cfg, prev_map.get(&rel_path))
+        {
             entries.push(entry);
         }
     }
@@ -652,8 +660,11 @@ pub fn refresh_catalog_entry(state: &HubState, raw_path: &str) -> Option<Catalog
 fn slugify(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
-    for ch in raw.trim().to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
+    for ch in raw.trim().to_lowercase().chars() {
+        if out.len() + ch.len_utf8() > 100 {
+            break;
+        }
+        if ch.is_alphanumeric() {
             out.push(ch);
             prev_dash = false;
         } else if !prev_dash && !out.is_empty() {
@@ -746,7 +757,10 @@ fn parse_cargo_toml_deps(content: &str, out: &mut HashMap<String, String>) {
             let sec = line[1..line.len() - 1].trim();
             in_deps_section = matches!(
                 sec,
-                "dependencies" | "dev-dependencies" | "build-dependencies" | "workspace.dependencies"
+                "dependencies"
+                    | "dev-dependencies"
+                    | "build-dependencies"
+                    | "workspace.dependencies"
             );
             continue;
         }
@@ -1153,8 +1167,12 @@ fn render_research_markdown(
 }
 
 fn mark_doc_superseded(abs_path: &Path, new_rel_path: &str) -> Result<(), String> {
-    let content = std::fs::read_to_string(abs_path)
-        .map_err(|e| format!("failed to read old research doc {}: {e}", abs_path.display()))?;
+    let content = std::fs::read_to_string(abs_path).map_err(|e| {
+        format!(
+            "failed to read old research doc {}: {e}",
+            abs_path.display()
+        )
+    })?;
     let mut lines: Vec<String> = Vec::new();
     let mut in_fm = false;
     let mut fm_done = false;
@@ -1198,13 +1216,20 @@ fn mark_doc_superseded(abs_path: &Path, new_rel_path: &str) -> Result<(), String
     if content.ends_with('\n') {
         updated.push('\n');
     }
-    std::fs::write(abs_path, updated)
-        .map_err(|e| format!("failed to update superseded doc {}: {e}", abs_path.display()))
+    std::fs::write(abs_path, updated).map_err(|e| {
+        format!(
+            "failed to update superseded doc {}: {e}",
+            abs_path.display()
+        )
+    })
 }
 
 /// Persist a structured research doc under `<workspace>/<research.root>/YYYY-MM-DD-<slug>.md`,
 /// handling duplicate/similar active docs via update or supersede + `research_updated` Board card.
-pub fn save_research_doc(state: &HubState, req: SaveResearchRequest) -> Result<ResearchDoc, String> {
+pub fn save_research_doc(
+    state: &HubState,
+    req: SaveResearchRequest,
+) -> Result<ResearchDoc, String> {
     let topic = req.topic.trim();
     if topic.is_empty() {
         return Err("research topic must not be empty".to_string());
@@ -1212,8 +1237,12 @@ pub fn save_research_doc(state: &HubState, req: SaveResearchRequest) -> Result<R
     let cfg = state.config.read().expect("config lock poisoned").clone();
     let ws = state.workspace_root();
     let research_root = ws.join(normalize_slashes(&cfg.research.root));
-    std::fs::create_dir_all(&research_root)
-        .map_err(|e| format!("failed to create research root {}: {e}", research_root.display()))?;
+    std::fs::create_dir_all(&research_root).map_err(|e| {
+        format!(
+            "failed to create research root {}: {e}",
+            research_root.display()
+        )
+    })?;
 
     let slug = req
         .slug
@@ -1239,9 +1268,7 @@ pub fn save_research_doc(state: &HubState, req: SaveResearchRequest) -> Result<R
 
     let existing_active: Vec<ResearchDoc> = list_research_docs(state, false)
         .into_iter()
-        .filter(|doc| {
-            doc.slug.eq_ignore_ascii_case(&slug) || doc.topic.eq_ignore_ascii_case(topic)
-        })
+        .filter(|doc| doc.slug.eq_ignore_ascii_case(&slug) || doc.topic.eq_ignore_ascii_case(topic))
         .collect();
 
     let update_in_place = req.update_existing.unwrap_or(false) && !existing_active.is_empty();
@@ -1345,9 +1372,35 @@ pub fn save_research_doc(state: &HubState, req: SaveResearchRequest) -> Result<R
 
 fn tokenize_query(task: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "the", "and", "for", "with", "that", "this", "from", "into", "onto", "your", "when",
-        "what", "where", "which", "have", "has", "will", "can", "should", "need", "make", "add",
-        "fix", "update", "implement", "create", "check", "use", "using",
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "onto",
+        "your",
+        "when",
+        "what",
+        "where",
+        "which",
+        "have",
+        "has",
+        "will",
+        "can",
+        "should",
+        "need",
+        "make",
+        "add",
+        "fix",
+        "update",
+        "implement",
+        "create",
+        "check",
+        "use",
+        "using",
     ];
     let mut seen = HashSet::new();
     let mut tokens = Vec::new();
@@ -1423,7 +1476,11 @@ fn score_entry(
     (score, reasons)
 }
 
-fn extract_doc_excerpt(abs_path: &Path, keywords: &[String], summarize: bool) -> (Option<String>, String) {
+fn extract_doc_excerpt(
+    abs_path: &Path,
+    keywords: &[String],
+    summarize: bool,
+) -> (Option<String>, String) {
     let Ok(content) = std::fs::read_to_string(abs_path) else {
         return (None, String::new());
     };
@@ -1440,7 +1497,10 @@ fn extract_doc_excerpt(abs_path: &Path, keywords: &[String], summarize: bool) ->
         let t = line.trim();
         if t.starts_with("# ") || t.starts_with("## ") || t.starts_with("### ") {
             let lower = t.to_ascii_lowercase();
-            let hits = keywords.iter().filter(|k| lower.contains(k.as_str())).count() as i32;
+            let hits = keywords
+                .iter()
+                .filter(|k| lower.contains(k.as_str()))
+                .count() as i32;
             if hits > best_score {
                 best_score = hits;
                 best_header = Some(t.to_string());
@@ -1712,7 +1772,8 @@ pub async fn build_briefing(
         if sc <= 0 && !keywords.is_empty() && doc_sections.len() >= 1 {
             continue;
         }
-        let (header, excerpt) = extract_doc_excerpt(&ws.join(&doc_entry.path), &keywords, summarize);
+        let (header, excerpt) =
+            extract_doc_excerpt(&ws.join(&doc_entry.path), &keywords, summarize);
         doc_sections.push(serde_json::json!({
             "path": doc_entry.path,
             "header": header,
@@ -1742,22 +1803,28 @@ pub async fn build_briefing(
                     }
                 }
                 for fp in &focus_norm {
-                    if d.related_paths.iter().any(|rp| glob_match(rp, fp) || fp == rp) {
+                    if d.related_paths
+                        .iter()
+                        .any(|rp| glob_match(rp, fp) || fp == rp)
+                    {
                         s += 40;
                     }
                 }
                 s
             };
-            score_doc(b).cmp(&score_doc(a)).then_with(|| b.researched_at.cmp(&a.researched_at))
+            score_doc(b)
+                .cmp(&score_doc(a))
+                .then_with(|| b.researched_at.cmp(&a.researched_at))
         });
         active_docs
             .into_iter()
             .take(3)
             .map(|mut d| {
                 if summarize {
-                    d.content = d.summary.clone().unwrap_or_else(|| {
-                        d.content.chars().take(300).collect()
-                    });
+                    d.content = d
+                        .summary
+                        .clone()
+                        .unwrap_or_else(|| d.content.chars().take(300).collect());
                 }
                 d
             })
@@ -1766,8 +1833,7 @@ pub async fn build_briefing(
         Vec::new()
     };
 
-    // Component 4: active_context (live agents/pulses, recent Board decisions/failures, active leases)
-    let now = Utc::now();
+    // Component 4: live agents, cursors and recent collaboration evidence.
     let active_agents: Vec<serde_json::Value> = state
         .agents
         .iter()
@@ -1814,26 +1880,10 @@ pub async fn build_briefing(
             })
             .collect()
     };
-    let active_leases: Vec<serde_json::Value> = state
-        .leases
-        .iter()
-        .filter(|e| e.value().expires_at > now)
-        .map(|e| {
-            let l = e.value();
-            serde_json::json!({
-                "lease_id": l.lease_id,
-                "resource": l.resource,
-                "agent_id": l.agent_id,
-                "mode": l.mode,
-            })
-        })
-        .collect();
-
     let active_context = serde_json::json!({
         "agents": active_agents,
         "pulses": active_pulses,
         "recent_board": recent_board,
-        "leases": active_leases,
         "active_playbook": *state.active_playbook.read().expect("active_playbook lock poisoned"),
     });
 
@@ -1878,17 +1928,12 @@ pub async fn build_briefing(
         }
     }
 
-    let orchestration_hint = if cfg.orchestration.enabled && cfg.orchestration.auto_inject_hint_in_brief {
-        Some(crate::orchestration::render_hint(&state))
-    } else {
-        None
-    };
-
-    let taste_rules = if cfg.taste_compiler.enabled {
-        crate::taste_compiler::approved_instructions(&state)
-    } else {
-        Vec::new()
-    };
+    let orchestration_hint =
+        if cfg.orchestration.enabled && cfg.orchestration.auto_inject_hint_in_brief {
+            Some(crate::orchestration::render_hint(&state))
+        } else {
+            None
+        };
 
     let semantic_context = if cfg.semantic_graph.enabled && cfg.semantic_graph.include_in_brief {
         let pointer_paths: Vec<String> = pointers.iter().map(|p| p.path.clone()).collect();
@@ -1910,7 +1955,6 @@ pub async fn build_briefing(
         excluded_candidates,
         top_dirs: catalog.top_dirs,
         orchestration_hint,
-        taste_rules,
         semantic_context,
     };
 
@@ -1972,7 +2016,9 @@ pub async fn build_briefing(
 // ---------------------------------------------------------------------------
 
 fn resolve_relative_link(source_rel_path: &str, link: &str) -> String {
-    let parent = Path::new(source_rel_path).parent().unwrap_or_else(|| Path::new(""));
+    let parent = Path::new(source_rel_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
     let joined = parent.join(link);
     let mut stack: Vec<String> = Vec::new();
     for comp in joined.components() {
@@ -1991,63 +2037,8 @@ fn resolve_relative_link(source_rel_path: &str, link: &str) -> String {
     stack.join("/")
 }
 
-fn is_temp_or_copy_filename(rel_path: &str) -> Option<&'static str> {
-    let file_name = Path::new(rel_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".tmp")
-        || lower.ends_with(".bak")
-        || lower.ends_with(".orig")
-        || lower.ends_with(".swp")
-        || lower.ends_with('~')
-        || lower == ".ds_store"
-    {
-        return Some("temp_file");
-    }
-    if lower.contains(" copy.")
-        || lower.contains("_copy.")
-        || lower.contains(" (1).")
-        || lower.starts_with("untitled")
-    {
-        return Some("duplicate_or_untitled");
-    }
-    None
-}
-
-fn is_orphan_root_note(rel_path: &str, doc_roots: &[String]) -> bool {
-    if rel_path.contains('/') {
-        return false;
-    }
-    if doc_roots.iter().any(|r| glob_match(r, rel_path)) {
-        return false;
-    }
-    let lower = rel_path.to_ascii_lowercase();
-    if !lower.ends_with(".md") && !lower.ends_with(".txt") {
-        return false;
-    }
-    !matches!(
-        lower.as_str(),
-        "readme.md"
-            | "architecture.md"
-            | "changelog.md"
-            | "license.md"
-            | "contributing.md"
-            | "agents.md"
-            | "claude.md"
-            | "gemini.md"
-            | "skill.md"
-    )
-}
-
-/// Scan broken relative links, stale research docs, trajectory+line-count debt hotspots,
-/// and tidy violations, generating and storing a `TidyPlan` when moves are proposed.
-pub fn audit_project(
-    state: &HubState,
-    target: Option<&str>,
-    scope: Option<&str>,
-) -> AuditReport {
+/// Deterministic verification lever for broken links, stale research and debt hotspots.
+pub fn audit_project(state: &HubState, target: Option<&str>, scope: Option<&str>) -> AuditReport {
     let cfg = state.config.read().expect("config lock poisoned").clone();
     let ws = state.workspace_root();
     let snapshot = build_catalog(state);
@@ -2066,7 +2057,6 @@ pub fn audit_project(
     let check_links = matches!(scope_norm.as_str(), "all" | "full" | "docs" | "links");
     let check_research = matches!(scope_norm.as_str(), "all" | "full" | "research" | "docs");
     let check_debt = matches!(scope_norm.as_str(), "all" | "full" | "debt" | "code");
-    let check_tidy = matches!(scope_norm.as_str(), "all" | "full" | "tidy");
 
     // 1. Broken relative links in doc_roots / markdown entries
     let mut broken_links = Vec::new();
@@ -2126,7 +2116,10 @@ pub fn audit_project(
                 continue;
             }
             let edits = edit_counts.get(&entry.path).copied().unwrap_or(0);
-            if entry.line_count >= growth_limit || (edits >= 3 && entry.line_count >= 150) || edits >= 5 {
+            if entry.line_count >= growth_limit
+                || (edits >= 3 && entry.line_count >= 150)
+                || edits >= 5
+            {
                 debt_hotspots.push(serde_json::json!({
                     "path": entry.path,
                     "line_count": entry.line_count,
@@ -2142,134 +2135,11 @@ pub fn audit_project(
         }
     }
 
-    // 4. Tidy violations (temp / duplicate / orphan root files)
-    let mut tidy_plan: Option<TidyPlan> = None;
-    if check_tidy {
-        let max_moves = cfg.librarian.tidy_rules.max_moves_per_plan as usize;
-        let mut moves: Vec<TidyMove> = Vec::new();
-        let mut hash_owners: HashMap<String, String> = HashMap::new();
-        let mut affected_file_set: HashSet<String> = HashSet::new();
-
-        for entry in &snapshot.entries {
-            if moves.len() >= max_moves {
-                break;
-            }
-            if !matches_target(&entry.path) {
-                continue;
-            }
-            if cfg
-                .architecture_guard
-                .frozen_paths
-                .iter()
-                .any(|p| glob_match(p, &entry.path))
-                || cfg
-                    .gatekeeper
-                    .protected_paths
-                    .iter()
-                    .any(|p| glob_match(p, &entry.path))
-            {
-                continue;
-            }
-
-            let file_name = Path::new(&entry.path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&entry.path);
-
-            let proposed: Option<(String, String)> = if let Some(reason) = is_temp_or_copy_filename(&entry.path) {
-                Some((
-                    format!("archive/tmp/{file_name}"),
-                    reason.to_string(),
-                ))
-            } else if is_orphan_root_note(&entry.path, &cfg.librarian.doc_roots) {
-                Some((
-                    format!("docs/notes/{file_name}"),
-                    "orphan_root_note".to_string(),
-                ))
-            } else if let Some(first) = hash_owners.get(&entry.hash) {
-                if first != &entry.path
-                    && (entry.path.contains("copy") || entry.path.contains("dup") || entry.path.contains("old"))
-                {
-                    Some((
-                        format!("archive/duplicates/{file_name}"),
-                        format!("duplicate_content_of:{first}"),
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                hash_owners.insert(entry.hash.clone(), entry.path.clone());
-                None
-            };
-
-            if let Some((to, reason)) = proposed {
-                if to != entry.path {
-                    let mut affected_refs = Vec::new();
-                    for other in &snapshot.entries {
-                        if other.path == entry.path {
-                            continue;
-                        }
-                        if other.links.iter().any(|l| {
-                            resolve_relative_link(&other.path, l) == entry.path
-                                || l.ends_with(file_name)
-                        }) {
-                            affected_file_set.insert(other.path.clone());
-                            affected_refs.push(other.path.clone());
-                        }
-                    }
-                    affected_file_set.insert(entry.path.clone());
-                    moves.push(TidyMove {
-                        from: entry.path.clone(),
-                        to,
-                        reason,
-                        affected_refs,
-                    });
-                }
-            }
-        }
-
-        if !moves.is_empty() {
-            let plan = TidyPlan {
-                plan_id: Uuid::new_v4().to_string(),
-                created_at: Utc::now(),
-                estimated_blast_radius: (moves.len() + affected_file_set.len()) as u32,
-                moves,
-                status: "proposed".to_string(),
-            };
-            state.tidy_plans.insert(plan.plan_id.clone(), plan.clone());
-            let worker_id = if cfg.librarian.worker_id.trim().is_empty() {
-                "librarian"
-            } else {
-                cfg.librarian.worker_id.as_str()
-            };
-            state.post_board_message_with_meta(
-                worker_id,
-                None,
-                format!(
-                    "Proposed tidy plan `{}` ({} moves, blast_radius={}). Approve before executing.",
-                    plan.plan_id,
-                    plan.moves.len(),
-                    plan.estimated_blast_radius
-                ),
-                plan.moves.first().map(|m| m.from.clone()),
-                Some(serde_json::json!({
-                    "kind": "tidy_plan",
-                    "plan_id": plan.plan_id,
-                    "move_count": plan.moves.len(),
-                    "estimated_blast_radius": plan.estimated_blast_radius,
-                    "status": plan.status,
-                })),
-            );
-            tidy_plan = Some(plan);
-        }
-    }
-
     let summary = format!(
-        "Audit `{norm_target}`: {} broken links, {} stale research, {} debt hotspots, {} tidy moves proposed",
+        "Audit `{norm_target}`: {} broken links, {} stale research, {} debt hotspots",
         broken_links.len(),
         stale_research.len(),
-        debt_hotspots.len(),
-        tidy_plan.as_ref().map_or(0, |p| p.moves.len())
+        debt_hotspots.len()
     );
 
     AuditReport {
@@ -2277,224 +2147,8 @@ pub fn audit_project(
         broken_links,
         stale_research,
         debt_hotspots,
-        tidy_plan,
         summary,
     }
-}
-
-/// Approve or reject a proposed `TidyPlan`.
-pub fn approve_tidy_plan(state: &HubState, plan_id: &str, approved: bool) -> Result<TidyPlan, String> {
-    let mut entry = state
-        .tidy_plans
-        .get_mut(plan_id)
-        .ok_or_else(|| format!("tidy plan not found: {plan_id}"))?;
-    entry.status = if approved {
-        "approved".to_string()
-    } else {
-        "rejected".to_string()
-    };
-    let updated = entry.clone();
-    drop(entry);
-
-    state.post_board_message_with_meta(
-        "librarian",
-        None,
-        format!("Tidy plan `{plan_id}` marked `{}`", updated.status),
-        updated.moves.first().map(|m| m.from.clone()),
-        Some(serde_json::json!({
-            "kind": "tidy_plan_decision",
-            "plan_id": plan_id,
-            "status": updated.status,
-        })),
-    );
-    Ok(updated)
-}
-
-fn prepare_tidy_worktree(state: &HubState) -> Result<(PathBuf, Option<String>), String> {
-    let ws = state.workspace_root();
-    let has_head = Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(&ws)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_head {
-        return Err("require_worktree is enabled but workspace is not a git repo with HEAD".to_string());
-    }
-
-    let wt_base = ws.join(".pineburst-worktrees");
-    std::fs::create_dir_all(&wt_base)
-        .map_err(|e| format!("failed to create .pineburst-worktrees: {e}"))?;
-    let wt_dir = wt_base.join("librarian-tidy");
-    let branch_name = "pineburst/librarian-tidy";
-
-    if !wt_dir.exists() || !wt_dir.join(".git").exists() {
-        let wt_str = wt_dir.to_string_lossy().to_string();
-        let add_b = Command::new("git")
-            .args(["worktree", "add", "-B", branch_name, &wt_str])
-            .current_dir(&ws)
-            .output()
-            .map_err(|e| format!("failed to run git worktree add: {e}"))?;
-        if !add_b.status.success() {
-            let add_existing = Command::new("git")
-                .args(["worktree", "add", &wt_str, branch_name])
-                .current_dir(&ws)
-                .output()
-                .map_err(|e| format!("failed to run git worktree add fallback: {e}"))?;
-            if !add_existing.status.success() {
-                return Err(format!(
-                    "failed to create tidy worktree: {}",
-                    String::from_utf8_lossy(&add_existing.stderr)
-                ));
-            }
-        }
-    }
-
-    let canon = wt_dir.canonicalize().unwrap_or(wt_dir);
-    crate::watcher::ensure_watching_worktree(state, &canon);
-    Ok((canon, Some(branch_name.to_string())))
-}
-
-fn rewrite_markdown_links(root: &Path, affected_refs: &[String], from_rel: &str, to_rel: &str) {
-    let from_name = Path::new(from_rel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(from_rel);
-    for ref_rel in affected_refs {
-        let abs = root.join(ref_rel);
-        let Ok(content) = std::fs::read_to_string(&abs) else {
-            continue;
-        };
-        let mut updated = content.replace(from_rel, to_rel);
-        if updated == content && from_name != from_rel {
-            updated = content.replace(&format!("]({from_name})"), &format!("]({to_rel})"));
-        }
-        if updated != content {
-            let _ = std::fs::write(&abs, updated);
-        }
-    }
-}
-
-/// Phase 2 of tidy: return plan if `dry_run`, otherwise require approval and execute moves
-/// in `auto_worktree` (`pineburst/librarian-tidy`) via `git mv` + link rewrite + verify check.
-pub fn execute_tidy_plan(state: &HubState, plan_id: &str, dry_run: bool) -> Result<TidyPlan, String> {
-    let plan = state
-        .tidy_plans
-        .get(plan_id)
-        .map(|e| e.clone())
-        .ok_or_else(|| format!("tidy plan not found: {plan_id}"))?;
-
-    if dry_run {
-        return Ok(plan);
-    }
-
-    let cfg = state.config.read().expect("config lock poisoned").clone();
-    let needs_approval = cfg.librarian.tidy_rules.require_approval;
-    if needs_approval && plan.status != "approved" {
-        return Err(format!(
-            "APPROVAL_REQUIRED: tidy plan `{plan_id}` has status `{}` and must be approved before execution",
-            plan.status
-        ));
-    }
-
-    let (exec_root, branch_name) = if cfg.librarian.tidy_rules.require_worktree {
-        prepare_tidy_worktree(state)?
-    } else {
-        (state.workspace_root(), None)
-    };
-
-    for mv in &plan.moves {
-        let src = exec_root.join(&mv.from);
-        let dst = exec_root.join(&mv.to);
-        if !src.exists() {
-            return Err(format!("tidy source missing in worktree: {}", mv.from));
-        }
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create parent dir for {}: {e}", mv.to))?;
-        }
-
-        let is_tracked = Command::new("git")
-            .args(["ls-files", "--error-unmatch", &mv.from])
-            .current_dir(&exec_root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-
-        if is_tracked {
-            let out = Command::new("git")
-                .args(["mv", &mv.from, &mv.to])
-                .current_dir(&exec_root)
-                .output()
-                .map_err(|e| format!("git mv failed: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "git mv {} -> {} failed: {}",
-                    mv.from,
-                    mv.to,
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-        } else {
-            std::fs::rename(&src, &dst)
-                .map_err(|e| format!("rename {} -> {} failed: {e}", mv.from, mv.to))?;
-        }
-
-        rewrite_markdown_links(&exec_root, &mv.affected_refs, &mv.from, &mv.to);
-    }
-
-    if cfg.librarian.tidy_rules.require_verify_pass {
-        if let Some(ref verify_cmd) = cfg
-            .worker_pool
-            .default_verify_cmd
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let out = Command::new("sh")
-                .args(["-c", verify_cmd])
-                .current_dir(&exec_root)
-                .output()
-                .map_err(|e| format!("verify command failed to start: {e}"))?;
-            if !out.status.success() {
-                if let Some(mut entry) = state.tidy_plans.get_mut(plan_id) {
-                    entry.status = "failed".to_string();
-                }
-                return Err(format!(
-                    "tidy verification failed (`{verify_cmd}`): {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-        }
-    }
-
-    let mut final_plan = plan;
-    final_plan.status = "executed".to_string();
-    state
-        .tidy_plans
-        .insert(plan_id.to_string(), final_plan.clone());
-
-    state.post_board_message_with_meta(
-        "librarian",
-        None,
-        format!(
-            "Executed tidy plan `{plan_id}` ({} moves) in `{}`",
-            final_plan.moves.len(),
-            branch_name.as_deref().unwrap_or("workspace")
-        ),
-        final_plan.moves.first().map(|m| m.to.clone()),
-        Some(serde_json::json!({
-            "kind": "tidy_executed",
-            "plan_id": plan_id,
-            "worktree": exec_root.to_string_lossy(),
-            "branch": branch_name,
-            "status": "executed",
-        })),
-    );
-
-    Ok(final_plan)
 }
 
 #[derive(Default)]
@@ -2702,7 +2356,10 @@ pub fn run_builtin_lever(
     lever_id: &str,
     cwd_override: Option<&Path>,
 ) -> Result<(bool, String, String), String> {
-    let normalized = lever_id.trim().strip_prefix("lever:").unwrap_or(lever_id.trim());
+    let normalized = lever_id
+        .trim()
+        .strip_prefix("lever:")
+        .unwrap_or(lever_id.trim());
     match normalized {
         "doc-lint" => {
             let report = audit_project(state, None, Some("docs"));
@@ -2718,31 +2375,32 @@ pub fn run_builtin_lever(
             let stderr = if passed {
                 String::new()
             } else {
-                format!("Found {} broken relative link(s)", report.broken_links.len())
+                format!(
+                    "Found {} broken relative link(s)",
+                    report.broken_links.len()
+                )
             };
             Ok((passed, stdout, stderr))
         }
         "repo-audit" => {
             let report = audit_project(state, None, Some("all"));
-            let tidy_count = report.tidy_plan.as_ref().map_or(0, |p| p.moves.len());
-            let passed = report.broken_links.is_empty() && tidy_count == 0;
-            let stdout = serde_json::to_string_pretty(&report)
-                .unwrap_or_else(|_| report.summary.clone());
+            let passed = report.broken_links.is_empty();
+            let stdout =
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.summary.clone());
             let stderr = if passed {
                 String::new()
             } else {
                 format!(
-                    "repo-audit found {} broken link(s) and {} tidy violation(s)",
-                    report.broken_links.len(),
-                    tidy_count
+                    "repo-audit found {} broken link(s)",
+                    report.broken_links.len()
                 )
             };
             Ok((passed, stdout, stderr))
         }
         "arch-guard" => {
             let report = run_arch_guard(state, cwd_override);
-            let stdout = serde_json::to_string_pretty(&report)
-                .unwrap_or_else(|_| report.summary.clone());
+            let stdout =
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.summary.clone());
             let stderr = if report.passed {
                 String::new()
             } else {
@@ -2762,9 +2420,7 @@ pub fn run_builtin_lever(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{
-        CanonicalRule, DoNotMimicRule, ForbiddenImportRule, PulseAction, PulseRequest,
-    };
+    use crate::models::{CanonicalRule, DoNotMimicRule, ForbiddenImportRule};
 
     struct TempRepo {
         root: PathBuf,
@@ -2772,7 +2428,8 @@ mod tests {
 
     impl TempRepo {
         fn new(label: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("pineburst-lib-test-{label}-{}", Uuid::new_v4()));
+            let root =
+                std::env::temp_dir().join(format!("pineburst-lib-test-{label}-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
             Self { root }
         }
@@ -2813,11 +2470,27 @@ mod tests {
     }
 
     #[test]
+    fn research_slugs_support_korean_and_stay_within_filename_limit() {
+        assert_eq!(slugify("인증 흐름 설명"), "인증-흐름-설명");
+        assert!(slugify(&"긴제목".repeat(100)).len() <= 100);
+        assert!(!slugify("../../인증/노트").contains('/'));
+    }
+
+    #[test]
     fn incremental_catalog_ignores_populates_metadata_and_refreshes() {
         let repo = TempRepo::new("catalog");
-        repo.write("src/lib.rs", "pub fn alpha_fn() {}\npub struct HubCore {}\n");
-        repo.write("docs/guide.md", "# Guide\n\nSee [lib](../src/lib.rs) and [ext](https://example.com).\n## Setup\n");
-        repo.write("node_modules/pkg/index.js", "export function ignored() {}\n");
+        repo.write(
+            "src/lib.rs",
+            "pub fn alpha_fn() {}\npub struct HubCore {}\n",
+        );
+        repo.write(
+            "docs/guide.md",
+            "# Guide\n\nSee [lib](../src/lib.rs) and [ext](https://example.com).\n## Setup\n",
+        );
+        repo.write(
+            "node_modules/pkg/index.js",
+            "export function ignored() {}\n",
+        );
         repo.write("target/debug/out.rs", "fn ignored_target() {}\n");
 
         let mut cfg = PineburstConfig::default();
@@ -2838,14 +2511,22 @@ mod tests {
         assert!(!snap.top_dirs.contains(&"target".to_string()));
         assert_eq!(snap.total_files, 2);
 
-        let lib_entry = snap.entries.iter().find(|e| e.path == "src/lib.rs").unwrap();
+        let lib_entry = snap
+            .entries
+            .iter()
+            .find(|e| e.path == "src/lib.rs")
+            .unwrap();
         assert_eq!(lib_entry.kind, "code");
         assert_eq!(lib_entry.line_count, 2);
         assert_eq!(lib_entry.arch_status.as_deref(), Some("canonical"));
         assert!(lib_entry.symbols.contains(&"alpha_fn".to_string()));
         assert!(lib_entry.symbols.contains(&"HubCore".to_string()));
 
-        let doc_entry = snap.entries.iter().find(|e| e.path == "docs/guide.md").unwrap();
+        let doc_entry = snap
+            .entries
+            .iter()
+            .find(|e| e.path == "docs/guide.md")
+            .unwrap();
         assert_eq!(doc_entry.kind, "doc");
         assert_eq!(doc_entry.headers, vec!["# Guide", "## Setup"]);
         assert_eq!(doc_entry.links, vec!["../src/lib.rs"]);
@@ -2857,13 +2538,19 @@ mod tests {
         repo.write("src/new_mod.rs", "pub fn beta_fn() {}\n");
         let refreshed = refresh_catalog_entry(&state, "src/new_mod.rs").unwrap();
         assert!(refreshed.symbols.contains(&"beta_fn".to_string()));
-        assert_eq!(state.catalog.read().unwrap().as_ref().unwrap().total_files, 3);
+        assert_eq!(
+            state.catalog.read().unwrap().as_ref().unwrap().total_files,
+            3
+        );
     }
 
     #[test]
     fn research_pipeline_supersedes_duplicates_and_detects_staleness() {
         let repo = TempRepo::new("research");
-        repo.write("Cargo.toml", "[package]\nname = \"demo\"\n[dependencies]\naxum = \"0.8.4\"\n");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\n[dependencies]\naxum = \"0.8.4\"\n",
+        );
         repo.write("package.json", "{\"dependencies\":{\"react\":\"^19.1.0\"}}");
 
         let state = HubState::new(repo.root.clone(), 0, PineburstConfig::default());
@@ -2903,7 +2590,10 @@ mod tests {
         let all_docs = list_research_docs(&state, true);
         let old_reloaded = all_docs.iter().find(|d| d.path == doc1.path).unwrap();
         assert_eq!(old_reloaded.status, ResearchStatus::Superseded);
-        assert_eq!(old_reloaded.superseded_by.as_deref(), Some(doc2.path.as_str()));
+        assert_eq!(
+            old_reloaded.superseded_by.as_deref(),
+            Some(doc2.path.as_str())
+        );
 
         let active_only = list_research_docs(&state, false);
         assert_eq!(active_only.len(), 1);
@@ -2948,7 +2638,10 @@ mod tests {
         repo.write("src/extra_e.rs", "pub fn extra_e() {}\n");
         repo.write("src/extra_f.rs", "pub fn extra_f() {}\n");
         repo.write("src/extra_g.rs", "pub fn extra_g() {}\n");
-        repo.write("docs/ARCH.md", "# Hub Architecture\nUse new_handler in src/hub.rs.\n");
+        repo.write(
+            "docs/ARCH.md",
+            "# Hub Architecture\nUse new_handler in src/hub.rs.\n",
+        );
 
         let mut cfg = PineburstConfig::default();
         cfg.orchestration.enabled = true;
@@ -3010,67 +2703,18 @@ mod tests {
     }
 
     #[test]
-    fn audit_and_two_phase_tidy_execute_in_worktree() {
-        let repo = TempRepo::new("tidy");
-        repo.init_git();
-        repo.write("README.md", "# Project\nSee [notes](NOTES.md) and [missing](docs/MISSING.md).\n");
-        repo.write("NOTES.md", "orphan note\n");
-        repo.write("src/main.rs", "fn main() {}\n");
-        repo.write("scratch.tmp", "temp\n");
-        repo.git(&["add", "."]);
-        repo.git(&["commit", "-m", "initial"]);
-
-        let mut cfg = PineburstConfig::default();
-        cfg.worker_pool.default_verify_cmd = Some("true".to_string());
-        let state = HubState::new(repo.root.clone(), 0, cfg);
-
-        // Generate edit churn on src/main.rs
-        for _ in 0..5 {
-            state.update_pulse(PulseRequest {
-                agent_id: "claude".to_string(),
-                agent_name: None,
-                cwd: None,
-                action: PulseAction::Edit,
-                path: "src/main.rs".to_string(),
-                start_line: 1,
-                end_line: Some(1),
-            });
-        }
-
-        let report = audit_project(&state, None, Some("all"));
-        assert_eq!(report.broken_links.len(), 1);
-        assert!(!report.debt_hotspots.is_empty());
-        let plan = report.tidy_plan.expect("expected tidy plan");
-        assert!(plan.moves.iter().any(|m| m.from == "NOTES.md" && m.to == "docs/notes/NOTES.md"));
-        assert!(plan.moves.iter().any(|m| m.from == "scratch.tmp"));
-
-        // Dry run works before approval
-        let dry = execute_tidy_plan(&state, &plan.plan_id, true).unwrap();
-        assert_eq!(dry.status, "proposed");
-
-        // Real execution blocked before approval
-        assert!(execute_tidy_plan(&state, &plan.plan_id, false).is_err());
-
-        // Approve then execute in worktree
-        let approved = approve_tidy_plan(&state, &plan.plan_id, true).unwrap();
-        assert_eq!(approved.status, "approved");
-        let executed = execute_tidy_plan(&state, &plan.plan_id, false).unwrap();
-        assert_eq!(executed.status, "executed");
-
-        let wt_dir = repo.root.join(".pineburst-worktrees/librarian-tidy");
-        assert!(wt_dir.join("docs/notes/NOTES.md").is_file());
-        assert!(!wt_dir.join("NOTES.md").exists());
-        let wt_readme = std::fs::read_to_string(wt_dir.join("README.md")).unwrap();
-        assert!(wt_readme.contains("docs/notes/NOTES.md"));
-    }
-
-    #[test]
     fn diff_only_arch_guard_and_builtin_levers() {
         let repo = TempRepo::new("arch_guard");
         repo.init_git();
         // Large untouched file (15 lines > max_file_lines_on_growth=10) must NOT fail if untouched
-        let untouched_lines = (0..15).map(|i| format!("pub fn u_{i}() {{}}")).collect::<Vec<_>>().join("\n");
-        repo.write("src/still_untouched_big.rs", &format!("{untouched_lines}\n"));
+        let untouched_lines = (0..15)
+            .map(|i| format!("pub fn u_{i}() {{}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        repo.write(
+            "src/still_untouched_big.rs",
+            &format!("{untouched_lines}\n"),
+        );
         repo.write("src/untouched_big.rs", &format!("{untouched_lines}\n"));
         repo.write("src/ui/view.rs", "pub fn render() {}\n");
         repo.write("src/legacy/old.rs", "pub fn old() {}\n");
@@ -3078,17 +2722,25 @@ mod tests {
         repo.git(&["commit", "-m", "baseline"]);
 
         // Now modify ui/view.rs with a forbidden import, grow untouched_big.rs, and touch legacy/old.rs
-        repo.write("src/ui/view.rs", "use crate::db::pool;\npub fn render() {}\n");
-        repo.write("src/untouched_big.rs", &format!("{untouched_lines}\npub fn extra() {{}}\n"));
+        repo.write(
+            "src/ui/view.rs",
+            "use crate::db::pool;\npub fn render() {}\n",
+        );
+        repo.write(
+            "src/untouched_big.rs",
+            &format!("{untouched_lines}\npub fn extra() {{}}\n"),
+        );
         repo.write("src/legacy/old.rs", "pub fn old() { /* changed */ }\n");
 
         let mut cfg = PineburstConfig::default();
         cfg.architecture_guard.enabled = true;
         cfg.architecture_guard.max_file_lines_on_growth = 10;
-        cfg.architecture_guard.forbidden_imports.push(ForbiddenImportRule {
-            from: "src/ui/*".to_string(),
-            to: "crate::db".to_string(),
-        });
+        cfg.architecture_guard
+            .forbidden_imports
+            .push(ForbiddenImportRule {
+                from: "src/ui/*".to_string(),
+                to: "crate::db".to_string(),
+            });
         cfg.architecture_guard.do_not_mimic.push(DoNotMimicRule {
             pattern: "src/legacy/*".to_string(),
             reason: "Legacy".to_string(),
@@ -3102,17 +2754,24 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.path == "src/still_untouched_big.rs"));
-        assert!(guard_report.violations.iter().any(|v| v.rule == "forbidden_import"));
+        assert!(guard_report
+            .violations
+            .iter()
+            .any(|v| v.rule == "forbidden_import"));
         assert!(guard_report
             .violations
             .iter()
             .any(|v| v.rule == "max_file_lines_on_growth" && v.path == "src/untouched_big.rs"));
-        assert!(guard_report
-            .violations
-            .iter()
-            .any(|v| v.rule == "do_not_mimic" && v.prefer_instead.as_deref() == Some("src/hub.rs")));
+        assert!(
+            guard_report
+                .violations
+                .iter()
+                .any(|v| v.rule == "do_not_mimic"
+                    && v.prefer_instead.as_deref() == Some("src/hub.rs"))
+        );
 
-        let (passed_ag, _stdout, stderr) = run_builtin_lever(&state, "lever:arch-guard", None).unwrap();
+        let (passed_ag, _stdout, stderr) =
+            run_builtin_lever(&state, "lever:arch-guard", None).unwrap();
         assert!(!passed_ag);
         assert!(stderr.contains("forbidden_import"));
 

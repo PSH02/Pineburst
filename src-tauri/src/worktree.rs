@@ -1091,7 +1091,7 @@ pub async fn preflight_worktree(
             .protected_paths
             .clone();
         let mut preview = prepare_landing(&target.root, &target.path, &protected, true)?.preview;
-        preview.decision_summary = crate::reviews::build_decision_summary(
+        preview.decision_summary = crate::decision::build_decision_summary(
             &state,
             &crate::models::DecisionCardRequest {
                 worktree_path: Some(target.path.to_string_lossy().into_owned()),
@@ -1261,7 +1261,12 @@ pub fn ensure_feature_branch(
     }
 
     let exists = Command::new("git")
-        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{target}")])
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{target}"),
+        ])
         .current_dir(workspace_root)
         .status()
         .map(|s| s.success())
@@ -1346,13 +1351,7 @@ fn push_worktree_and_open_pr(
     )?;
 
     let use_automerge = req.automerge.unwrap_or(pr_automerge_default);
-    let pr_receipt_cfg = state
-        .config
-        .read()
-        .expect("config lock poisoned")
-        .pr_receipt
-        .clone();
-    let pr_body = crate::reviews::build_decision_summary(
+    let pr_body = crate::decision::build_decision_summary(
         state,
         &crate::models::DecisionCardRequest {
             worktree_path: Some(worktree_path.to_string_lossy().into_owned()),
@@ -1360,7 +1359,7 @@ fn push_worktree_and_open_pr(
             worker_id: req.worker_id.clone(),
         },
     )
-    .map(|summary| crate::reviews::render_pr_verification_receipt(&summary, &pr_receipt_cfg))
+    .map(|summary| crate::decision::render_pr_verification_receipt(&summary))
     .unwrap_or_else(|_| "Created by Pineburst Worktree Landing.".to_string());
 
     let mut gh_cmd = Command::new("gh");
@@ -1554,25 +1553,6 @@ pub async fn discard_worktree(
             message.push_str(&format!(" Cleanup incomplete. {err}"));
         }
         target.record(&state, WorktreeLandStatus::Discarded);
-        if state
-            .config
-            .read()
-            .expect("config lock poisoned")
-            .taste_compiler
-            .enabled
-        {
-            crate::taste_compiler::record_signal_silent(
-                &state,
-                crate::models::TasteSignalKind::WorktreeRejected,
-                format!(
-                    "Discarded worktree from worker {}",
-                    target.worker_id.as_deref().unwrap_or("unknown")
-                ),
-                Some(target.path.to_string_lossy().into_owned()),
-                None,
-                vec!["worktree_rejected".to_string()],
-            );
-        }
         let metadata = json!({
             "kind": "worktree_discarded", "worktree_path": target.path, "worker_id": target.worker_id,
             "job_id": target.job_id,
@@ -2140,7 +2120,10 @@ mod tests {
         std::fs::write(base.join(".pineburst/qa-history.json"), "[]").unwrap();
 
         let paths = status_paths(&base, true).unwrap();
-        assert!(paths.is_empty(), "expected clean target status, got {paths:?}");
+        assert!(
+            paths.is_empty(),
+            "expected clean target status, got {paths:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

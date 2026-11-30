@@ -5,13 +5,6 @@
     "label": "집중: {{worker}} · {{branch}}",
     "workspace": "워크스페이스"
   },
-  "review": {
-    "add": "리뷰",
-    "comment": "리뷰 코멘트 입력",
-    "open": "리뷰 · 미해결",
-    "count": "리뷰 ({{count}})",
-    "empty": "미해결 리뷰가 없습니다"
-  },
   "worktree": {
     "verifyFailed": "반영 후 검증 실패",
     "land": "반영",
@@ -105,7 +98,12 @@
     "copySelection": "에이전트용 복사",
     "copyDiff": "에이전트용 Diff 복사",
     "askAboutSelection": "선택 영역 질문하기",
-    "inlineNotes": "인라인 노트"
+    "inlineNotes": "인라인 노트",
+    "quickOpenPlaceholder": "파일·심볼 빠른 열기... (@ 입력 시 현재 파일 심볼)",
+    "quickOpenSymbolsEmpty": "이 파일에 인덱싱된 심볼이 없습니다",
+    "quickOpenFilesEmpty": "일치하는 파일이나 심볼이 없습니다",
+    "quickOpenHint": "클릭하여 빠른 열기 (Cmd/Ctrl+P)",
+    "semanticBreadcrumbTitle": "시맨틱 트리에서 포커스"
   },
   "branch": {
     "title": "Graph",
@@ -151,7 +149,14 @@
     "semFanIn": "피호출 {{count}}",
     "semSelectNode": "노드를 선택하면 요약과 근거가 표시됩니다.",
     "semLabelSource": "라벨 출처: {{source}}",
-    "semChanged": "변경 {{count}}"
+    "semChanged": "변경 {{count}}",
+    "traceHere": "여기서 추적",
+    "historyBack": "이전 그래프 (Alt+[)",
+    "historyForward": "다음 그래프 (Alt+])",
+    "semSearchPlaceholder": "노드명·요약·파일명·심볼명 검색",
+    "semSearchNoMatch": "일치하는 노드가 없습니다",
+    "semImpactedOnly": "변경 영향만",
+    "semAskNode": "질문"
   },
   "burst": {
     "title": "Burst",
@@ -242,7 +247,14 @@
     "copyQa": "에이전트용 Q&A 복사",
     "emptyTitle": "읽기 전용으로 무엇이든 물어보세요",
     "emptyHint": "파일 수정이나 워크트리 생성 없이 안전하게 코드베이스를 분석합니다.",
-    "noResponderError": "질문에 응답할 수 있는 대기 워커가 없습니다."
+    "noResponderError": "질문에 응답할 수 있는 대기 워커가 없습니다.",
+    "followUp": "이어 묻기",
+    "replyingTo": "이어서 질문: \"{{summary}}\"",
+    "saveNote": "노트 저장",
+    "savedNote": "저장됨",
+    "savedNoteToast": "리서치 노트 저장됨 · {{path}}",
+    "stepPrev": "이전 참조 위치",
+    "stepNext": "다음 참조 위치"
   },
   "copy": {
     "forAgent": "에이전트용 복사",
@@ -323,27 +335,6 @@
     "welcomeSubtitle": "MCP 또는 /pulse로 AI 코딩 에이전트를 연결하면 읽기·수정·심볼 그래프·검증된 워커 실행을 실시간으로 관찰할 수 있습니다.",
     "quickTip": "팁: 코드나 Stream 출력을 선택해 @path:line 컨텍스트와 함께 에이전트용으로 복사해 보세요."
   },
-  "gatekeeper": {
-    "title": "리소스 게이트키퍼",
-    "activeLeases": "활성 리스",
-    "releaseLease": "해제",
-    "leaseModeRead": "읽기",
-    "leaseModeWrite": "쓰기",
-    "leaseModeExclusive": "단독",
-    "noLeases": "활성 리스가 없습니다"
-  },
-  "proactive": {
-    "title": "선제적 프롬프트 도우미",
-    "snooze": "일시 중지",
-    "snoozed": "일시 중지됨",
-    "muteTrigger": "이 알림 끄기",
-    "copyPrompt": "에이전트용 프롬프트 복사",
-    "sendToBoard": "Board로 보내기",
-    "triggerThrashing": "반복 실패 감지",
-    "triggerPostMilestone": "마일스톤 후 점검",
-    "triggerHygieneAlert": "구조 위생 알림",
-    "triggerWelcomeBack": "복귀 브리핑"
-  },
   "projects": {
     "switcherLabel": "프로젝트 전환",
     "active": "활성",
@@ -400,5 +391,47 @@
       "failed": "실패",
       "cancelled": "취소됨"
     }
+  },
+  "refactor": {
+    "verification": "검증",
+    "steer": "방향 수정",
+    "send": "보내기",
+    "boardEmpty": "대화를 시작하거나 스웜을 실행하세요.",
+    "inspect": "살펴보기",
+    "log": "로그",
+    "verify": "검증",
+    "recipient": "수신자",
+    "everyone": "모두",
+    "message": "메시지",
+    "steerFix": "지시 / 수정",
+    "settings": "설정",
+    "darkTheme": "다크 테마",
+    "librarian": "코드 카탈로그 · 리서치",
+    "semantic_graph": "시맨틱 그래프",
+    "architecture_guard": "아키텍처 가드",
+    "cliInstalled": "CLI 연결됨",
+    "installCli": "CLI 링크 설치",
+    "connectAgents": "에이전트 연결",
+    "teachDiff": "이 Diff 설명하기",
+    "mustFix": "필수 수정",
+    "consider": "검토할 제안",
+    "dismissed": "기각한 오탐",
+    "absorb": "다른 후보의 유용한 아이디어 흡수",
+    "loserNotes": "보강 패스에 전달할 지시 (선택)",
+    "parked": "대기",
+    "how": "How · 실행 흐름",
+    "why": "Why · 설계 의도",
+    "teach": "Teach · 변경 해설",
+    "detect": "워커 자동 감지",
+    "role": "역할",
+    "tier": "모델 티어",
+    "fallback": "폴백 워커",
+    "verifyCommand": "검증 명령",
+    "recentFolders": "최근 폴더",
+    "openFolder": "폴더 열기",
+    "liveSwarm": "실시간 스웜",
+    "coordinator": "코디네이터",
+    "workers": "워커",
+    "verifier": "검증기"
   }
 }

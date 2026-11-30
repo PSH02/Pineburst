@@ -1,41 +1,29 @@
 import { useEffect, useSyncExternalStore } from "react";
 import {
-  approveTidyPlan as apiApproveTidyPlan,
   askQuestion as apiAskQuestion,
-  compileTasteRules as apiCompileTasteRules,
-  decideTasteRule as apiDecideTasteRule,
   deleteQaEntry as apiDeleteQaEntry,
-  discardSpeculativeItem as apiDiscardSpeculativeItem,
   dispatchRace as apiDispatchRace,
+  getDecisionCard as apiGetDecisionCard,
+  orchestrationAction as apiOrchestrationAction,
+  pinQaEntry as apiPinQaEntry,
+  runAdversarialVerify as apiRunAdversarialVerify,
+  selectRaceWinner as apiSelectRaceWinner,
+  startOrchestrationRun as apiStartOrchestrationRun,
+  switchProject as apiSwitchProject,
+  switchWorkspace as apiSwitchWorkspace,
+  updateConfig as apiUpdateConfig,
   dispatchWorker,
   getCatalog,
-  getDecisionCard as apiGetDecisionCard,
   getFile,
   getSnapshot,
-  hideProject as apiHideProject,
   listWorkers,
-  muteProactiveTrigger as apiMuteProactiveTrigger,
-  pinProject as apiPinProject,
-  pinQaEntry as apiPinQaEntry,
   postBoardMessage,
-  createReview,
-  recordTasteSignal as apiRecordTasteSignal,
-  releaseLease as apiReleaseLease,
   removeWorker,
   rerunWorkerVerify,
   resetWorker,
-  runAdversarialVerify as apiRunAdversarialVerify,
   runBurstCommand,
-  selectRaceWinner as apiSelectRaceWinner,
-  snoozeProactive as apiSnoozeProactive,
   subscribeEvents,
-  switchProject as apiSwitchProject,
-  switchWorkspace as apiSwitchWorkspace,
-  toggleProactive as apiToggleProactive,
   toggleWorker,
-  updateConfig as apiUpdateConfig,
-  orchestrationAction as apiOrchestrationAction,
-  startOrchestrationRun as apiStartOrchestrationRun,
 } from "../lib/api";
 import type {
   AdversarialGateResult,
@@ -43,16 +31,13 @@ import type {
   AgentSession,
   AskRequest,
   BoardMessage,
-  CostSavingsReport,
-  CreateReviewRequest,
-  DecisionCardRequest,
-  DecisionSummary,
-  ReviewItem,
   BoardPostRequest,
   BranchGraph,
   BurstWidget,
   CatalogSnapshot,
   CodeLocation,
+  DecisionCardRequest,
+  DecisionSummary,
   DispatchWorkerRequest,
   DispatchWorkerResponse,
   FilePayload,
@@ -60,9 +45,11 @@ import type {
   HubStateSnapshot,
   InlineNote,
   LineDiff,
+  OrchestrationAction,
+  OrchestrationActionRequest,
+  OrchestrationRun,
+  OrchestrationRunRequest,
   PineburstConfig,
-  ProactiveStatus,
-  ProactiveTriggerId,
   ProjectRegistrySnapshot,
   PulseCursor,
   QaContext,
@@ -70,49 +57,23 @@ import type {
   RaceDispatchRequest,
   RaceSelectWinnerRequest,
   RaceSession,
-  RecordTasteSignalRequest,
   RerunVerifyRequest,
-  ResourceLease,
   RunCommandRequest,
-  SpeculativeItem,
+  SemanticGraph,
+  SemanticGraphProgress,
   StreamRun,
-  TasteCompileReport,
-  TasteRule,
-  TasteRuleDecisionRequest,
-  TidyPlan,
   TrajectoryEvent,
   WorkerJob,
   WorkerPoolSnapshot,
   WorkerView,
-  SemanticGraph,
-  SemanticGraphProgress,
-  OrchestrationAction,
-  OrchestrationRun,
-  OrchestrationRunRequest,
 } from "../types/pineburst";
 
 export type CenterMode = "code" | "branch" | "split";
 export type HubFollowMode = "follow" | "pin";
 export type ThemeMode = "dark" | "light";
 export type HubTab = "agents" | "board" | "ask";
-export type UiMode = "clean" | "workbench";
 
 const THEME_STORAGE_KEY = "pineburst-theme";
-const UI_MODE_STORAGE_KEY = "pineburst-ui-mode";
-
-function readInitialUiMode(): UiMode {
-  if (typeof window !== "undefined") {
-    try {
-      const stored = window.localStorage.getItem(UI_MODE_STORAGE_KEY);
-      if (stored === "clean" || stored === "workbench") {
-        return stored;
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return "clean";
-}
 
 function readInitialTheme(): ThemeMode {
   if (typeof document !== "undefined") {
@@ -161,7 +122,6 @@ export const DEFAULT_DESTRUCTIVE_PATTERNS = [
 
 export interface HubStoreState {
   theme: ThemeMode;
-  uiMode: UiMode;
   connected: boolean;
   error: string | null;
   workspaceRoot: string;
@@ -186,18 +146,13 @@ export interface HubStoreState {
   streams: StreamRun[];
   activeStreamId: string | null;
   streamDrawerOpen: boolean;
-  burstCollapsed: boolean;
-  burstManuallyCollapsed: boolean;
   board: BoardMessage[];
-  reviews: ReviewItem[];
   focusedJobId: string | null;
   trajectory: TrajectoryEvent[];
   replayEvent: TrajectoryEvent | null;
   workerPool: WorkerPoolSnapshot;
   qaHistory: QaEntry[];
-  leases: ResourceLease[];
   catalog: CatalogSnapshot | null;
-  proactiveStatus: ProactiveStatus | null;
   activePlaybook: string | null;
   projectRegistry: ProjectRegistrySnapshot;
   askContext: QaContext | null;
@@ -205,9 +160,6 @@ export interface HubStoreState {
   activeHubTab: HubTab;
   races: RaceSession[];
   orchestrationRuns: OrchestrationRun[];
-  tasteRules: TasteRule[];
-  speculativeInbox: SpeculativeItem[];
-  costSavings: CostSavingsReport | null;
   config: PineburstConfig;
   pendingDestructive: RunCommandRequest | null;
   commandError: string | null;
@@ -226,7 +178,6 @@ const DEFAULT_PROJECT_REGISTRY: ProjectRegistrySnapshot = {
 
 const initialState: HubStoreState = {
   theme: initialTheme,
-  uiMode: readInitialUiMode(),
   connected: false,
   error: null,
   workspaceRoot: "",
@@ -250,18 +201,13 @@ const initialState: HubStoreState = {
   streams: [],
   activeStreamId: null,
   streamDrawerOpen: false,
-  burstCollapsed: true,
-  burstManuallyCollapsed: false,
   board: [],
-  reviews: [],
   focusedJobId: null,
   trajectory: [],
   replayEvent: null,
   workerPool: DEFAULT_WORKER_POOL,
   qaHistory: [],
-  leases: [],
   catalog: null,
-  proactiveStatus: null,
   activePlaybook: null,
   projectRegistry: DEFAULT_PROJECT_REGISTRY,
   askContext: null,
@@ -269,13 +215,10 @@ const initialState: HubStoreState = {
   activeHubTab: "agents",
   races: [],
   orchestrationRuns: [],
-  tasteRules: [],
-  speculativeInbox: [],
-  costSavings: null,
   config: {
-    presets: [],
+    levers: [],
     lsp: {},
-    hooks: { enabled: false, auto_follow: false, destructive_patterns: [] },
+    hooks: { enabled: false, destructive_patterns: [] },
   },
   pendingDestructive: null,
   commandError: null,
@@ -319,7 +262,9 @@ export function findMatchedDestructivePattern(
     }
   }
   // Check regex variants like `rm -fr` or `git push ... --force`
-  if (/\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r/i.test(command)) {
+  if (
+    /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r/i.test(command)
+  ) {
     return "rm -rf";
   }
   if (/\bgit\s+push\b[^\n]*(\s-f\b|--force\b)/i.test(command)) {
@@ -332,7 +277,10 @@ function noteDedupeKey(note: InlineNote): string {
   return `${note.agent_id}::${note.path}::${note.start_line}::${note.end_line}::${note.title ?? ""}::${note.note}`;
 }
 
-function mergeFileWithLiveState(file: FilePayload, state: HubStoreState): FilePayload {
+function mergeFileWithLiveState(
+  file: FilePayload,
+  state: HubStoreState,
+): FilePayload {
   const effectiveWorktree = file.worktree_path ?? state.workspaceRoot;
   const livePulses = state.pulses.filter(
     (p) =>
@@ -386,7 +334,10 @@ function mergeFileWithLiveState(file: FilePayload, state: HubStoreState): FilePa
   };
 }
 
-function upsertStreamRun(streams: StreamRun[], incoming: StreamRun): StreamRun[] {
+function upsertStreamRun(
+  streams: StreamRun[],
+  incoming: StreamRun,
+): StreamRun[] {
   const idx = streams.findIndex((s) => s.run_id === incoming.run_id);
   if (idx < 0) {
     return [incoming, ...streams];
@@ -433,9 +384,11 @@ function sortAndCapWorkerJobs(jobs: WorkerJob[]): WorkerJob[] {
 }
 
 function jobStream(job: WorkerJob): string | null {
-  return (job.status === "failed"
-    ? job.verify_stream_id ?? job.stream_run_id
-    : job.stream_run_id ?? job.verify_stream_id) ?? null;
+  return (
+    (job.status === "failed"
+      ? (job.verify_stream_id ?? job.stream_run_id)
+      : (job.stream_run_id ?? job.verify_stream_id)) ?? null
+  );
 }
 
 function jobPath(job: WorkerJob): string | null {
@@ -444,12 +397,16 @@ function jobPath(job: WorkerJob): string | null {
 
 function openJobFile(job: WorkerJob) {
   const path = jobPath(job);
-  if (path) hubActions.jumpToLocation({
-    path,
-    agent_id: job.worktree_path ? undefined : "hub",
-    worktree_path: job.land_status === "landed" || job.land_status === "discarded" ? undefined : job.worktree_path ?? undefined,
-    branch_name: job.branch_name ?? undefined,
-  });
+  if (path)
+    hubActions.jumpToLocation({
+      path,
+      agent_id: job.worktree_path ? undefined : "hub",
+      worktree_path:
+        job.land_status === "landed" || job.land_status === "discarded"
+          ? undefined
+          : (job.worktree_path ?? undefined),
+      branch_name: job.branch_name ?? undefined,
+    });
 }
 
 function upsertWorkerJob(jobs: WorkerJob[], incoming: WorkerJob): WorkerJob[] {
@@ -472,7 +429,9 @@ function upsertWorkerView(
   return [...workers, incoming];
 }
 
-function normalizeWorkerPool(pool?: WorkerPoolSnapshot | null): WorkerPoolSnapshot {
+function normalizeWorkerPool(
+  pool?: WorkerPoolSnapshot | null,
+): WorkerPoolSnapshot {
   if (!pool) return DEFAULT_WORKER_POOL;
   return {
     enabled: pool.enabled,
@@ -528,30 +487,20 @@ function applySnapshot(snap: HubStateSnapshot): void {
       notes: snap.notes,
       activeBranch: snap.active_branch,
       widgets: snap.widgets,
-      burstCollapsed:
-        snap.widgets.length > 0 && !prev.burstManuallyCollapsed
-          ? false
-          : prev.burstCollapsed,
       streams: snap.streams,
       activeStreamId: workspaceChanged
         ? (snap.streams[0]?.run_id ?? null)
         : (prev.activeStreamId ?? snap.streams[0]?.run_id ?? null),
       board: snap.board ?? [],
-      reviews: snap.reviews ?? [],
       focusedJobId: workspaceChanged ? null : prev.focusedJobId,
       trajectory: (snap.trajectory ?? []).slice(-1000),
       workerPool: normalizeWorkerPool(snap.worker_pool),
       qaHistory: snap.qa_history ?? [],
-      leases: snap.leases ?? [],
       catalog: workspaceChanged ? null : prev.catalog,
-      proactiveStatus: snap.proactive_status ?? null,
       activePlaybook: snap.active_playbook ?? null,
       projectRegistry: snap.project_registry ?? DEFAULT_PROJECT_REGISTRY,
       races: snap.races ?? [],
       orchestrationRuns: snap.orchestration_runs ?? [],
-      tasteRules: snap.taste_rules ?? [],
-      speculativeInbox: snap.speculative_inbox ?? [],
-      costSavings: snap.cost_savings ?? null,
       config: snap.config,
     };
   });
@@ -594,7 +543,8 @@ function applyEvent(event: HubEvent): void {
 
       setStore((prev) => {
         shouldFollow =
-          prev.focusedJobId === null && prev.followMode === "follow" &&
+          prev.focusedJobId === null &&
+          prev.followMode === "follow" &&
           (prev.selectedAgentId === null ||
             prev.selectedAgentId === location.agent_id);
 
@@ -686,9 +636,7 @@ function applyEvent(event: HubEvent): void {
           activeFile = {
             ...activeFile,
             pulses:
-              pulse.path === activeFile.path
-                ? [...filtered, pulse]
-                : filtered,
+              pulse.path === activeFile.path ? [...filtered, pulse] : filtered,
           };
         }
 
@@ -715,7 +663,10 @@ function applyEvent(event: HubEvent): void {
       break;
 
     case "worktree_updated":
-      setStore((prev) => ({ ...prev, worktreeRevision: !prev.worktreeRevision }));
+      setStore((prev) => ({
+        ...prev,
+        worktreeRevision: !prev.worktreeRevision,
+      }));
       break;
 
     case "worktree_diff_updated": {
@@ -752,7 +703,9 @@ function applyEvent(event: HubEvent): void {
         connected: true,
         activeBranch: event.payload,
         centerMode:
-          prev.focusedJobId === null && prev.followMode === "follow" && prev.centerMode === "code"
+          prev.focusedJobId === null &&
+          prev.followMode === "follow" &&
+          prev.centerMode === "code"
             ? "branch"
             : prev.centerMode,
       }));
@@ -762,7 +715,10 @@ function applyEvent(event: HubEvent): void {
       const progress = event.payload;
       setStore((prev) => ({
         ...prev,
-        semanticProgress: progress.phase === "done" || progress.phase === "stale" ? null : progress,
+        semanticProgress:
+          progress.phase === "done" || progress.phase === "stale"
+            ? null
+            : progress,
         semanticGraphs: progress.graph
           ? { ...prev.semanticGraphs, [progress.scope]: progress.graph }
           : prev.semanticGraphs,
@@ -783,9 +739,6 @@ function applyEvent(event: HubEvent): void {
           ...prev,
           connected: true,
           widgets,
-          burstCollapsed: prev.burstManuallyCollapsed
-            ? prev.burstCollapsed
-            : false,
         };
       });
       break;
@@ -799,17 +752,24 @@ function applyEvent(event: HubEvent): void {
           ...prev,
           connected: true,
           widgets,
-          burstCollapsed:
-            widgets.length === 0 ? true : prev.burstCollapsed,
         };
       });
       break;
 
     case "stream_started":
       setStore((prev) => {
-        const focused = prev.workerPool.jobs.find((job) => job.job_id === prev.focusedJobId);
-        const worker = focused && prev.workerPool.workers.find((worker) => worker.id === focused.worker_id);
-        const show = !focused || event.payload.label === `Land · ${worker?.display_name ?? focused.worker_id}`;
+        const focused = prev.workerPool.jobs.find(
+          (job) => job.job_id === prev.focusedJobId,
+        );
+        const worker =
+          focused &&
+          prev.workerPool.workers.find(
+            (worker) => worker.id === focused.worker_id,
+          );
+        const show =
+          !focused ||
+          event.payload.label ===
+            `Land · ${worker?.display_name ?? focused.worker_id}`;
         return {
           ...prev,
           connected: true,
@@ -852,7 +812,9 @@ function applyEvent(event: HubEvent): void {
     case "board_posted":
     case "board_message_updated":
       setStore((prev) => {
-        const index = prev.board.findIndex((item) => item.id === event.payload.id);
+        const index = prev.board.findIndex(
+          (item) => item.id === event.payload.id,
+        );
         const board = (
           index < 0
             ? [...prev.board, event.payload]
@@ -860,10 +822,6 @@ function applyEvent(event: HubEvent): void {
         ).slice(-500);
         return { ...prev, connected: true, board };
       });
-      break;
-
-    case "reviews_updated":
-      setStore((prev) => ({ ...prev, reviews: event.payload }));
       break;
 
     case "trajectory_recorded":
@@ -881,16 +839,10 @@ function applyEvent(event: HubEvent): void {
 
     case "config_updated":
       setStore((prev) => {
-        const nextProactiveEnabled = event.payload.proactive?.enabled;
-        const nextProactiveStatus =
-          prev.proactiveStatus && nextProactiveEnabled !== undefined
-            ? { ...prev.proactiveStatus, enabled: nextProactiveEnabled }
-            : prev.proactiveStatus;
         return {
           ...prev,
           connected: true,
           config: event.payload,
-          proactiveStatus: nextProactiveStatus,
         };
       });
       break;
@@ -905,19 +857,28 @@ function applyEvent(event: HubEvent): void {
 
     case "worker_job_updated": {
       const job = event.payload;
-      const previous = storeState.workerPool.jobs.find((item) => item.job_id === job.job_id);
+      const previous = storeState.workerPool.jobs.find(
+        (item) => item.job_id === job.job_id,
+      );
       const focused = storeState.focusedJobId === job.job_id;
       const streamChanged = !previous || jobStream(previous) !== jobStream(job);
       setStore((prev) => ({
         ...prev,
         connected: true,
-        activeStreamId: focused && streamChanged ? (jobStream(job) ?? prev.activeStreamId) : prev.activeStreamId,
+        activeStreamId:
+          focused && streamChanged
+            ? (jobStream(job) ?? prev.activeStreamId)
+            : prev.activeStreamId,
         workerPool: {
           ...prev.workerPool,
           jobs: upsertWorkerJob(prev.workerPool.jobs, job),
         },
       }));
-      if (focused && (jobPath(job) !== (previous && jobPath(previous)) || job.land_status !== previous?.land_status)) {
+      if (
+        focused &&
+        (jobPath(job) !== (previous && jobPath(previous)) ||
+          job.land_status !== previous?.land_status)
+      ) {
         openJobFile(job);
       }
       break;
@@ -965,29 +926,12 @@ function applyEvent(event: HubEvent): void {
         connected: true,
         workspaceRoot: event.payload.workspace_root,
         focusedJobId: null,
-        reviews: [],
         activeFile:
           prev.workspaceRoot !== event.payload.workspace_root
             ? null
             : prev.activeFile,
       }));
       void hubActions.refreshSnapshot();
-      break;
-
-    case "leases_updated":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        leases: event.payload,
-      }));
-      break;
-
-    case "proactive_status_updated":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        proactiveStatus: event.payload,
-      }));
       break;
 
     case "project_registry_updated":
@@ -1008,7 +952,9 @@ function applyEvent(event: HubEvent): void {
 
     case "race_updated":
       setStore((prev) => {
-        const idx = prev.races.findIndex((r) => r.race_id === event.payload.race_id);
+        const idx = prev.races.findIndex(
+          (r) => r.race_id === event.payload.race_id,
+        );
         const races =
           idx >= 0
             ? prev.races.map((r, i) => (i === idx ? event.payload : r))
@@ -1017,7 +963,6 @@ function applyEvent(event: HubEvent): void {
           ...prev,
           connected: true,
           races: races.slice(0, 50),
-          burstCollapsed: prev.burstManuallyCollapsed ? prev.burstCollapsed : false,
         };
       });
       break;
@@ -1026,31 +971,10 @@ function applyEvent(event: HubEvent): void {
       setStore((prev) => ({
         ...prev,
         connected: true,
-        orchestrationRuns: upsertOrchestrationRun(prev.orchestrationRuns, event.payload),
-      }));
-      break;
-
-    case "taste_rules_updated":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        tasteRules: event.payload,
-      }));
-      break;
-
-    case "speculative_inbox_updated":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        speculativeInbox: event.payload,
-      }));
-      break;
-
-    case "cost_savings_updated":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        costSavings: event.payload,
+        orchestrationRuns: upsertOrchestrationRun(
+          prev.orchestrationRuns,
+          event.payload,
+        ),
       }));
       break;
   }
@@ -1114,7 +1038,9 @@ export const hubActions = {
       setStore((prev) => ({ ...prev, focusedJobId: null }));
       return;
     }
-    const job = storeState.workerPool.jobs.find((item) => item.job_id === jobId);
+    const job = storeState.workerPool.jobs.find(
+      (item) => item.job_id === jobId,
+    );
     if (!job) return;
     const runId = jobStream(job);
     setStore((prev) => ({
@@ -1127,29 +1053,12 @@ export const hubActions = {
     openJobFile(job);
   },
 
-  async addReview(request: CreateReviewRequest): Promise<ReviewItem> {
-    const workspace = storeState.workspaceRoot;
-    const item = await createReview(request);
-    setStore((prev) => prev.workspaceRoot === workspace && !prev.reviews.some((review) => review.id === item.id)
-      ? { ...prev, reviews: [...prev.reviews, item] }
-      : prev);
-    return item;
-  },
-
   setActiveStreamId(runId: string | null) {
     setStore((prev) => ({ ...prev, activeStreamId: runId }));
   },
 
   setStreamDrawerOpen(open: boolean) {
     setStore((prev) => ({ ...prev, streamDrawerOpen: open }));
-  },
-
-  setBurstCollapsed(collapsed: boolean) {
-    setStore((prev) => ({
-      ...prev,
-      burstCollapsed: collapsed,
-      burstManuallyCollapsed: collapsed,
-    }));
   },
 
   selectLocation(location: CodeLocation) {
@@ -1247,11 +1156,7 @@ export const hubActions = {
         activeLocation: replayLocation,
       };
     });
-    void loadActiveFile(
-      ev.path,
-      ev.agent_id,
-      ev.worktree_path ?? undefined,
-    );
+    void loadActiveFile(ev.path, ev.agent_id, ev.worktree_path ?? undefined);
   },
 
   clearFinishedStreams() {
@@ -1265,7 +1170,7 @@ export const hubActions = {
         streams,
         activeStreamId: activeStillExists
           ? prev.activeStreamId
-          : streams[0]?.run_id ?? null,
+          : (streams[0]?.run_id ?? null),
       };
     });
   },
@@ -1368,18 +1273,7 @@ export const hubActions = {
   },
 
   cancelPendingDestructive() {
-    const denied = storeState.pendingDestructive;
     setStore((prev) => ({ ...prev, pendingDestructive: null }));
-    if (denied?.command) {
-      void apiRecordTasteSignal({
-        kind: "destructive_denied",
-        summary: `Denied destructive command: ${denied.command}`,
-        snippet: denied.command,
-        tags: ["destructive_denied"],
-      }).catch(() => {
-        // ignore if offline
-      });
-    }
   },
 
   async confirmPendingDestructive(): Promise<void> {
@@ -1536,42 +1430,6 @@ export const hubActions = {
     return removed;
   },
 
-  async releaseLease(leaseId: string): Promise<boolean> {
-    const removed = await apiReleaseLease(leaseId);
-    if (removed) {
-      setStore((prev) => ({
-        ...prev,
-        leases: prev.leases.filter((l) => l.lease_id !== leaseId),
-      }));
-    }
-    return removed;
-  },
-
-  async approveTidyPlan(planId: string, approved: boolean): Promise<TidyPlan> {
-    return apiApproveTidyPlan(planId, approved);
-  },
-
-  async toggleProactive(enabled: boolean): Promise<ProactiveStatus> {
-    const status = await apiToggleProactive(enabled);
-    setStore((prev) => ({ ...prev, proactiveStatus: status }));
-    return status;
-  },
-
-  async snoozeProactive(minutes: number): Promise<ProactiveStatus> {
-    const status = await apiSnoozeProactive(minutes);
-    setStore((prev) => ({ ...prev, proactiveStatus: status }));
-    return status;
-  },
-
-  async muteProactiveTrigger(
-    triggerId: ProactiveTriggerId,
-    muted: boolean,
-  ): Promise<ProactiveStatus> {
-    const status = await apiMuteProactiveTrigger(triggerId, muted);
-    setStore((prev) => ({ ...prev, proactiveStatus: status }));
-    return status;
-  },
-
   async switchProject(projectId: string): Promise<HubStateSnapshot> {
     const snap = await apiSwitchProject(projectId);
     applySnapshot(snap);
@@ -1607,61 +1465,21 @@ export const hubActions = {
   ): Promise<PineburstConfig> {
     const saved = await apiUpdateConfig(config);
     setStore((prev) => {
-      const nextProactiveEnabled = saved.proactive?.enabled;
-      const nextProactiveStatus =
-        prev.proactiveStatus && nextProactiveEnabled !== undefined
-          ? { ...prev.proactiveStatus, enabled: nextProactiveEnabled }
-          : prev.proactiveStatus;
       return {
         ...prev,
         config: saved,
-        proactiveStatus: nextProactiveStatus,
       };
     });
     return saved;
-  },
-
-  async pinProject(
-    id: string,
-    pinned: boolean,
-  ): Promise<ProjectRegistrySnapshot> {
-    const registry = await apiPinProject(id, pinned);
-    setStore((prev) => ({ ...prev, projectRegistry: registry }));
-    return registry;
-  },
-
-  async hideProject(
-    id: string,
-    hidden: boolean,
-  ): Promise<ProjectRegistrySnapshot> {
-    const registry = await apiHideProject(id, hidden);
-    setStore((prev) => ({ ...prev, projectRegistry: registry }));
-    return registry;
-  },
-
-  setUiMode(mode: UiMode) {
-    if (typeof window !== "undefined") {
-      try {
-        window.localStorage.setItem(UI_MODE_STORAGE_KEY, mode);
-      } catch {
-        // ignore
-      }
-    }
-    setStore((prev) => ({
-      ...prev,
-      uiMode: mode,
-    }));
-  },
-
-  toggleUiMode() {
-    hubActions.setUiMode(storeState.uiMode === "clean" ? "workbench" : "clean");
   },
 
   async fetchDecisionCard(req: DecisionCardRequest): Promise<DecisionSummary> {
     return apiGetDecisionCard(req);
   },
 
-  async startOrchestrationRun(req: OrchestrationRunRequest): Promise<OrchestrationRun> {
+  async startOrchestrationRun(
+    req: OrchestrationRunRequest,
+  ): Promise<OrchestrationRun> {
     const run = await apiStartOrchestrationRun(req);
     setStore((prev) => ({
       ...prev,
@@ -1670,12 +1488,76 @@ export const hubActions = {
     return run;
   },
 
+  openTeachDiff(summary: DecisionSummary) {
+    const path = summary.changed_files[0];
+    if (!path) return;
+    const proof = summary.proofs.find((p) => p.kind === "diff_snapshot");
+    hubActions.openQuickAsk({
+      path,
+      start_line: 1,
+      end_line: 1,
+      mode: "teach",
+      prompt: "Explain this diff and its key design decisions.",
+      snippet: [
+        summary.headline,
+        ...summary.top_decisions.map((d) => `${d.title}: ${d.impact}`),
+        ...summary.changed_files.map((p) => `@${p}:1`),
+        proof?.before_snapshot,
+        proof?.after_snapshot,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    });
+  },
+
+  async steerFix(
+    context: QaContext,
+    instruction: string,
+    workerId?: string,
+  ): Promise<unknown> {
+    const run = storeState.orchestrationRuns.find(
+      (r) =>
+        !["failed", "cancelled", "ready_to_land"].includes(r.phase) &&
+        r.subtasks.some((s) =>
+          workerId
+            ? s.worker_id === workerId
+            : s.changed_files.includes(context.path),
+        ),
+    );
+    const subtask = run?.subtasks.find((s) =>
+      workerId
+        ? s.worker_id === workerId
+        : s.changed_files.includes(context.path),
+    );
+    const text = `${instruction}\n@${context.path}:${context.start_line}-${context.end_line}\n${context.snippet ?? ""}`;
+    if (run && subtask)
+      return hubActions.orchestrationAction(run.run_id, "steer", undefined, {
+        target_subtask_id: subtask.subtask_id,
+        instruction: text,
+      });
+    return hubActions.postBoard({
+      from_agent: "user",
+      to_agent: workerId ?? null,
+      content: text,
+      related_path: context.path,
+    });
+  },
+
   async orchestrationAction(
     runId: string,
     action: OrchestrationAction,
     note?: string,
+    options?: Pick<
+      OrchestrationActionRequest,
+      "target_subtask_id" | "instruction"
+    >,
   ): Promise<OrchestrationRun> {
-    const run = await apiOrchestrationAction(runId, { action, note: note ?? null });
+    const run = await apiOrchestrationAction(runId, {
+      action,
+      note: note ?? null,
+      ...options,
+      wait_for_result: false,
+    });
     setStore((prev) => ({
       ...prev,
       orchestrationRuns: upsertOrchestrationRun(prev.orchestrationRuns, run),
@@ -1684,7 +1566,6 @@ export const hubActions = {
   },
 
   async dispatchRace(req: RaceDispatchRequest): Promise<RaceSession> {
-    setStore((prev) => ({ ...prev, burstCollapsed: false }));
     const session = await apiDispatchRace(req);
     setStore((prev) => {
       const idx = prev.races.findIndex((r) => r.race_id === session.race_id);
@@ -1704,7 +1585,9 @@ export const hubActions = {
     const session = await apiSelectRaceWinner(raceId, req);
     setStore((prev) => ({
       ...prev,
-      races: prev.races.map((r) => (r.race_id === session.race_id ? session : r)),
+      races: prev.races.map((r) =>
+        r.race_id === session.race_id ? session : r,
+      ),
     }));
     return session;
   },
@@ -1713,39 +1596,6 @@ export const hubActions = {
     req: AdversarialVerifyRequest,
   ): Promise<AdversarialGateResult> {
     return apiRunAdversarialVerify(req);
-  },
-
-  async compileTaste(minOccurrences?: number): Promise<TasteCompileReport> {
-    const report = await apiCompileTasteRules(minOccurrences);
-    setStore((prev) => ({ ...prev, tasteRules: report.all_rules }));
-    return report;
-  },
-
-  async decideTasteRule(
-    id: string,
-    req: TasteRuleDecisionRequest,
-  ): Promise<TasteRule> {
-    const updated = await apiDecideTasteRule(id, req);
-    setStore((prev) => ({
-      ...prev,
-      tasteRules: prev.tasteRules.map((r) => (r.id === updated.id ? updated : r)),
-    }));
-    return updated;
-  },
-
-  async recordTasteSignal(req: RecordTasteSignalRequest): Promise<void> {
-    await apiRecordTasteSignal(req);
-  },
-
-  async discardSpeculative(id: string): Promise<boolean> {
-    const ok = await apiDiscardSpeculativeItem(id);
-    if (ok) {
-      setStore((prev) => ({
-        ...prev,
-        speculativeInbox: prev.speculativeInbox.filter((i) => i.id !== id),
-      }));
-    }
-    return ok;
   },
 };
 
@@ -1757,7 +1607,6 @@ export function useHubStoreSnapshot(): HubStoreState {
     },
     () => storeState,
   );
-
 }
 
 export function useHubStore(): HubStoreState {

@@ -298,7 +298,10 @@ pub fn maybe_reload_config(state: &HubState, path: &Path) {
         let old_cfg = state.config.read().expect("config lock poisoned");
         let old_val = serde_json::to_value(&*old_cfg).ok();
         let new_val = serde_json::to_value(&new_cfg).ok();
-        (old_val != new_val, old_cfg.worker_pool != new_cfg.worker_pool)
+        (
+            old_val != new_val,
+            old_cfg.worker_pool != new_cfg.worker_pool,
+        )
     };
 
     if cfg_changed {
@@ -695,7 +698,6 @@ pub fn spawn_watcher(state: Arc<HubState>) {
                                                             != Some(crate::config::CONFIG_FILE_NAME)
                                                         {
                                                             let norm = st.normalize_path(&path.to_string_lossy());
-                                                            crate::proactive::scan_file_for_todo_pine(st.clone(), &path, &norm);
                                                             crate::branch::semantic::on_file_saved(st.clone(), &norm);
                                                             let _ = crate::librarian::refresh_catalog_entry(
                                                                 &st,
@@ -803,15 +805,15 @@ mod tests {
         let diffs = compute_line_diffs(baseline, current);
 
         assert!(
-            diffs
-                .iter()
-                .any(|d| d.line == 2 && d.kind == LineDiffKind::Modified && d.old_text.as_deref() == Some("beta")),
+            diffs.iter().any(|d| d.line == 2
+                && d.kind == LineDiffKind::Modified
+                && d.old_text.as_deref() == Some("beta")),
             "expected line 2 modified, got: {diffs:?}"
         );
         assert!(
-            diffs
-                .iter()
-                .any(|d| d.line == 4 && d.kind == LineDiffKind::Deleted && d.old_text.as_deref() == Some("delta")),
+            diffs.iter().any(|d| d.line == 4
+                && d.kind == LineDiffKind::Deleted
+                && d.old_text.as_deref() == Some("delta")),
             "expected delta deleted at line 4, got: {diffs:?}"
         );
         assert!(
@@ -853,7 +855,9 @@ mod tests {
         assert!(is_ignored_path(Path::new("src-tauri/target/debug/pine")));
         assert!(is_ignored_path(Path::new("/repo/dist/assets/app.js")));
         assert!(is_ignored_path(Path::new(".pineburst-tmp/run.log")));
-        assert!(is_ignored_path(Path::new("/repo/.pineburst-worktrees/w1/src/lib.rs")));
+        assert!(is_ignored_path(Path::new(
+            "/repo/.pineburst-worktrees/w1/src/lib.rs"
+        )));
 
         assert!(!is_ignored_path(Path::new("src-tauri/src/watcher.rs")));
         assert!(!is_ignored_path(Path::new("src/components/CodeViewer.tsx")));
@@ -889,7 +893,8 @@ mod tests {
 
     #[test]
     fn test_capture_baseline_and_handle_file_change() {
-        let dir = std::env::temp_dir().join(format!("pineburst-watcher-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("pineburst-watcher-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("sample.rs");
         std::fs::write(&file_path, "fn main() {\n    println!(\"v1\");\n}\n").unwrap();
@@ -903,12 +908,20 @@ mod tests {
         assert!(!state.diffs.contains_key("sample.rs"));
 
         // Modify file on disk -> computes diffs and emits FileDiffUpdated
-        std::fs::write(&file_path, "fn main() {\n    println!(\"v2\");\n    let x = 1;\n}\n").unwrap();
+        std::fs::write(
+            &file_path,
+            "fn main() {\n    println!(\"v2\");\n    let x = 1;\n}\n",
+        )
+        .unwrap();
         handle_file_change(&state, &file_path);
 
         let diffs = state.diffs.get("sample.rs").unwrap();
-        assert!(diffs.iter().any(|d| d.line == 2 && d.kind == LineDiffKind::Modified));
-        assert!(diffs.iter().any(|d| d.line == 3 && d.kind == LineDiffKind::Added));
+        assert!(diffs
+            .iter()
+            .any(|d| d.line == 2 && d.kind == LineDiffKind::Modified));
+        assert!(diffs
+            .iter()
+            .any(|d| d.line == 3 && d.kind == LineDiffKind::Added));
 
         let ev = rx.try_recv().expect("expected HubEvent::FileDiffUpdated");
         match ev {
@@ -924,17 +937,14 @@ mod tests {
 
     #[test]
     fn live_file_change_attributes_to_recent_agent_and_skips_initial_scan() {
-        let dir = std::env::temp_dir().join(format!("pineburst-live-attr-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("pineburst-live-attr-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("live.rs");
         std::fs::write(&file_path, "fn v() -> i32 { 1 }\n").unwrap();
 
-        let state = HubState::new_with_registry_opts(
-            dir.clone(),
-            0,
-            PineburstConfig::default(),
-            false,
-        );
+        let state =
+            HubState::new_with_registry_opts(dir.clone(), 0, PineburstConfig::default(), false);
         state.upsert_agent(
             "opencode".to_string(),
             Some("OpenCode".to_string()),
@@ -1018,11 +1028,17 @@ mod tests {
 
         let later = Utc::now() + chrono::Duration::seconds(30);
         decay_stale_agents_and_pulses(&state, later);
-        assert_eq!(state.agents.get("antigravity").unwrap().status, AgentStatus::Editing);
+        assert_eq!(
+            state.agents.get("antigravity").unwrap().status,
+            AgentStatus::Editing
+        );
 
         // Once the job completes, decay transitions the agent back to Idle
         state.worker_jobs.get_mut("job-running").unwrap().status = WorkerJobStatus::Done;
         decay_stale_agents_and_pulses(&state, later);
-        assert_eq!(state.agents.get("antigravity").unwrap().status, AgentStatus::Idle);
+        assert_eq!(
+            state.agents.get("antigravity").unwrap().status,
+            AgentStatus::Idle
+        );
     }
 }
