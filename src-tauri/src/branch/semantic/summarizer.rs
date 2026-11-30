@@ -114,7 +114,12 @@ pub fn resolve(state: &HubState, cfg: &SemanticGraphConfig) -> Resolution {
             .cloned()
     };
 
+    let model_worker = cfg
+        .model_id
+        .as_deref()
+        .and_then(|id| crate::worker_pool::model_preset_view_by_id(state, id));
     let primary = explicit_worker(state, cfg.worker_id.as_deref())
+        .or(model_worker)
         .or_else(|| by_tier(WorkerTier::Fast))
         .or_else(|| by_tier(WorkerTier::Standard));
 

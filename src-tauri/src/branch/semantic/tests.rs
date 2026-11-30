@@ -10,8 +10,8 @@ use super::static_tree::{build_static_tree, StaticParams};
 use super::*;
 use crate::branch::treesitter::build_workspace_symbol_table;
 use crate::models::{
-    PineburstConfig, SemanticGraphConfig, WorkerConfig, WorkerPoolConfig, WorkerRunnerConfig,
-    WorkerTier,
+    ModelPreset, PineburstConfig, SemanticGraphConfig, WorkerConfig, WorkerPoolConfig,
+    WorkerRunnerConfig, WorkerTier,
 };
 
 struct TempWorkspace {
@@ -512,6 +512,50 @@ async fn worker_summaries_and_merkle_early_stop() {
     assert_eq!(pick3.label, pick.label);
     assert!(!pick3.is_stale);
     assert_eq!(counters.l2_items.load(Ordering::SeqCst), l2_before, "parents must not be re-summarized");
+}
+
+#[tokio::test]
+async fn semantic_resolver_uses_model_preset() {
+    let ws = TempWorkspace::new("model-resolve");
+    let mut cfg = PineburstConfig {
+        semantic_graph: SemanticGraphConfig {
+            enabled: true,
+            model_id: Some("semantic-model".to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.worker_pool.models = vec![ModelPreset {
+        id: "semantic-model".to_string(),
+        display_name: "Semantic Model".to_string(),
+        runner: WorkerRunnerConfig::Cli {
+            command: "echo".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        },
+        default_tier: WorkerTier::Fast,
+        model_family: Some("local".to_string()),
+        verify_cmd: None,
+        max_verify_retries: 0,
+        enabled: true,
+    }];
+    let state = Arc::new(HubState::new_with_registry_opts(
+        ws.root.clone(),
+        0,
+        cfg,
+        false,
+    ));
+    let semantic_cfg = state
+        .config
+        .read()
+        .expect("config")
+        .semantic_graph
+        .clone();
+    let resolution = super::summarizer::resolve(&state, &semantic_cfg);
+    let view = resolution.l1.expect("model preset view");
+    assert_eq!(view.id, "model:semantic-model");
+    assert_eq!(view.model_id.as_deref(), Some("semantic-model"));
+    assert!(view.enabled);
 }
 
 #[tokio::test]

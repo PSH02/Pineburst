@@ -408,6 +408,8 @@
     "darkTheme": "다크 테마",
     "librarian": "코드 카탈로그 · 리서치",
     "semantic_graph": "시맨틱 그래프",
+    "semanticModel": "시맨틱 모델",
+    "semanticModelAuto": "자동 (fast/standard)",
     "architecture_guard": "아키텍처 가드",
     "cliInstalled": "CLI 연결됨",
     "installCli": "CLI 링크 설치",

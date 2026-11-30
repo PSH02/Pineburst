@@ -1295,6 +1295,7 @@ export interface SemanticBriefEntry {
 export interface SemanticGraphConfig {
   enabled: boolean;
   worker_id?: string | null;
+  model_id?: string | null;
   language: string;
   max_depth: number;
   max_l1_lines: number;

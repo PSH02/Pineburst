@@ -2886,6 +2886,55 @@ fn ephemeral_pinned(state: &HubState, worker_id: &str) -> bool {
     })
 }
 
+/// Build a transient view for a model preset. The view is never registered in
+/// `state.workers`; semantic summarization uses it to invoke the runner directly.
+pub fn model_preset_view(preset: &ModelPreset) -> WorkerView {
+    let id = format!("model:{}", preset.id);
+    let family = infer_model_family(preset.model_family.as_deref(), &id, &preset.runner);
+    WorkerView {
+        id: id.clone(),
+        display_name: preset.display_name.clone(),
+        role: "Model".to_string(),
+        fruit_icon: None,
+        enabled: preset.enabled,
+        auto_worktree: false,
+        fallback_worker_id: None,
+        tier: preset.default_tier,
+        model_family: Some(family),
+        verify_cmd: preset.verify_cmd.clone(),
+        max_verify_retries: preset.max_verify_retries,
+        max_diff_lines: None,
+        runner: preset.runner.clone(),
+        status: if preset.enabled {
+            WorkerStatus::Standby
+        } else {
+            WorkerStatus::Disabled
+        },
+        color: HubState::color_for_agent(&id),
+        avatar: HubState::avatar_for_agent(&id),
+        active_job_id: None,
+        last_error: None,
+        last_run_at: None,
+        last_stream_id: None,
+        total_runs: 0,
+        origin: WorkerOrigin::Ephemeral,
+        model_id: Some(preset.id.clone()),
+        expires_at: None,
+        keep_worktree: false,
+    }
+}
+
+pub fn model_preset_view_by_id(state: &HubState, model_id: &str) -> Option<WorkerView> {
+    let preset = state
+        .models
+        .read()
+        .ok()?
+        .iter()
+        .find(|entry| entry.preset.id == model_id && entry.preset.enabled)
+        .map(|entry| entry.preset.clone())?;
+    Some(model_preset_view(&preset))
+}
+
 fn create_ephemeral_worker(
     state: &HubState,
     model_id: &str,
@@ -2940,35 +2989,15 @@ fn create_ephemeral_worker(
 
     let short = &Uuid::new_v4().simple().to_string()[..8];
     let id = format!("ephemeral:{model_id}:{short}");
-    let display_name = format!("{} · {}", model.display_name, short);
-    let family = infer_model_family(model.model_family.as_deref(), &id, &model.runner);
-    let view = WorkerView {
-        id: id.clone(),
-        display_name,
-        role: "Ephemeral".to_string(),
-        fruit_icon: None,
-        enabled: true,
-        auto_worktree,
-        fallback_worker_id: None,
-        tier: model.default_tier,
-        model_family: Some(family),
-        verify_cmd: model.verify_cmd.clone(),
-        max_verify_retries: model.max_verify_retries,
-        max_diff_lines: None,
-        runner: model.runner.clone(),
-        status: WorkerStatus::Standby,
-        color: HubState::color_for_agent(&id),
-        avatar: HubState::avatar_for_agent(&id),
-        active_job_id: None,
-        last_error: None,
-        last_run_at: None,
-        last_stream_id: None,
-        total_runs: 0,
-        origin: WorkerOrigin::Ephemeral,
-        model_id: Some(model_id.to_string()),
-        expires_at: Some(Utc::now() + ChronoDuration::seconds(policy.ttl_secs as i64)),
-        keep_worktree,
-    };
+    let mut view = model_preset_view(&model);
+    view.id = id.clone();
+    view.display_name = format!("{} · {}", model.display_name, short);
+    view.role = "Ephemeral".to_string();
+    view.auto_worktree = auto_worktree;
+    view.color = HubState::color_for_agent(&id);
+    view.avatar = HubState::avatar_for_agent(&id);
+    view.expires_at = Some(Utc::now() + ChronoDuration::seconds(policy.ttl_secs as i64));
+    view.keep_worktree = keep_worktree;
     state.workers.insert(id.clone(), view.clone());
     state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
     Ok(view)

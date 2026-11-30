@@ -1,9 +1,17 @@
 import { X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { LOCALE_LABELS, useTranslation, type LocaleCode } from "../i18n";
-import { getCliInstallStatus, installCliSymlink } from "../lib/api";
+import {
+  getCliInstallStatus,
+  installCliSymlink,
+  listModels,
+} from "../lib/api";
 import { hubActions, useHubStoreSnapshot } from "../store/useHubStore";
-import type { CliInstallStatus, PineburstConfig } from "../types/pineburst";
+import type {
+  CliInstallStatus,
+  ModelView,
+  PineburstConfig,
+} from "../types/pineburst";
 import { useAgentCopyDefault } from "../utils/agentCopy";
 export function SettingsModal({
   open,
@@ -20,12 +28,16 @@ export function SettingsModal({
   const { theme } = useHubStoreSnapshot();
   const [copy, setCopy] = useAgentCopyDefault();
   const [cli, setCli] = useState<CliInstallStatus | null>(null),
+    [models, setModels] = useState<ModelView[]>([]),
     [busy, setBusy] = useState(false),
     [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (!open) return;
     void getCliInstallStatus()
       .then(setCli)
+      .catch((e) => setError(String(e)));
+    void listModels()
+      .then(setModels)
       .catch((e) => setError(String(e)));
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -116,6 +128,34 @@ export function SettingsModal({
               />
             </label>
           ),
+        )}
+        {config.semantic_graph?.enabled && (
+          <label className={row}>
+            {t("refactor.semanticModel")}
+            <select
+              value={config.semantic_graph.model_id ?? ""}
+              disabled={busy}
+              onChange={(e) =>
+                void perform(() =>
+                  onSave({
+                    ...config,
+                    semantic_graph: {
+                      ...config.semantic_graph!,
+                      model_id: e.target.value || null,
+                    },
+                  }),
+                )
+              }
+              className="rounded bg-[var(--pb-subtle)] p-1"
+            >
+              <option value="">{t("refactor.semanticModelAuto")}</option>
+              {models.map((model) => (
+                <option key={`${model.source}:${model.id}`} value={model.id}>
+                  {model.display_name} · {model.source}
+                </option>
+              ))}
+            </select>
+          </label>
         )}
         <div className="mt-3 flex flex-wrap gap-2 text-xs">
           <button

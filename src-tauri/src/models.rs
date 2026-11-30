@@ -2407,6 +2407,8 @@ pub struct SemanticGraphConfig {
     pub enabled: bool,
     #[serde(default)]
     pub worker_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
     #[serde(default = "default_semantic_language")]
     pub language: String,
     #[serde(default = "default_semantic_max_depth")]
@@ -2426,6 +2428,7 @@ impl Default for SemanticGraphConfig {
         Self {
             enabled: false,
             worker_id: None,
+            model_id: None,
             language: default_semantic_language(),
             max_depth: default_semantic_max_depth(),
             max_l1_lines: default_semantic_max_l1_lines(),

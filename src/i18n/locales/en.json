@@ -408,6 +408,8 @@
     "darkTheme": "Dark theme",
     "librarian": "Code catalog & research",
     "semantic_graph": "Semantic graph",
+    "semanticModel": "Semantic model",
+    "semanticModelAuto": "Auto (fast/standard)",
     "architecture_guard": "Architecture guard",
     "cliInstalled": "CLI linked",
     "installCli": "Link CLI",
