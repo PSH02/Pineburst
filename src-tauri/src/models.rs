@@ -352,6 +352,25 @@ impl Default for EphemeralPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelScope {
+    Global,
+    Workspace,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveModelRequest {
+    pub scope: ModelScope,
+    pub model: ModelPreset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveModelRequest {
+    pub scope: ModelScope,
+    pub id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerConfig {
     pub id: String,

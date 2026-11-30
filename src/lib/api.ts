@@ -19,6 +19,9 @@ import type {
   FilePayload,
   HubEvent,
   HubStateSnapshot,
+  ModelPreset,
+  ModelScope,
+  ModelView,
   OrchestrationActionRequest,
   OrchestrationRun,
   OrchestrationRunRequest,
@@ -311,6 +314,39 @@ export async function removeWorker(id: string): Promise<boolean> {
   return httpRequest<boolean>(`/api/workers/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
+}
+
+export async function listModels(): Promise<ModelView[]> {
+  if (isTauri()) {
+    return invoke<ModelView[]>("list_models");
+  }
+  return httpRequest<ModelView[]>("/api/models");
+}
+
+export async function saveModel(
+  scope: ModelScope,
+  model: ModelPreset,
+): Promise<ModelView> {
+  if (isTauri()) {
+    return invoke<ModelView>("save_model", { req: { scope, model } });
+  }
+  return httpRequest<ModelView>("/api/models", {
+    method: "POST",
+    body: JSON.stringify({ scope, model }),
+  });
+}
+
+export async function removeModel(
+  scope: ModelScope,
+  id: string,
+): Promise<boolean> {
+  if (isTauri()) {
+    return invoke<boolean>("remove_model", { scope, id });
+  }
+  return httpRequest<boolean>(
+    `/api/models/${scope}/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
 }
 
 export async function toggleWorker(

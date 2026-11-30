@@ -238,7 +238,8 @@ export interface WorkerPoolConfig {
   workers: WorkerConfig[];
 }
 
-export type ModelSource = "global" | "workspace";
+export type ModelScope = "global" | "workspace";
+export type ModelSource = ModelScope;
 
 export interface ModelView extends ModelPreset {
   source: ModelSource;

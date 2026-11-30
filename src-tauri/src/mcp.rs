@@ -15,9 +15,10 @@ use serde::Deserialize;
 use crate::librarian::SaveResearchRequest;
 use crate::models::{
     AdversarialVerifyRequest, AgentSession, AgentStatus, DecisionCardRequest,
-    DispatchWorkerRequest, PineburstConfig, RaceDispatchRequest, ResearchStatus, RunLeverRequest,
-    TrajectoryKind, WorkerConfig, WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest,
-    WorktreeLandRequest, WorktreePreflightRequest,
+    DispatchWorkerRequest, ModelPreset, ModelScope, ModelSource, ModelView, PineburstConfig,
+    RaceDispatchRequest, ResearchStatus, RunLeverRequest, TrajectoryKind, WorkerConfig,
+    WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest, WorktreeLandRequest,
+    WorktreePreflightRequest,
 };
 use crate::state::HubState;
 use crate::worktree;
@@ -249,6 +250,34 @@ pub struct PineRegisterWorkerParams {
 pub struct PineRemoveWorkerParams {
     /// Worker ID to remove
     pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineListModelsParams {
+    /// Optional scope filter: "global" or "workspace"
+    #[serde(default)]
+    pub scope: Option<ModelScope>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineRegisterModelParams {
+    /// "global" (default, ~/.pineburst/models.json) or "workspace" (.pineburst.json override)
+    #[serde(default)]
+    pub scope: Option<ModelScope>,
+    /// Model preset to save
+    pub model: ModelPreset,
+    /// Replace an existing model with the same id in this scope
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineRemoveModelParams {
+    /// Model preset ID to remove
+    pub id: String,
+    /// "global" (default) or "workspace"
+    #[serde(default)]
+    pub scope: Option<ModelScope>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1126,6 +1155,91 @@ impl PineburstMcpServer {
                 let content = ContentBlock::json(serde_json::json!({
                     "ok": true,
                     "worker": worker,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_list_models",
+        description = "List registered model presets. Global models live in ~/.pineburst/models.json; workspace models override them in .pineburst.json."
+    )]
+    async fn pine_list_models(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineListModelsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        let models: Vec<ModelView> = crate::worker_pool::list_models(&self.state)
+            .into_iter()
+            .filter(|m| match params.scope {
+                Some(ModelScope::Global) => m.source == ModelSource::Global,
+                Some(ModelScope::Workspace) => m.source == ModelSource::Workspace,
+                None => true,
+            })
+            .collect();
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "models": models,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_register_model",
+        description = "Register a model preset (runner + model + defaults) in the global registry or the workspace config. Pass overwrite: true to update an existing id."
+    )]
+    async fn pine_register_model(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineRegisterModelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        let scope = params.scope.unwrap_or(ModelScope::Global);
+        let exists = crate::worker_pool::list_models(&self.state).iter().any(|m| {
+            m.preset.id == params.model.id.trim()
+                && match scope {
+                    ModelScope::Global => m.source == ModelSource::Global,
+                    ModelScope::Workspace => m.source == ModelSource::Workspace,
+                }
+        });
+        if exists && !params.overwrite.unwrap_or(false) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "model '{}' already exists in this scope; pass overwrite: true to update it",
+                params.model.id
+            ))]));
+        }
+        match crate::worker_pool::save_model(&self.state, scope, &params.model) {
+            Ok(model) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "model": model,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_remove_model",
+        description = "Remove a model preset from the global registry or workspace config. Fails while any worker profile references it."
+    )]
+    async fn pine_remove_model(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineRemoveModelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        let scope = params.scope.unwrap_or(ModelScope::Global);
+        match crate::worker_pool::remove_model(&self.state, scope, &params.id) {
+            Ok(removed) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "id": params.id,
+                    "removed": removed,
                 }))?;
                 Ok(CallToolResult::success(vec![content]))
             }

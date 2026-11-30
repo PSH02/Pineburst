@@ -23,10 +23,11 @@ use crate::mcp::PineburstMcpServer;
 use crate::models::{
     AskRequest, BoardMessage, BoardPostRequest, BranchGraph, BriefingPackage, BurstWidget,
     CatalogSnapshot, CodeLocation, DispatchWorkerRequest, DispatchWorkerResponse, FilePayload,
-    HubStateSnapshot, PinQaRequest, PineburstConfig, ProjectRegistrySnapshot, PulseAction,
-    PulseCursor, PulseRequest, QaEntry, RerunVerifyRequest, ResearchDoc, RunCommandRequest,
-    RunLeverRequest, RunLeverResponse, StreamRun, SwitchProjectRequest, SwitchWorkspaceRequest,
-    ToggleWorkerRequest, TrajectoryEvent, WorkerConfig, WorkerJob, WorkerPoolSnapshot,
+    HubStateSnapshot, ModelScope, ModelView, PinQaRequest, PineburstConfig, ProjectRegistrySnapshot,
+    PulseAction, PulseCursor, PulseRequest, QaEntry, RerunVerifyRequest, ResearchDoc,
+    RunCommandRequest, RunLeverRequest, RunLeverResponse, SaveModelRequest, StreamRun,
+    SwitchProjectRequest, SwitchWorkspaceRequest, ToggleWorkerRequest, TrajectoryEvent, WorkerConfig,
+    WorkerJob, WorkerPoolSnapshot,
     WorkerTestResult, WorkerView, WorktreeAvailability, WorktreeDiscardRequest,
     WorktreeLandRequest, WorktreeLandResponse, WorktreeLandStatus, WorktreePreflightRequest,
     WorktreePreflightResponse,
@@ -258,6 +259,8 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/workers",
             get(handle_list_workers).post(handle_register_worker),
         )
+        .route("/api/models", get(handle_list_models).post(handle_save_model))
+        .route("/api/models/{scope}/{id}", delete(handle_remove_model))
         .route("/api/workers/toggle", post(handle_toggle_worker))
         .route("/api/workers/dispatch", post(handle_dispatch_worker))
         .route("/api/workers/{id}", delete(handle_remove_worker))
@@ -736,6 +739,30 @@ async fn handle_remove_worker(
     crate::worker_pool::remove_worker(&state, &id)
         .map(Json)
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e, false))
+}
+
+async fn handle_list_models(
+    State(state): State<Arc<HubState>>,
+) -> Json<Vec<ModelView>> {
+    Json(crate::worker_pool::list_models(&state))
+}
+
+async fn handle_save_model(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<SaveModelRequest>,
+) -> Result<Json<ModelView>, ApiError> {
+    crate::worker_pool::save_model(&state, req.scope, &req.model)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
+}
+
+async fn handle_remove_model(
+    State(state): State<Arc<HubState>>,
+    AxumPath((scope, id)): AxumPath<(ModelScope, String)>,
+) -> Result<Json<bool>, ApiError> {
+    crate::worker_pool::remove_model(&state, scope, &id)
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e, false))
 }
 
 async fn handle_toggle_worker(

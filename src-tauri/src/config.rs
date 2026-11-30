@@ -529,4 +529,29 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn models_registry_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("pineburst-models-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("models.json");
+        let model = ModelPreset {
+            id: "deepseek-high".to_string(),
+            display_name: "DeepSeek High".to_string(),
+            runner: crate::models::WorkerRunnerConfig::Cli {
+                command: "opencode".to_string(),
+                args: vec!["run".to_string(), "{{prompt}}".to_string()],
+                cwd: None,
+            },
+            default_tier: crate::models::WorkerTier::Standard,
+            model_family: Some("deepseek".to_string()),
+            verify_cmd: Some("cargo test".to_string()),
+            max_verify_retries: 1,
+            enabled: true,
+        };
+        save_models_registry_to(&path, std::slice::from_ref(&model)).unwrap();
+        let loaded = load_models_registry_from(&path);
+        assert_eq!(loaded, vec![model]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

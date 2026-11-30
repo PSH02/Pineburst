@@ -16,8 +16,8 @@ use crate::config;
 use crate::models::{
     AdversarialFinding, AdversarialGateResult, AdversarialVerifyRequest, AvailableWorkerInfo,
     BoardMessage, BurstComponent, DecisionCardRequest, DecisionSeverity, DiffStat,
-    DispatchWorkerRequest, DispatchWorkerResponse, HubEvent, ModelPreset, ModelSource, ModelView,
-    RaceCandidateScore, RaceDispatchRequest, RaceSelectWinnerRequest, RaceSession,
+    DispatchWorkerRequest, DispatchWorkerResponse, HubEvent, ModelPreset, ModelScope, ModelSource,
+    ModelView, RaceCandidateScore, RaceDispatchRequest, RaceSelectWinnerRequest, RaceSession,
     RaceSessionStatus, RerunVerifyRequest, RunLeverRequest, RunLeverResponse, StreamChunk,
     StreamRun, StreamSource, StreamStatus, WorkerConfig, WorkerJob, WorkerJobStatus, WorkerOrigin,
     WorkerPoolSnapshot, WorkerRunnerConfig, WorkerStatus, WorkerTestResult, WorkerTier, WorkerView,
@@ -449,6 +449,157 @@ pub fn remove_worker(state: &HubState, id: &str) -> Result<bool, String> {
     if removed {
         config::save_config(&state.workspace_root(), &full_cfg)?;
         state.set_config(full_cfg);
+        sync_workers_from_config(state);
+    }
+    Ok(removed)
+}
+
+pub fn list_models(state: &HubState) -> Vec<ModelView> {
+    state
+        .models
+        .read()
+        .expect("models lock poisoned")
+        .clone()
+}
+
+fn validate_model_preset(model: &ModelPreset) -> Result<(), String> {
+    let id = model.id.trim();
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return Err("model id cannot be empty".to_string());
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit())
+        || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "invalid model id '{id}': use lowercase letters, digits, '-' or '_'"
+        ));
+    }
+    if model.display_name.trim().is_empty() {
+        return Err("model display_name cannot be empty".to_string());
+    }
+    match &model.runner {
+        WorkerRunnerConfig::Cli { command, .. } if command.trim().is_empty() => {
+            Err("CLI model runner needs a command".to_string())
+        }
+        WorkerRunnerConfig::OpenaiCompatible { base_url, model, .. }
+            if base_url.trim().is_empty() || model.trim().is_empty() =>
+        {
+            Err("OpenAI-compatible runner needs base_url and model".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn upsert_model(models: &mut Vec<ModelPreset>, model: ModelPreset) {
+    if let Some(existing) = models.iter_mut().find(|m| m.id == model.id) {
+        *existing = model;
+    } else {
+        models.push(model);
+    }
+}
+
+pub fn save_model(
+    state: &HubState,
+    scope: ModelScope,
+    model: &ModelPreset,
+) -> Result<ModelView, String> {
+    let mut model = model.clone();
+    model.id = model.id.trim().to_ascii_lowercase();
+    model.display_name = model.display_name.trim().to_string();
+    if let Some(family) = &model.model_family {
+        model.model_family = Some(family.trim().to_ascii_lowercase()).filter(|f| !f.is_empty());
+    }
+    validate_model_preset(&model)?;
+
+    match scope {
+        ModelScope::Global => {
+            let mut models = config::load_global_models();
+            upsert_model(&mut models, model.clone());
+            config::save_global_models(&models)?;
+        }
+        ModelScope::Workspace => {
+            let mut cfg = state.config.read().expect("config lock poisoned").clone();
+            upsert_model(&mut cfg.worker_pool.models, model.clone());
+            config::save_config(&state.workspace_root(), &cfg)?;
+            state.set_config(cfg);
+        }
+    }
+    sync_workers_from_config(state);
+
+    Ok(ModelView {
+        preset: model,
+        source: match scope {
+            ModelScope::Global => ModelSource::Global,
+            ModelScope::Workspace => ModelSource::Workspace,
+        },
+    })
+}
+
+fn model_references_in_config(cfg: &crate::models::PineburstConfig, model_id: &str) -> Vec<String> {
+    cfg.worker_pool
+        .workers
+        .iter()
+        .filter(|worker| worker.model_id.as_deref() == Some(model_id))
+        .map(|worker| format!("{} ({})", worker.id, worker.display_name))
+        .collect()
+}
+
+pub fn remove_model(state: &HubState, scope: ModelScope, id: &str) -> Result<bool, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("model id cannot be empty".to_string());
+    }
+
+    let mut references: Vec<String> = {
+        let cfg = state.config.read().expect("config lock poisoned").clone();
+        model_references_in_config(&cfg, id)
+    };
+    if scope == ModelScope::Global {
+        for project in config::load_project_registry().projects {
+            let root = std::path::PathBuf::from(&project.root_path);
+            if root.join(config::CONFIG_FILE_NAME).is_file() {
+                let cfg = config::load_config(&root);
+                for reference in model_references_in_config(&cfg, id) {
+                    references.push(format!("{}:{}", project.name, reference));
+                }
+            }
+        }
+    }
+    references.sort();
+    references.dedup();
+    if !references.is_empty() {
+        return Err(format!(
+            "model '{id}' is still referenced by: {}",
+            references.join(", ")
+        ));
+    }
+
+    let removed = match scope {
+        ModelScope::Global => {
+            let mut models = config::load_global_models();
+            let before = models.len();
+            models.retain(|model| model.id != id);
+            let removed = models.len() != before;
+            if removed {
+                config::save_global_models(&models)?;
+            }
+            removed
+        }
+        ModelScope::Workspace => {
+            let mut cfg = state.config.read().expect("config lock poisoned").clone();
+            let before = cfg.worker_pool.models.len();
+            cfg.worker_pool.models.retain(|model| model.id != id);
+            let removed = cfg.worker_pool.models.len() != before;
+            if removed {
+                config::save_config(&state.workspace_root(), &cfg)?;
+                state.set_config(cfg);
+            }
+            removed
+        }
+    };
+
+    if removed {
         sync_workers_from_config(state);
     }
     Ok(removed)
@@ -6167,6 +6318,37 @@ esac
         assert_eq!(merged[0].source, ModelSource::Workspace);
         assert_eq!(merged[0].preset.model_family.as_deref(), Some("workspace"));
         assert_eq!(merged[0].preset.default_tier, WorkerTier::Heavy);
+    }
+
+    #[test]
+    fn model_crud_persists_workspace_model_and_blocks_referenced_removal() {
+        let dir = std::env::temp_dir().join(format!("pineburst-model-crud-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(HubState::new_with_registry_opts(
+            dir.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        ));
+        let preset = model_view("deepseek-high", WorkerTier::Standard, "deepseek", true).preset;
+
+        let saved = save_model(&state, ModelScope::Workspace, &preset).expect("save model");
+        assert_eq!(saved.source, ModelSource::Workspace);
+        assert!(list_models(&state)
+            .iter()
+            .any(|model| model.preset.id == "deepseek-high"));
+
+        register_worker(&state, model_worker("reviewer", "deepseek-high")).expect("register");
+        let err = remove_model(&state, ModelScope::Workspace, "deepseek-high")
+            .expect_err("referenced model removal is rejected");
+        assert!(err.contains("reviewer"));
+
+        assert!(remove_worker(&state, "reviewer").unwrap());
+        assert!(remove_model(&state, ModelScope::Workspace, "deepseek-high").unwrap());
+        assert!(!list_models(&state)
+            .iter()
+            .any(|model| model.preset.id == "deepseek-high"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

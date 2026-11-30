@@ -29,9 +29,10 @@ use tauri::{Emitter, Manager};
 use crate::models::{
     AgentSession, AgentStatus, AskRequest, BoardMessage, BoardPostRequest, BranchGraph,
     BriefingPackage, CatalogSnapshot, CodeLocation, DispatchWorkerRequest, DispatchWorkerResponse,
-    FilePayload, HubEvent, HubStateSnapshot, PineburstConfig, ProjectRegistrySnapshot, QaEntry,
-    RerunVerifyRequest, ResearchDoc, RunCommandRequest, RunLeverRequest, RunLeverResponse,
-    StreamRun, TrajectoryEvent, WorkerConfig, WorkerJob, WorkerPoolSnapshot, WorkerStatus,
+    FilePayload, HubEvent, HubStateSnapshot, ModelScope, ModelView, PineburstConfig,
+    ProjectRegistrySnapshot, QaEntry, RerunVerifyRequest, ResearchDoc, RunCommandRequest,
+    RunLeverRequest, RunLeverResponse, SaveModelRequest, StreamRun, TrajectoryEvent, WorkerConfig,
+    WorkerJob, WorkerPoolSnapshot, WorkerStatus,
     WorkerTestResult, WorkerView, WorktreeAvailability, WorktreeDiscardRequest,
     WorktreeLandRequest, WorktreeLandResponse, WorktreeLandStatus, WorktreePreflightRequest,
     WorktreePreflightResponse,
@@ -292,6 +293,28 @@ fn register_worker(
 #[tauri::command]
 fn remove_worker(state: tauri::State<'_, Arc<HubState>>, id: String) -> Result<bool, String> {
     worker_pool::remove_worker(&state, &id)
+}
+
+#[tauri::command]
+fn list_models(state: tauri::State<'_, Arc<HubState>>) -> Vec<ModelView> {
+    worker_pool::list_models(&state)
+}
+
+#[tauri::command]
+fn save_model(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: SaveModelRequest,
+) -> Result<ModelView, String> {
+    worker_pool::save_model(&state, req.scope, &req.model)
+}
+
+#[tauri::command]
+fn remove_model(
+    state: tauri::State<'_, Arc<HubState>>,
+    scope: ModelScope,
+    id: String,
+) -> Result<bool, String> {
+    worker_pool::remove_model(&state, scope, &id)
 }
 
 #[tauri::command]
@@ -741,6 +764,9 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             list_workers,
             register_worker,
             remove_worker,
+            list_models,
+            save_model,
+            remove_model,
             toggle_worker,
             reset_worker,
             test_worker,
