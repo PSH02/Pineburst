@@ -669,6 +669,32 @@ impl PineburstMcpServer {
         });
     }
 
+    fn resolve_agent_id(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        client_info_override: Option<&Implementation>,
+    ) -> String {
+        let (header_agent, _) = Self::extract_headers(ctx);
+        let peer_client_info = client_info_override
+            .cloned()
+            .or_else(|| ctx.client_info());
+        let client_name = peer_client_info
+            .as_ref()
+            .map(|c| c.name.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        header_agent
+            .or_else(|| {
+                self.default_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or(client_name)
+            .unwrap_or_else(|| "mcp-agent".to_string())
+    }
+
     fn ensure_agent_session(
         &self,
         ctx: &RequestContext<RoleServer>,
@@ -683,17 +709,7 @@ impl PineburstMcpServer {
             .map(|c| c.name.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let agent_id = header_agent
-            .clone()
-            .or_else(|| {
-                self.default_agent_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            })
-            .or_else(|| client_name.clone())
-            .unwrap_or_else(|| "mcp-agent".to_string());
+        let agent_id = self.resolve_agent_id(ctx, client_info_override);
 
         let agent_name = header_agent
             .or_else(|| self.default_agent_id.clone())
@@ -727,6 +743,86 @@ impl PineburstMcpServer {
             None,
             None,
         )
+    }
+
+    fn maybe_inject_unread_board_mentions(
+        &self,
+        tool_name: &str,
+        agent_id: &str,
+        response: &mut CallToolResponse,
+    ) {
+        if matches!(tool_name, "pine_board_read" | "pine_board_post") {
+            return;
+        }
+        let CallToolResponse::Complete(result) = response else {
+            return;
+        };
+        if result.is_error == Some(true) {
+            return;
+        }
+        let unread = self.state.unread_board_mentions(agent_id, 5);
+        if unread.is_empty() {
+            return;
+        }
+        let mentions_json: Vec<serde_json::Value> = unread
+            .into_iter()
+            .map(|m| {
+                let mut content: String = m.content.chars().take(160).collect();
+                if m.content.chars().count() > 160 {
+                    content.push('…');
+                }
+                let mut entry = serde_json::json!({
+                    "id": m.id,
+                    "from": m.from_agent,
+                    "content": content,
+                });
+                if let Some(path) = m.related_path {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("related_path".to_string(), serde_json::Value::String(path));
+                    }
+                }
+                entry
+            })
+            .collect();
+        let hint = "You have unread @mentions on the Pineburst Board. Call pine_board_read to acknowledge and pine_board_post to reply.";
+
+        let mut merged = false;
+        if let Some(ContentBlock::Text(text_block)) = result.content.first_mut() {
+            if let Ok(serde_json::Value::Object(mut obj)) =
+                serde_json::from_str::<serde_json::Value>(&text_block.text)
+            {
+                obj.insert(
+                    "unread_board_mentions".to_string(),
+                    serde_json::Value::Array(mentions_json.clone()),
+                );
+                obj.insert(
+                    "board_hint".to_string(),
+                    serde_json::Value::String(hint.to_string()),
+                );
+                if let Ok(serialized) = serde_json::to_string(&obj) {
+                    text_block.text = serialized;
+                    merged = true;
+                }
+            }
+        }
+        if let Some(serde_json::Value::Object(ref mut obj)) = result.structured_content {
+            obj.insert(
+                "unread_board_mentions".to_string(),
+                serde_json::Value::Array(mentions_json.clone()),
+            );
+            obj.insert(
+                "board_hint".to_string(),
+                serde_json::Value::String(hint.to_string()),
+            );
+        }
+        if !merged {
+            if let Ok(block) = ContentBlock::json(serde_json::json!({
+                "unread_board_mentions": mentions_json,
+                "board_hint": hint,
+            })) {
+                result.content.push(block);
+            }
+        }
     }
 
     fn collect_ui_resources(&self) -> Vec<Resource> {
@@ -870,6 +966,35 @@ impl PineburstMcpServer {
             params.note,
             focus,
         );
+
+        if let Some(note_text) = loc.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let dedupe_key = format!("code_note:{}:{}:{}", agent.id, loc.path, loc.start_line);
+            if self.state.should_auto_post_board(Some(&dedupe_key), 30) {
+                let header = match loc.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(title) => format!("{title}: {note_text}"),
+                    None => note_text.to_string(),
+                };
+                let summary: String = header.chars().take(240).collect();
+                let line_ref = if loc.start_line == loc.end_line {
+                    format!("{}:{}", loc.path, loc.start_line)
+                } else {
+                    format!("{}:{}-{}", loc.path, loc.start_line, loc.end_line)
+                };
+                self.state.post_board_message_with_meta(
+                    &agent.id,
+                    None,
+                    format!("{summary}\n{line_ref}"),
+                    Some(loc.path.clone()),
+                    Some(serde_json::json!({
+                        "kind": "code_note",
+                        "path": loc.path,
+                        "start_line": loc.start_line,
+                        "end_line": loc.end_line,
+                        "title": loc.title,
+                    })),
+                );
+            }
+        }
 
         let content = ContentBlock::json(serde_json::json!({
             "ok": true,
@@ -1193,7 +1318,45 @@ impl PineburstMcpServer {
             &agent.id,
             request.note.as_deref(),
         ) {
-            Ok(items) => Ok(CallToolResult::success(vec![ContentBlock::json(items)?])),
+            Ok(items) => {
+                if !items.is_empty() && self.state.should_auto_post_board(None, 0) {
+                    let mut paths: Vec<String> = Vec::new();
+                    for item in &items {
+                        if !paths.contains(&item.path) {
+                            paths.push(item.path.clone());
+                        }
+                    }
+                    let note_summary = request
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| {
+                            let s: String = n.chars().take(120).collect();
+                            format!(" — {s}")
+                        })
+                        .unwrap_or_default();
+                    let content = format!(
+                        "Resolved {} review comment(s) ({}){}",
+                        items.len(),
+                        paths.join(", "),
+                        note_summary
+                    );
+                    self.state.post_board_message_with_meta(
+                        &agent.id,
+                        None,
+                        content,
+                        paths.first().cloned(),
+                        Some(serde_json::json!({
+                            "kind": "review_resolved",
+                            "count": items.len(),
+                            "paths": paths,
+                            "note": request.note,
+                        })),
+                    );
+                }
+                Ok(CallToolResult::success(vec![ContentBlock::json(items)?]))
+            }
             Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(error)])),
         }
     }
@@ -1208,6 +1371,11 @@ impl PineburstMcpServer {
         Parameters(params): Parameters<PineBoardPostParams>,
     ) -> Result<CallToolResult, McpError> {
         let agent = self.ensure_agent_session(&ctx, None);
+        if params.content.trim().is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "Board message content cannot be empty",
+            )]));
+        }
         if let Some(ref rel) = params.related_path {
             self.state.record_agent_activity(
                 &agent.id,
@@ -1249,6 +1417,12 @@ impl PineburstMcpServer {
             params.since_id,
             params.mention_only.unwrap_or(false),
         );
+        let max_id = messages
+            .iter()
+            .map(|m| m.id)
+            .max()
+            .unwrap_or_else(|| self.state.latest_board_id());
+        self.state.mark_board_read(&agent.id, max_id);
         let content = ContentBlock::json(serde_json::json!({
             "ok": true,
             "agent_id": agent.id,
@@ -1512,6 +1686,7 @@ impl PineburstMcpServer {
             button_id: params.button_id,
             inputs: params.inputs,
             confirmed: params.confirmed,
+            skip_board_post: None,
         };
         match crate::worker_pool::run_lever(self.state.clone(), req).await {
             Ok(resp) => {
@@ -2002,7 +2177,7 @@ impl PineburstMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(args): Parameters<EnsureBranchInput>,
     ) -> Result<CallToolResult, McpError> {
-        let _agent = self.ensure_agent_session(&ctx, None);
+        let agent = self.ensure_agent_session(&ctx, None);
         self.maybe_register_project_from_context(&ctx, None).await;
 
         let root = self.state.workspace_root();
@@ -2014,6 +2189,26 @@ impl PineburstMcpServer {
             args.task.as_deref(),
         )
         .map_err(|e| McpError::internal_error(e, None))?;
+
+        if (result.created || result.switched) && self.state.should_auto_post_board(None, 0) {
+            let content = format!(
+                "Switched to branch {} (from {})",
+                result.branch, result.base_branch
+            );
+            self.state.post_board_message_with_meta(
+                &agent.id,
+                None,
+                content,
+                None,
+                Some(serde_json::json!({
+                    "kind": "branch_switched",
+                    "branch": result.branch,
+                    "base_branch": result.base_branch,
+                    "created": result.created,
+                    "switched": result.switched,
+                })),
+            );
+        }
 
         let content = ContentBlock::json(serde_json::json!({
             "ok": true,
@@ -2255,7 +2450,8 @@ impl ServerHandler for PineburstMcpServer {
                 "Pineburst v2.1 Local Trust & Execution OS MCP server. \
                 ENTRY POINT: For any non-trivial or multi-file coding task (feature, bugfix, refactor, review), call `pine_orchestrate_run` FIRST with the goal (optional task_type, mode=single|parallel_subtasks|race, subtasks, focus_paths, verify_cmd, acceptance_criteria). The Core engine runs Orient -> Plan (playbook) -> Execute (Standby workers in isolated worktrees) -> Verify (levers + verify_cmd) -> Escalate (fast -> standard -> heavy with the failure log and diff) -> Adversarial (cross-family Breaker) -> Decision, and stops at `ready_to_land` or `awaiting_approval`. \
                 SAFETY: The engine never lands, discards, or runs destructive levers. Show the decision summary to the user and land only after explicit approval with `pine_worktree_land` (confirmed: true). Use `pine_orchestrate_status` to read progress and `pine_orchestrate_resume` (approve | retry | escalate | cancel) to act. If the run returns `agent_handoff` (no workers), carry out that plan yourself. \
-                DIRECT TOOLS: For small single-step work you may still use `pine_dispatch_worker` (worker_id='auto' honors the active playbook tier/worktree/diff limits), `pine_race_dispatch`, `pine_adversarial_verify`, `pine_decision_card`, `pine_run_lever`, `pine_open`/`pine_graph`, `pine_review_pull`/`pine_review_resolve`, `pine_taste_compile`, and `pine_board_post` for 3-line summaries.",
+                DIRECT TOOLS: For small single-step work you may still use `pine_dispatch_worker` (worker_id='auto' honors the active playbook tier/worktree/diff limits), `pine_race_dispatch`, `pine_adversarial_verify`, `pine_decision_card`, `pine_run_lever`, `pine_open`/`pine_graph`, `pine_review_pull`/`pine_review_resolve`, `pine_taste_compile`, and `pine_board_post` for 3-line summaries. \
+                BOARD COLLABORATION: Share a 1-line plan on non-trivial start, questions when decisions are needed, and outcome + verification status on completion via `pine_board_post`. If any tool response includes `unread_board_mentions`, read/acknowledge them with `pine_board_read` before continuing and reply via `pine_board_post` when appropriate.",
             )
     }
 
@@ -2359,8 +2555,12 @@ impl ServerHandler for PineburstMcpServer {
         if let Some(module) = opt_in_tool_disabled_module(request.name.as_ref(), &cfg) {
             return Ok(disabled_tool_response(module)?.into());
         }
+        let tool_name = request.name.to_string();
+        let agent_id = self.resolve_agent_id(&context, None);
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tool_router.call(tcc).await
+        let mut response = self.tool_router.call(tcc).await?;
+        self.maybe_inject_unread_board_mentions(&tool_name, &agent_id, &mut response);
+        Ok(response)
     }
 
     async fn list_prompts(
@@ -2829,6 +3029,353 @@ mod tests {
         let traj = state.get_trajectory(Some("antigravity"));
         assert!(traj.iter().any(|t| t.kind == TrajectoryKind::Read && t.path == "src/demo.rs"));
         assert!(traj.iter().any(|t| t.kind == TrajectoryKind::Open && t.path == "src/demo.rs"));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn parse_mcp_sse_json(body: &str) -> serde_json::Value {
+        for block in body.split("\n\n") {
+            let mut data_lines = Vec::new();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("data:") {
+                    let trimmed = rest.strip_prefix(' ').unwrap_or(rest);
+                    if !trimmed.is_empty() {
+                        data_lines.push(trimmed);
+                    }
+                }
+            }
+            if !data_lines.is_empty() {
+                return serde_json::from_str(&data_lines.join("\n"))
+                    .expect("valid JSON in SSE data");
+            }
+        }
+        serde_json::from_str(body).expect("valid JSON response")
+    }
+
+    async fn mcp_call_tool(
+        client: &reqwest::Client,
+        mcp_url: &str,
+        agent: &str,
+        session_id: &str,
+        id: u64,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        let resp = client
+            .post(mcp_url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("x-pineburst-agent", agent)
+            .header("mcp-session-id", session_id)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let body = resp.text().await.unwrap();
+        parse_mcp_sse_json(&body)
+    }
+
+    async fn init_mcp_http_session(
+        client: &reqwest::Client,
+        mcp_url: &str,
+        agent: &str,
+        cwd: &Path,
+    ) -> String {
+        let init_resp = client
+            .post(mcp_url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("x-pineburst-agent", agent)
+            .header("x-pineburst-cwd", cwd.to_string_lossy().as_ref())
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": agent, "version": "1.0"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(init_resp.status().is_success());
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        let notif = client
+            .post(mcp_url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("x-pineburst-agent", agent)
+            .header("mcp-session-id", &session_id)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(notif.status().is_success());
+        session_id
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_response_injects_unread_board_mentions_until_read() {
+        let dir = std::env::temp_dir().join(format!("pineburst-mcp-mention-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/auth.rs"), "pub fn verify() {}\n").unwrap();
+
+        let state = Arc::new(HubState::new_with_registry_opts(
+            dir.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        ));
+        let app = crate::hub::build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+        let sid = init_mcp_http_session(&client, &mcp_url, "claude-code", &dir).await;
+
+        let mention_msg = state.post_board_message(
+            "user",
+            None,
+            "@claude-code please verify auth middleware".to_string(),
+            Some("src/auth.rs".to_string()),
+        );
+
+        // Calling pine_open should inject unread_board_mentions + board_hint
+        let open_res = mcp_call_tool(
+            &client,
+            &mcp_url,
+            "claude-code",
+            &sid,
+            2,
+            "pine_open",
+            serde_json::json!({
+                "path": "src/auth.rs",
+                "start_line": 1
+            }),
+        )
+        .await;
+        let payload: serde_json::Value = serde_json::from_str(
+            open_res["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload["ok"], true);
+        let unread = payload["unread_board_mentions"].as_array().unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0]["id"], mention_msg.id);
+        assert_eq!(unread[0]["from"], "user");
+        assert!(payload["board_hint"].as_str().is_some());
+
+        // Calling pine_board_read acknowledges the mention and updates cursor
+        let read_res = mcp_call_tool(
+            &client,
+            &mcp_url,
+            "claude-code",
+            &sid,
+            3,
+            "pine_board_read",
+            serde_json::json!({ "mention_only": true }),
+        )
+        .await;
+        let read_payload: serde_json::Value = serde_json::from_str(
+            read_res["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_payload["count"], 1);
+        assert!(read_payload.get("unread_board_mentions").is_none());
+
+        // Subsequent tool call no longer receives unread_board_mentions
+        let open_res_after = mcp_call_tool(
+            &client,
+            &mcp_url,
+            "claude-code",
+            &sid,
+            4,
+            "pine_open",
+            serde_json::json!({
+                "path": "src/auth.rs",
+                "start_line": 1
+            }),
+        )
+        .await;
+        let payload_after: serde_json::Value = serde_json::from_str(
+            open_res_after["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(payload_after.get("unread_board_mentions").is_none());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_auto_board_posts_for_note_review_and_branch() {
+        let dir = std::env::temp_dir().join(format!("pineburst-mcp-auto-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn check() {}\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@pineburst.dev"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let state = Arc::new(HubState::new_with_registry_opts(
+            dir.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        ));
+        let review = crate::reviews::create(
+            &state,
+            crate::models::CreateReviewRequest {
+                path: "src/lib.rs".to_string(),
+                start_line: 1,
+                end_line: 1,
+                snippet: Some("pub fn check() {}".to_string()),
+                comment: "Add doc comment".to_string(),
+                branch_name: None,
+                worktree_path: None,
+                job_id: None,
+            },
+        )
+        .unwrap();
+
+        let app = crate::hub::build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+        let sid = init_mcp_http_session(&client, &mcp_url, "codex", &dir).await;
+
+        // 1) pine_open without note does NOT post
+        let _ = mcp_call_tool(
+            &client,
+            &mcp_url,
+            "codex",
+            &sid,
+            2,
+            "pine_open",
+            serde_json::json!({ "path": "src/lib.rs", "start_line": 1 }),
+        )
+        .await;
+        assert!(state.read_board_messages(None, None, false).is_empty());
+
+        // 2) pine_open with note posts code_note once, deduplicated within 30s
+        let _ = mcp_call_tool(
+            &client,
+            &mcp_url,
+            "codex",
+            &sid,
+            3,
+            "pine_open",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "start_line": 1,
+                "title": "Auth Check",
+                "note": "Needs rate limiting"
+            }),
+        )
+        .await;
+        let _ = mcp_call_tool(
+            &client,
+            &mcp_url,
+            "codex",
+            &sid,
+            4,
+            "pine_open",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "start_line": 1,
+                "title": "Auth Check",
+                "note": "Needs rate limiting"
+            }),
+        )
+        .await;
+        let board_after_note = state.read_board_messages(None, None, false);
+        let note_cards: Vec<_> = board_after_note
+            .iter()
+            .filter(|m| m.metadata.as_ref().and_then(|v| v.get("kind")) == Some(&serde_json::json!("code_note")))
+            .collect();
+        assert_eq!(note_cards.len(), 1);
+        assert!(note_cards[0].content.contains("Auth Check: Needs rate limiting"));
+
+        // 3) pine_review_resolve posts review_resolved
+        let _ = mcp_call_tool(
+            &client,
+            &mcp_url,
+            "codex",
+            &sid,
+            5,
+            "pine_review_resolve",
+            serde_json::json!({
+                "ids": [review.id],
+                "note": "Added doc comment"
+            }),
+        )
+        .await;
+        let board_after_review = state.read_board_messages(None, None, false);
+        assert!(board_after_review.iter().any(|m| {
+            m.metadata.as_ref().and_then(|v| v.get("kind"))
+                == Some(&serde_json::json!("review_resolved"))
+                && m.content.contains("Resolved 1 review comment(s)")
+        }));
+
+        // 4) pine_ensure_branch posts branch_switched when created/switched
+        let _ = mcp_call_tool(
+            &client,
+            &mcp_url,
+            "codex",
+            &sid,
+            6,
+            "pine_ensure_branch",
+            serde_json::json!({ "branch_name": "pine/test-auto" }),
+        )
+        .await;
+        let board_after_branch = state.read_board_messages(None, None, false);
+        assert!(board_after_branch.iter().any(|m| {
+            m.metadata.as_ref().and_then(|v| v.get("kind"))
+                == Some(&serde_json::json!("branch_switched"))
+                && m.content.contains("Switched to branch pine/test-auto")
+        }));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

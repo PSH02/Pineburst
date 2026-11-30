@@ -314,14 +314,6 @@ export function App() {
   const gatekeeperEnabled =
     isWorkbenchMode && Boolean(state.config.gatekeeper?.enabled);
   const hooksEnabled = Boolean(state.config.hooks?.enabled);
-  const branchFeatureEnabled =
-    isWorkbenchMode &&
-    Boolean(
-      state.config.hooks?.enabled ||
-        state.config.librarian?.enabled ||
-        state.config.semantic_graph?.enabled ||
-        state.activeBranch,
-    );
   const runningLanesCount = state.workerPool.jobs.filter(
     (j) => j.status === "running" || j.status === "verifying",
   ).length;
@@ -843,6 +835,7 @@ export function App() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Slot: Hub */}
         <HubSidebar
+          workspaceRoot={state.workspaceRoot}
           agents={state.agents}
           selectedAgentId={state.selectedAgentId}
           followMode={state.followMode}
@@ -912,20 +905,16 @@ export function App() {
                 {(
                   [
                     { id: "code", label: t("code.title"), icon: Code2 },
-                    ...(branchFeatureEnabled
-                      ? [
-                          {
-                            id: "branch" as const,
-                            label: t("branch.title"),
-                            icon: GitBranch,
-                          },
-                          {
-                            id: "split" as const,
-                            label: "Split",
-                            icon: Columns2,
-                          },
-                        ]
-                      : []),
+                    {
+                      id: "branch",
+                      label: t("branch.title"),
+                      icon: GitBranch,
+                    },
+                    {
+                      id: "split",
+                      label: "Split",
+                      icon: Columns2,
+                    },
                   ] as Array<{
                     id: CenterMode;
                     label: string;
@@ -998,7 +987,6 @@ export function App() {
 
             {/* Right Toolbar: Quick Inspect Branch + Active Agent Indicator */}
             <div className="flex shrink-0 items-center gap-2">
-              {branchFeatureEnabled && (
               <form
                 onSubmit={(e) => void handleInspectBranch(e)}
                 className="hidden items-center gap-1.5 md:flex"
@@ -1037,9 +1025,8 @@ export function App() {
                   <span>{t("branch.title")}</span>
                 </button>
               </form>
-              )}
 
-              {branchFeatureEnabled && branchError && (
+              {branchError && (
                 <span
                   className="max-w-[160px] truncate text-[10.5px] text-[var(--pb-danger)]"
                   title={branchError}
@@ -1120,40 +1107,35 @@ export function App() {
                           worktree_path: worktreePath ?? null,
                         });
                       }}
-                      onGraphSymbol={
-                        branchFeatureEnabled
-                          ? (path, symbolName) => {
-                              setBranchSymbolInput(symbolName);
-                              setBranchLoading(true);
-                              setBranchError(null);
-                              void queryBranch({
-                                path,
-                                symbol_name: symbolName,
-                                depth: 1,
-                              })
-                                .then(() => {
-                                  if (state.centerMode === "code") {
-                                    hubActions.setCenterMode("branch");
-                                  }
-                                })
-                                .catch((err) => {
-                                  setBranchError(
-                                    err instanceof Error
-                                      ? err.message
-                                      : String(err),
-                                  );
-                                })
-                                .finally(() => setBranchLoading(false));
+                      onGraphSymbol={(path, symbolName) => {
+                        setBranchSymbolInput(symbolName);
+                        setBranchLoading(true);
+                        setBranchError(null);
+                        void queryBranch({
+                          path,
+                          symbol_name: symbolName,
+                          depth: 1,
+                        })
+                          .then(() => {
+                            if (state.centerMode === "code") {
+                              hubActions.setCenterMode("branch");
                             }
-                          : undefined
-                      }
+                          })
+                          .catch((err) => {
+                            setBranchError(
+                              err instanceof Error
+                                ? err.message
+                                : String(err),
+                            );
+                          })
+                          .finally(() => setBranchLoading(false));
+                      }}
                     />
                   </div>
                 )}
 
-                {branchFeatureEnabled &&
-                  (state.centerMode === "branch" ||
-                    state.centerMode === "split") && (
+                {(state.centerMode === "branch" ||
+                  state.centerMode === "split") && (
                     <div className="min-h-0 min-w-0 flex-1">
                       <BranchCanvas
                         graph={state.activeBranch}

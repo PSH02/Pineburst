@@ -56,6 +56,7 @@ import {
 } from "./FruitIcons";
 
 interface HubSidebarProps {
+  workspaceRoot?: string;
   agents: AgentSession[];
   selectedAgentId: string | null;
   followMode: HubFollowMode;
@@ -350,6 +351,7 @@ function ToggleSwitch({
 }
 
 export function HubSidebar({
+  workspaceRoot,
   agents,
   selectedAgentId,
   followMode,
@@ -458,6 +460,10 @@ export function HubSidebar({
   }, []);
 
   const latestBoardId = board[board.length - 1]?.id ?? 0;
+
+  useEffect(() => {
+    setSeenBoardId(0);
+  }, [workspaceRoot]);
 
   useEffect(() => {
     if (activeTab === "board" && latestBoardId > seenBoardId) {

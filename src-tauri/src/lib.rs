@@ -275,7 +275,10 @@ fn get_board_messages(
 fn post_board_message(
     state: tauri::State<'_, Arc<HubState>>,
     req: BoardPostRequest,
-) -> BoardMessage {
+) -> Result<BoardMessage, String> {
+    if req.content.trim().is_empty() {
+        return Err("Board message content cannot be empty".into());
+    }
     let from = req
         .from_agent
         .as_deref()
@@ -284,7 +287,7 @@ fn post_board_message(
         .unwrap_or("user");
     let msg = state.post_board_message(from, req.to_agent, req.content, req.related_path);
     worker_pool::dispatch_board_mentions(state.inner().clone(), &msg);
-    msg
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -759,22 +762,87 @@ fn get_cost_savings(state: tauri::State<'_, Arc<HubState>>) -> crate::models::Co
     state.cost_savings_report()
 }
 
+fn maybe_post_agent_activity_summary(
+    state: &HubState,
+    session: &AgentSession,
+    now: chrono::DateTime<Utc>,
+) {
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut edited_files = Vec::new();
+    let mut last_worktree: Option<String> = session.worktree_path.clone();
+    let mut last_branch: Option<String> = session.branch_name.clone();
+    {
+        let traj = state.trajectory.read().expect("trajectory lock poisoned");
+        for ev in traj.iter().rev() {
+            if (now - ev.timestamp).num_seconds() > 60 {
+                break;
+            }
+            if ev.agent_id == session.id && ev.kind == crate::models::TrajectoryKind::Edit {
+                if last_worktree.is_none() {
+                    last_worktree = ev.worktree_path.clone();
+                }
+                if last_branch.is_none() {
+                    last_branch = ev.branch_name.clone();
+                }
+                if seen_paths.insert(ev.path.clone()) {
+                    edited_files.push(ev.path.clone());
+                }
+            }
+        }
+    }
+    if edited_files.is_empty() {
+        return;
+    }
+    let dedupe_key = format!("agent_activity_summary:{}", session.id);
+    if !state.should_auto_post_board(Some(&dedupe_key), 60) {
+        return;
+    }
+    let top3: Vec<&str> = edited_files.iter().take(3).map(String::as_str).collect();
+    let extra = edited_files.len().saturating_sub(top3.len());
+    let mut summary = format!(
+        "Edited {} file(s): {}",
+        edited_files.len(),
+        top3.join(", ")
+    );
+    if extra > 0 {
+        summary.push_str(&format!(" (+{extra} more)"));
+    }
+    let related = edited_files.first().cloned();
+    state.post_board_message_with_meta(
+        &session.id,
+        None,
+        summary,
+        related,
+        Some(serde_json::json!({
+            "kind": "agent_activity_summary",
+            "file_count": edited_files.len(),
+            "files": edited_files,
+            "worktree_path": last_worktree,
+            "branch_name": last_branch,
+        })),
+    );
+}
+
 pub async fn pulse_idle_decay_loop(state: Arc<HubState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
         interval.tick().await;
         let now = Utc::now();
-        let mut updated: Vec<AgentSession> = Vec::new();
+        let mut updated: Vec<(AgentStatus, AgentSession)> = Vec::new();
         for mut entry in state.agents.iter_mut() {
             if entry.status != AgentStatus::Idle
                 && (now - entry.last_seen).num_seconds() >= PULSE_IDLE_TIMEOUT_SECS
                 && !watcher::agent_has_active_worker_job(&state, &entry.id)
             {
+                let prev_status = entry.status;
                 entry.status = AgentStatus::Idle;
-                updated.push(entry.clone());
+                updated.push((prev_status, entry.clone()));
             }
         }
-        for session in updated {
+        for (prev_status, session) in updated {
+            if prev_status == AgentStatus::Editing {
+                maybe_post_agent_activity_summary(&state, &session, now);
+            }
             state.emit(HubEvent::AgentUpdated(session));
         }
 

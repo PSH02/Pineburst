@@ -497,24 +497,53 @@ function tierBadgeMeta(
   }
 }
 
-function formatRelativeTime(isoTimestamp: string, nowMs: number): string {
+function formatRelativeTime(
+  isoTimestamp: string,
+  nowMs: number,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
   const parsed = Date.parse(isoTimestamp);
   if (Number.isNaN(parsed)) return "";
   const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
-  if (diffSec < 10) return "just now";
-  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 10) return t("board.justNow");
+  if (diffSec < 60) return t("board.secondsAgo", { count: diffSec });
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
+  if (diffMin < 60) return t("board.minutesAgo", { count: diffMin });
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  return `${Math.floor(diffHr / 24)}d ago`;
+  if (diffHr < 24) return t("board.hoursAgo", { count: diffHr });
+  return t("board.daysAgo", { count: Math.floor(diffHr / 24) });
+}
+
+interface MentionSpan {
+  atStart: number;
+  tokenEnd: number;
+  token: string;
+}
+
+function findMentionSpans(content: string): MentionSpan[] {
+  const spans: MentionSpan[] = [];
+  const regex = /(^|[^\w-])@([A-Za-z0-9_.-]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(content)) !== null) {
+    const prefixLen = match[1].length;
+    const rawToken = match[2];
+    const token = rawToken.replace(/\.+$/, "");
+    if (!token) continue;
+    const atStart = match.index + prefixLen;
+    spans.push({
+      atStart,
+      tokenEnd: atStart + 1 + token.length,
+      token,
+    });
+  }
+  return spans;
 }
 
 function messageHasMention(msg: BoardMessage, targetAgentId?: string): boolean {
-  const lowerContent = msg.content.toLowerCase();
+  const spans = findMentionSpans(msg.content);
   if (!targetAgentId) {
     if (msg.to_agent && msg.to_agent.trim().length > 0) return true;
-    return /(^|\s)@[a-zA-Z0-9_-]+/.test(msg.content);
+    return spans.length > 0;
   }
   const needle = targetAgentId.toLowerCase();
   if (
@@ -523,46 +552,60 @@ function messageHasMention(msg: BoardMessage, targetAgentId?: string): boolean {
   ) {
     return true;
   }
-  return (
-    lowerContent.includes(`@${needle}`) || /(^|\s)@all\b/i.test(msg.content)
-  );
+  return spans.some((s) => {
+    const lower = s.token.toLowerCase();
+    return lower === needle || lower === "all";
+  });
 }
 
 function renderHighlightedContent(
   content: string,
   agentByIdOrName: Map<string, MentionEntity>,
 ) {
-  const parts = content.split(/(@[a-zA-Z0-9_-]+)/g);
-  return parts.map((part, idx) => {
-    if (part.startsWith("@") && part.length > 1) {
-      const token = part.slice(1).toLowerCase();
-      if (token === "all") {
-        return (
-          <span
-            key={idx}
-            className="mx-0.5 inline-flex items-center rounded bg-[var(--pb-accent-soft)] px-1 py-0.2 font-mono text-[11px] font-medium text-[var(--pb-accent)]"
-          >
-            {part}
-          </span>
-        );
-      }
-      const matched = agentByIdOrName.get(token);
-      const fruit = resolveAgentFruit(matched?.id ?? token, matched?.avatar);
-      const color = matched?.color ?? getFruitPastelColor(fruit);
-      return (
+  const spans = findMentionSpans(content);
+  if (spans.length === 0) return content;
+
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  spans.forEach((span, idx) => {
+    if (span.atStart > cursor) {
+      nodes.push(
+        <Fragment key={`t-${idx}`}>{content.slice(cursor, span.atStart)}</Fragment>,
+      );
+    }
+    const mentionText = content.slice(span.atStart, span.tokenEnd);
+    const tokenLower = span.token.toLowerCase();
+    if (tokenLower === "all") {
+      nodes.push(
         <span
-          key={idx}
+          key={`m-${idx}`}
+          className="mx-0.5 inline-flex items-center rounded bg-[var(--pb-accent-soft)] px-1 py-0.2 font-mono text-[11px] font-medium text-[var(--pb-accent)]"
+        >
+          {mentionText}
+        </span>,
+      );
+    } else {
+      const matched = agentByIdOrName.get(tokenLower);
+      const fruit = resolveAgentFruit(matched?.id ?? tokenLower, matched?.avatar);
+      const color = matched?.color ?? getFruitPastelColor(fruit);
+      nodes.push(
+        <span
+          key={`m-${idx}`}
           className="mx-0.5 inline-flex items-center rounded px-1 py-0.2 font-mono text-[11px] font-medium text-[var(--pb-text)]"
           style={{
             backgroundColor: `${color}2b`,
           }}
         >
-          {part}
-        </span>
+          {mentionText}
+        </span>,
       );
     }
-    return <Fragment key={idx}>{part}</Fragment>;
+    cursor = span.tokenEnd;
   });
+  if (cursor < content.length) {
+    nodes.push(<Fragment key="tail">{content.slice(cursor)}</Fragment>);
+  }
+  return nodes;
 }
 
 function proactiveTriggerLabel(
@@ -582,8 +625,24 @@ function proactiveTriggerLabel(
 }
 
 const HIGHLIGHT_KINDS = new Set([
-  "worker_evidence", "tidy_plan", "worker_exhausted",
-  "worker_disabled", "worktree_landed", "worktree_discarded", "proactive_prompt",
+  "worker_evidence",
+  "tidy_plan",
+  "worker_exhausted",
+  "worker_disabled",
+  "worktree_landed",
+  "worktree_discarded",
+  "proactive_prompt",
+  "lease_conflict",
+  "orchestration_run",
+  "orchestration_approved",
+  "adversarial_gate",
+  "race_completed",
+  "worker_dispatch_failed",
+  "lever_result",
+  "review_resolved",
+  "code_note",
+  "branch_switched",
+  "agent_activity_summary",
 ]);
 
 function isHighlight(message: BoardMessage): boolean {
@@ -964,6 +1023,8 @@ export function BoardFeed({
     () => new Set(),
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
   const listEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -1145,7 +1206,14 @@ export function BoardFeed({
   const filteredMessages = view === "highlights" ? highlights : visibleMessages;
 
   useEffect(() => {
-    listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    const el = scrollContainerRef.current;
+    if (
+      !el ||
+      isNearBottomRef.current ||
+      el.scrollHeight - el.scrollTop - el.clientHeight < 64
+    ) {
+      listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
   }, [filteredMessages.length]);
 
   const submitPost = async () => {
@@ -1176,6 +1244,7 @@ export function BoardFeed({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (mentionMatch && filteredMentions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -1261,7 +1330,15 @@ export function BoardFeed({
       </div>
 
       {/* Message Stream */}
-      <div className="flex-1 overflow-y-auto divide-y divide-[var(--pb-border)] select-text">
+      <div
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          isNearBottomRef.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+        }}
+        className="flex-1 overflow-y-auto divide-y divide-[var(--pb-border)] select-text"
+      >
         {filteredMessages.length === 0 ? (
           <div className="flex flex-col items-center px-4 py-10 text-center">
             <PineappleMascot expression="standby" size={44} className="mb-2.5" />
@@ -1401,7 +1478,7 @@ export function BoardFeed({
                       className="text-[10.5px] tabular-nums text-[var(--pb-text-faint)]"
                       title={msg.timestamp}
                     >
-                      {formatRelativeTime(msg.timestamp, nowMs)}
+                      {formatRelativeTime(msg.timestamp, nowMs, t)}
                     </span>
                   </div>
                 </div>
@@ -1435,6 +1512,220 @@ export function BoardFeed({
                 {msg.content.trim().length > 0 && !proactiveCard && (
                   <BoardMessageBody content={msg.content} render={(text) => renderHighlightedContent(text, agentByIdOrName)} />
                 )}
+
+                {msg.metadata?.kind === "lever_result" && (() => {
+                  const meta = msg.metadata as Record<string, unknown>;
+                  const passed = meta.passed === true;
+                  const label =
+                    typeof meta.label === "string" && meta.label.trim().length > 0
+                      ? meta.label
+                      : typeof meta.widget_id === "string"
+                        ? meta.widget_id
+                        : "lever";
+                  const durationMs =
+                    typeof meta.duration_ms === "number" ? meta.duration_ms : null;
+                  const runId =
+                    typeof meta.run_id === "string" ? meta.run_id : null;
+                  return (
+                    <div className="mt-1.5 ml-[24px] flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium ${
+                          passed
+                            ? "bg-[var(--pb-success-soft)] text-[var(--pb-success)]"
+                            : "bg-[var(--pb-danger-soft)] text-[var(--pb-danger)]"
+                        }`}
+                      >
+                        {passed ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          <AlertTriangle className="h-3 w-3" />
+                        )}
+                        <span>{t(passed ? "board.leverPassed" : "board.leverFailed")}</span>
+                      </span>
+                      <span className="font-mono text-[var(--pb-text)]">{label}</span>
+                      {durationMs !== null && (
+                        <span className="font-mono tabular-nums text-[var(--pb-text-faint)]">
+                          {durationMs}ms
+                        </span>
+                      )}
+                      {runId && onOpenStream && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenStream(runId)}
+                          className="ml-auto inline-flex items-center gap-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                        >
+                          <Terminal className="h-2.5 w-2.5" />
+                          <span>{t("board.viewLog")}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {msg.metadata?.kind === "review_resolved" && (() => {
+                  const meta = msg.metadata as Record<string, unknown>;
+                  const count = typeof meta.count === "number" ? meta.count : 1;
+                  const paths = Array.isArray(meta.paths)
+                    ? meta.paths.filter((p): p is string => typeof p === "string")
+                    : [];
+                  return (
+                    <div className="mt-1.5 ml-[24px] flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                      <span className="inline-flex items-center gap-1 rounded-md bg-[var(--pb-success-soft)] px-1.5 py-0.5 font-medium text-[var(--pb-success)]">
+                        <Check className="h-3 w-3" />
+                        <span>{t("board.reviewResolved", { count })}</span>
+                      </span>
+                      {paths.map((rp) => (
+                        <button
+                          key={rp}
+                          type="button"
+                          onClick={() => onOpenRelatedPath(rp, msg.from_agent)}
+                          className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                        >
+                          <FileCode2 className="h-2.5 w-2.5 shrink-0" />
+                          <span className="truncate">{rp}</span>
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
+
+                {msg.metadata?.kind === "worker_dispatch_failed" && (() => {
+                  const meta = msg.metadata as Record<string, unknown>;
+                  const workerId =
+                    typeof meta.worker_id === "string" ? meta.worker_id : null;
+                  const reason =
+                    typeof meta.reason === "string" ? meta.reason : null;
+                  return (
+                    <div className="mt-1.5 ml-[24px] space-y-1 rounded-lg border border-[var(--pb-warning)]/35 bg-[var(--pb-warning-soft)]/50 px-2.5 py-1.5 text-[10.5px]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 font-semibold text-[var(--pb-warning)]">
+                          <AlertTriangle className="h-3 w-3" />
+                          <span>{t("board.dispatchFailed")}</span>
+                        </span>
+                        {workerId && (
+                          <span className="font-mono text-[var(--pb-text)]">
+                            @{workerId}
+                          </span>
+                        )}
+                      </div>
+                      {reason && (
+                        <p className="font-mono text-[10px] text-[var(--pb-text-muted)] break-words">
+                          {reason}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {(msg.metadata?.kind === "adversarial_gate" ||
+                  msg.metadata?.kind === "race_completed" ||
+                  msg.metadata?.kind === "orchestration_run" ||
+                  msg.metadata?.kind === "orchestration_approved") && (() => {
+                  const meta = msg.metadata as Record<string, unknown>;
+                  const kind = meta.kind as string;
+                  if (kind === "adversarial_gate") {
+                    const res =
+                      meta.result && typeof meta.result === "object"
+                        ? (meta.result as Record<string, unknown>)
+                        : null;
+                    const passed = res?.passed === true;
+                    const findingsCount = Array.isArray(res?.findings)
+                      ? res.findings.length
+                      : null;
+                    return (
+                      <div className="mt-1.5 ml-[24px] flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium ${
+                            passed
+                              ? "bg-[var(--pb-success-soft)] text-[var(--pb-success)]"
+                              : "bg-[var(--pb-danger-soft)] text-[var(--pb-danger)]"
+                          }`}
+                        >
+                          <ShieldCheck className="h-3 w-3" />
+                          <span>{t("board.adversarialGate")}</span>
+                        </span>
+                        {findingsCount !== null && (
+                          <span className="font-mono tabular-nums text-[var(--pb-text-muted)]">
+                            findings: {findingsCount}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  }
+                  if (kind === "race_completed") {
+                    const session =
+                      meta.session && typeof meta.session === "object"
+                        ? (meta.session as Record<string, unknown>)
+                        : null;
+                    const winner =
+                      typeof session?.winner_worker_id === "string"
+                        ? session.winner_worker_id
+                        : null;
+                    const candidates = Array.isArray(session?.results)
+                      ? session.results.length
+                      : null;
+                    return (
+                      <div className="mt-1.5 ml-[24px] flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--pb-accent-soft)] px-1.5 py-0.5 font-medium text-[var(--pb-accent)]">
+                          <FlaskConical className="h-3 w-3" />
+                          <span>{t("board.raceCompleted")}</span>
+                        </span>
+                        {winner && (
+                          <span className="font-mono text-[var(--pb-text)]">
+                            @{winner}
+                          </span>
+                        )}
+                        {candidates !== null && (
+                          <span className="font-mono tabular-nums text-[var(--pb-text-faint)]">
+                            {candidates} candidates
+                          </span>
+                        )}
+                      </div>
+                    );
+                  }
+                  const phase =
+                    typeof meta.phase === "string" ? meta.phase : null;
+                  const runId =
+                    typeof meta.run_id === "string" ? meta.run_id : null;
+                  const summary =
+                    meta.decision_summary &&
+                    typeof meta.decision_summary === "object"
+                      ? (meta.decision_summary as Record<string, unknown>)
+                      : null;
+                  const confidence =
+                    typeof summary?.confidence === "string"
+                      ? summary.confidence
+                      : null;
+                  return (
+                    <div className="mt-1.5 ml-[24px] flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                      <span className="inline-flex items-center gap-1 rounded-md bg-[var(--pb-accent-soft)] px-1.5 py-0.5 font-medium text-[var(--pb-accent)]">
+                        <GitBranch className="h-3 w-3" />
+                        <span>
+                          {t(
+                            kind === "orchestration_approved"
+                              ? "board.orchestrationApproved"
+                              : "board.orchestrationRun",
+                          )}
+                        </span>
+                      </span>
+                      {phase && (
+                        <span className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-text-muted)]">
+                          {phase}
+                        </span>
+                      )}
+                      {confidence && (
+                        <span className="font-mono text-[10px] text-[var(--pb-text-faint)]">
+                          {confidence}
+                        </span>
+                      )}
+                      {runId && (
+                        <span className="font-mono text-[10px] text-[var(--pb-text-faint)]">
+                          {runId.slice(0, 8)}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {showRelatedPathChip && msg.related_path && (
                   <div className="mt-1.5 pl-[24px]">
@@ -1621,7 +1912,7 @@ export function BoardFeed({
                             className="inline-flex items-center gap-1 rounded-lg bg-[var(--pb-primary-bg)] px-2 py-1 text-[11px] font-medium text-[var(--pb-primary-text)] transition-transform hover:bg-[var(--pb-primary-hover)] active:scale-95 disabled:opacity-50"
                           >
                             <Check className="h-3 w-3" />
-                            <span>Approve in Worktree</span>
+                            <span>{t("board.approveInWorktree")}</span>
                           </button>
                           <button
                             type="button"
@@ -1645,7 +1936,7 @@ export function BoardFeed({
                             className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] px-2 py-1 text-[11px] font-medium text-[var(--pb-text-muted)] transition-transform hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95 disabled:opacity-50"
                           >
                             <X className="h-3 w-3" />
-                            <span>Dismiss</span>
+                            <span>{t("board.dismiss")}</span>
                           </button>
                         </div>
                       )
@@ -1757,7 +2048,7 @@ export function BoardFeed({
                         className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--pb-text)] transition-transform hover:bg-[var(--pb-hover)] active:scale-95"
                       >
                         <ExternalLink className="h-2.5 w-2.5" />
-                        <span>Copy &amp; Open</span>
+                        <span>{t("board.copyAndOpen")}</span>
                       </button>
 
                       {enabledWorkers.length > 0 &&
@@ -1793,7 +2084,7 @@ export function BoardFeed({
                             }}
                             className="h-6 max-w-[125px] truncate rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-subtle)] px-1.5 text-[10.5px] font-medium text-[var(--pb-text)] focus:outline-none"
                           >
-                            <option value="">Dispatch to...</option>
+                            <option value="">{t("board.dispatchTo")}</option>
                             {enabledWorkers.map((w) => (
                               <option key={w.id} value={w.id}>
                                 {w.display_name}
@@ -1814,7 +2105,7 @@ export function BoardFeed({
                         className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-1 text-[10.5px] text-[var(--pb-text-muted)] transition-transform hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95"
                       >
                         <X className="h-2.5 w-2.5" />
-                        <span>Dismiss</span>
+                        <span>{t("board.dismiss")}</span>
                       </button>
 
                       {onMuteProactiveTrigger && !isMutedTrigger && (
@@ -1932,7 +2223,7 @@ export function BoardFeed({
             aria-label="Target agent"
             className="h-6 max-w-[128px] truncate rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 text-[11px] text-[var(--pb-text-muted)] focus:border-[var(--pb-border-strong)] focus:outline-none"
           >
-            <option value="">To: broadcast</option>
+            <option value="">{t("board.toBroadcast")}</option>
             <option value="all">{t("board.allAgents")}</option>
             {agents.length > 0 && (
               <optgroup label={t("hub.activeAgents")}>
@@ -1959,7 +2250,7 @@ export function BoardFeed({
               type="text"
               value={relatedPath}
               onChange={(e) => setRelatedPath(e.target.value)}
-              placeholder="related path (optional)"
+              placeholder={t("board.relatedPathPlaceholder")}
               className="h-6 min-w-0 flex-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-2 font-mono text-[11px] text-[var(--pb-text)] placeholder:text-[var(--pb-text-faint)] focus:border-[var(--pb-border-strong)] focus:bg-[var(--pb-elevated)] focus:outline-none"
             />
             {activeFilePath && (

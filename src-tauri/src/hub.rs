@@ -771,7 +771,14 @@ async fn handle_get_board(
 async fn handle_post_board(
     State(state): State<Arc<HubState>>,
     Json(req): Json<BoardPostRequest>,
-) -> Json<BoardMessage> {
+) -> Result<Json<BoardMessage>, ApiError> {
+    if req.content.trim().is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Board message content cannot be empty",
+            false,
+        ));
+    }
     let from = req
         .from_agent
         .as_deref()
@@ -780,7 +787,7 @@ async fn handle_post_board(
         .unwrap_or("user");
     let msg = state.post_board_message(from, req.to_agent, req.content, req.related_path);
     crate::worker_pool::dispatch_board_mentions(state, &msg);
-    Json(msg)
+    Ok(Json(msg))
 }
 
 fn review_api_error(error: String) -> ApiError {
@@ -2698,6 +2705,84 @@ mod tests {
             .await
             .unwrap();
         assert!(cli_status["symlink_path"].is_string());
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_board_post_rejected_on_rest_and_mcp() {
+        let (dir, state, port, handle) = spawn_test_hub().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let mcp_url = format!("{base_url}/mcp");
+        let cwd = dir.to_string_lossy().to_string();
+
+        // REST empty / whitespace post -> 400 Bad Request
+        let rest_resp = client
+            .post(format!("{base_url}/api/board"))
+            .json(&json!({
+                "from_agent": "user",
+                "content": "   \n\t  "
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rest_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(state.read_board_messages(None, None, false).is_empty());
+
+        // MCP pine_board_post empty / whitespace -> tool error
+        let (init_st, sid, _) = mcp_post(
+            &client,
+            &mcp_url,
+            "claude-code",
+            &cwd,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "claude-code", "version": "1.0"}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(init_st, StatusCode::OK);
+        let sid = sid.expect("mcp-session-id");
+        let _ = mcp_post(
+            &client,
+            &mcp_url,
+            "claude-code",
+            &cwd,
+            Some(&sid),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+
+        let (call_st, _, call_res) = mcp_post(
+            &client,
+            &mcp_url,
+            "claude-code",
+            &cwd,
+            Some(&sid),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "pine_board_post",
+                    "arguments": { "content": "   " }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(call_st, StatusCode::OK);
+        let val = call_res.unwrap();
+        assert_eq!(val["result"]["isError"], true);
+        assert!(state.read_board_messages(None, None, false).is_empty());
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);

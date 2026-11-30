@@ -3660,6 +3660,54 @@ pub async fn rerun_worker_verify(
     Ok(job)
 }
 
+fn maybe_post_lever_result(
+    state: &HubState,
+    skip_board_post: Option<bool>,
+    resp: &RunLeverResponse,
+) {
+    if skip_board_post.unwrap_or(false) || !state.should_auto_post_board(None, 0) {
+        return;
+    }
+    let badge = if resp.passed { "[pass]" } else { "[fail]" };
+    let mut content = format!(
+        "{badge} Lever {} ({}ms)",
+        resp.widget_id, resp.duration_ms
+    );
+    if !resp.passed {
+        let err_source = if resp.stderr.trim().is_empty() {
+            resp.stdout.as_str()
+        } else {
+            resp.stderr.as_str()
+        };
+        if let Some(last_line) = err_source
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+        {
+            let truncated: String = last_line.chars().take(160).collect();
+            content.push('\n');
+            content.push_str(&truncated);
+        }
+    }
+    state.post_board_message_with_meta(
+        "system",
+        None,
+        content,
+        None,
+        Some(serde_json::json!({
+            "kind": "lever_result",
+            "widget_id": resp.widget_id,
+            "button_id": resp.button_id,
+            "label": resp.label,
+            "run_id": resp.run_id,
+            "passed": resp.passed,
+            "duration_ms": resp.duration_ms,
+            "exit_code": resp.exit_code,
+        })),
+    );
+}
+
 async fn run_builtin_lever_streamed(
     state: Arc<HubState>,
     req: RunLeverRequest,
@@ -3749,7 +3797,7 @@ async fn run_builtin_lever_streamed(
         .await;
     }
 
-    Ok(RunLeverResponse {
+    let resp = RunLeverResponse {
         widget_id: canonical_id,
         button_id: req.button_id,
         label: short_name.to_string(),
@@ -3760,7 +3808,9 @@ async fn run_builtin_lever_streamed(
         stdout,
         stderr,
         duration_ms,
-    })
+    };
+    maybe_post_lever_result(&state, req.skip_board_post, &resp);
+    Ok(resp)
 }
 
 pub async fn run_lever(state: Arc<HubState>, req: RunLeverRequest) -> Result<RunLeverResponse, String> {
@@ -3871,7 +3921,7 @@ pub async fn run_lever(state: Arc<HubState>, req: RunLeverRequest) -> Result<Run
         .await;
     }
 
-    Ok(RunLeverResponse {
+    let resp = RunLeverResponse {
         widget_id: resolved_widget_id,
         button_id: req.button_id,
         label: button_label,
@@ -3882,7 +3932,9 @@ pub async fn run_lever(state: Arc<HubState>, req: RunLeverRequest) -> Result<Run
         stdout: res.stdout,
         stderr: res.stderr,
         duration_ms: res.duration_ms,
-    })
+    };
+    maybe_post_lever_result(&state, req.skip_board_post, &resp);
+    Ok(resp)
 }
 
 pub fn extract_board_mentions(to_agent: Option<&str>, content: &str) -> Vec<String> {
@@ -3967,7 +4019,7 @@ pub fn dispatch_board_mentions(state: Arc<HubState>, msg: &BoardMessage) {
         }
         let st = state.clone();
         let req = DispatchWorkerRequest {
-            worker_id,
+            worker_id: worker_id.clone(),
             task: msg.content.clone(),
             related_path: msg.related_path.clone(),
             wait_for_result: Some(false),
@@ -3976,9 +4028,30 @@ pub fn dispatch_board_mentions(state: Arc<HubState>, msg: &BoardMessage) {
             acceptance_criteria: None,
             ..Default::default()
         };
+        let target_worker = worker_id;
+        let source_msg_id = msg.id;
+        let source_from = msg.from_agent.clone();
+        let source_related_path = msg.related_path.clone();
         spawn_bg(async move {
-            if let Err(err) = dispatch_worker_inner(st, req, true).await {
-                tracing::warn!(error = %err, "Failed to dispatch worker from board mention");
+            if let Err(err) = dispatch_worker_inner(st.clone(), req, true).await {
+                tracing::warn!(error = %err, worker_id = %target_worker, "Failed to dispatch worker from board mention");
+                let to_agent = if source_from.eq_ignore_ascii_case("user") {
+                    None
+                } else {
+                    Some(source_from)
+                };
+                st.post_board_message_with_meta(
+                    "system",
+                    to_agent,
+                    format!("Failed to dispatch @{target_worker}: {err}"),
+                    source_related_path,
+                    Some(serde_json::json!({
+                        "kind": "worker_dispatch_failed",
+                        "worker_id": target_worker,
+                        "reason": err,
+                        "source_message_id": source_msg_id,
+                    })),
+                );
             }
         });
     }
@@ -5590,6 +5663,7 @@ esac
                 button_id: "run-check".to_string(),
                 inputs: Some(inputs),
                 confirmed: None,
+                skip_board_post: None,
             },
         )
         .await
@@ -5605,6 +5679,7 @@ esac
                 button_id: "nuke".to_string(),
                 inputs: None,
                 confirmed: Some(false),
+                skip_board_post: None,
             },
         )
         .await
@@ -5628,6 +5703,7 @@ esac
                 button_id: "run".to_string(),
                 inputs: None,
                 confirmed: None,
+                skip_board_post: None,
             },
         )
         .await
@@ -5763,6 +5839,126 @@ esac
         .await
         .expect("winner selected");
         assert_eq!(selected.status, RaceSessionStatus::WinnerSelected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn board_mention_dispatch_failure_posts_system_feedback() {
+        let dir = std::env::temp_dir().join(format!("pineburst-wp-disp-fail-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = PineburstConfig::default();
+        cfg.worker_pool.enabled = false;
+        let state = Arc::new(HubState::new_with_registry_opts(
+            dir.clone(),
+            0,
+            cfg,
+            false,
+        ));
+
+        let msg = state.post_board_message(
+            "user",
+            None,
+            "@auto please run check".to_string(),
+            None,
+        );
+        dispatch_board_mentions(state.clone(), &msg);
+
+        let mut found = None;
+        for _ in 0..40 {
+            let board = state.read_board_messages(None, None, false);
+            if let Some(m) = board.into_iter().find(|m| {
+                m.metadata
+                    .as_ref()
+                    .and_then(|v| v.get("kind"))
+                    .and_then(|v| v.as_str())
+                    == Some("worker_dispatch_failed")
+            }) {
+                found = Some(m);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let card = found.expect("expected worker_dispatch_failed system card on board");
+        assert_eq!(card.from_agent, "system");
+        assert!(card.to_agent.is_none());
+        assert!(card.content.contains("Failed to dispatch @auto"));
+        assert_eq!(
+            card.metadata.as_ref().unwrap()["source_message_id"],
+            serde_json::json!(msg.id)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_lever_auto_posts_lever_result_card() {
+        let dir = std::env::temp_dir().join(format!("pineburst-wp-lever-board-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/guide.md"), "# Guide\n").unwrap();
+
+        let state = Arc::new(HubState::new_with_registry_opts(
+            dir.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        ));
+
+        let res = run_lever(
+            state.clone(),
+            RunLeverRequest {
+                widget_id: "lever:doc-lint".to_string(),
+                button_id: "run".to_string(),
+                inputs: None,
+                confirmed: None,
+                skip_board_post: None,
+            },
+        )
+        .await
+        .expect("run_lever should succeed");
+        assert!(res.passed);
+
+        let board = state.read_board_messages(None, None, false);
+        let card = board
+            .iter()
+            .find(|m| {
+                m.metadata
+                    .as_ref()
+                    .and_then(|v| v.get("kind"))
+                    .and_then(|v| v.as_str())
+                    == Some("lever_result")
+            })
+            .expect("lever_result card should be posted to board");
+        assert_eq!(card.from_agent, "system");
+        assert!(card.content.contains("[pass] Lever lever:doc-lint"));
+        assert_eq!(
+            card.metadata.as_ref().unwrap()["run_id"],
+            serde_json::json!(res.run_id)
+        );
+        assert_eq!(
+            card.metadata.as_ref().unwrap()["passed"],
+            serde_json::json!(true)
+        );
+
+        // skip_board_post: Some(true) suppresses auto board post
+        let count_before = state.read_board_messages(None, None, false).len();
+        let _ = run_lever(
+            state.clone(),
+            RunLeverRequest {
+                widget_id: "lever:doc-lint".to_string(),
+                button_id: "run".to_string(),
+                inputs: None,
+                confirmed: None,
+                skip_board_post: Some(true),
+            },
+        )
+        .await
+        .expect("run_lever with skip_board_post should succeed");
+        assert_eq!(
+            state.read_board_messages(None, None, false).len(),
+            count_before
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

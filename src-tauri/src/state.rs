@@ -158,6 +158,8 @@ pub struct HubState {
     pub active_branch: RwLock<Option<BranchGraph>>,
     pub board: RwLock<Vec<BoardMessage>>,
     pub board_seq: AtomicU64,
+    pub board_read_cursors: DashMap<String, u64>,
+    pub(crate) board_auto_dedupe: DashMap<String, chrono::DateTime<Utc>>,
     pub(crate) reviews: RwLock<Result<Vec<crate::models::ReviewItem>, String>>,
     pub trajectory: RwLock<Vec<TrajectoryEvent>>,
     pub trajectory_seq: AtomicU64,
@@ -313,6 +315,8 @@ impl HubState {
             active_branch: RwLock::new(None),
             board: RwLock::new(persisted_board),
             board_seq: AtomicU64::new(persisted_board_seq),
+            board_read_cursors: DashMap::new(),
+            board_auto_dedupe: DashMap::new(),
             trajectory: RwLock::new(Vec::new()),
             trajectory_seq: AtomicU64::new(0),
             workers,
@@ -910,6 +914,13 @@ impl HubState {
                     Some("#FBBF24".to_string()),
                     None,
                 )
+            } else if sender_id.eq_ignore_ascii_case("user") {
+                (
+                    "user".to_string(),
+                    Some("User".to_string()),
+                    Some("#94A3B8".to_string()),
+                    None,
+                )
             } else if let Some(worker) = self
                 .workers
                 .get(sender_id)
@@ -1047,6 +1058,91 @@ impl HubState {
             })
             .cloned()
             .collect()
+    }
+
+    pub fn latest_board_id(&self) -> u64 {
+        self.board
+            .read()
+            .expect("board lock poisoned")
+            .last()
+            .map(|m| m.id)
+            .unwrap_or(0)
+    }
+
+    pub fn mark_board_read(&self, agent_id: &str, last_id: u64) {
+        let key = agent_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        self.board_read_cursors
+            .entry(key.to_string())
+            .and_modify(|cur| {
+                if last_id > *cur {
+                    *cur = last_id;
+                }
+            })
+            .or_insert(last_id);
+    }
+
+    pub fn unread_board_mentions(&self, agent_id: &str, limit: usize) -> Vec<BoardMessage> {
+        let key = agent_id.trim();
+        if key.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let last_seen = self.board_read_cursors.get(key).map(|v| *v).unwrap_or(0);
+        let board = self.board.read().expect("board lock poisoned");
+        let mut matches: Vec<BoardMessage> = board
+            .iter()
+            .filter(|msg| msg.id > last_seen)
+            .filter(|msg| !msg.from_agent.eq_ignore_ascii_case(key))
+            .filter(|msg| msg.from_agent != "system")
+            .filter(|msg| {
+                let to_matches = msg.to_agent.as_deref().is_some_and(|t| {
+                    t.eq_ignore_ascii_case(key) || t.eq_ignore_ascii_case("all")
+                });
+                let content_matches =
+                    contains_mention(&msg.content, key) || contains_mention(&msg.content, "all");
+                to_matches || content_matches
+            })
+            .cloned()
+            .collect();
+        if matches.len() > limit {
+            let drop_count = matches.len() - limit;
+            matches.drain(0..drop_count);
+        }
+        matches
+    }
+
+    pub fn should_auto_post_board(&self, dedupe_key: Option<&str>, cooldown_secs: i64) -> bool {
+        let enabled = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .board
+            .auto_post_events;
+        if !enabled {
+            return false;
+        }
+        if let Some(key) = dedupe_key {
+            if cooldown_secs > 0 {
+                let now = Utc::now();
+                let mut blocked = false;
+                self.board_auto_dedupe
+                    .entry(key.to_string())
+                    .and_modify(|prev| {
+                        if (now - *prev).num_seconds() < cooldown_secs {
+                            blocked = true;
+                        } else {
+                            *prev = now;
+                        }
+                    })
+                    .or_insert(now);
+                if blocked {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub fn set_branch(&self, graph: BranchGraph) {
@@ -1484,6 +1580,8 @@ impl HubState {
         *self.qa_history.write().expect("qa_history lock poisoned") = reloaded_qa;
         self.worktree_land_status.clear();
         self.worker_jobs.clear();
+        self.board_read_cursors.clear();
+        self.board_auto_dedupe.clear();
         let (reloaded_board, reloaded_board_seq, reloaded_jobs) =
             load_and_reconcile_persisted(&canon_new);
         *self.board.write().expect("board lock poisoned") = reloaded_board;
@@ -2339,6 +2437,104 @@ mod tests {
 
         state.switch_workspace(ws_b, PineburstConfig::default());
         assert!(state.get_trajectory(None).is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn user_board_post_does_not_register_user_as_agent() {
+        let base = std::env::temp_dir().join(format!("pineburst-user-board-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = HubState::new_with_registry_opts(
+            base.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        );
+
+        let msg = state.post_board_message("user", None, "Hello team".to_string(), None);
+        assert_eq!(msg.from_agent, "user");
+        assert_eq!(msg.from_agent_name.as_deref(), Some("User"));
+        assert!(!state.agents.contains_key("user"));
+
+        let empty_from_msg = state.post_board_message("", None, "Another".to_string(), None);
+        assert_eq!(empty_from_msg.from_agent, "user");
+        assert!(!state.agents.contains_key("user"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unread_board_mentions_respects_cursor_and_excludes_self_and_system() {
+        let base = std::env::temp_dir().join(format!("pineburst-unread-mentions-{}", Uuid::new_v4()));
+        let ws_a = base.join("a");
+        let ws_b = base.join("b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let state = HubState::new_with_registry_opts(
+            ws_a.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        );
+
+        let m1 = state.post_board_message(
+            "user",
+            None,
+            "Hey @claude-code please check auth".to_string(),
+            None,
+        );
+        let _self_msg = state.post_board_message(
+            "claude-code",
+            Some("claude-code".to_string()),
+            "@claude-code self reminder".to_string(),
+            None,
+        );
+        let _sys_msg = state.post_board_message(
+            "system",
+            Some("claude-code".to_string()),
+            "@claude-code system notice".to_string(),
+            None,
+        );
+        let m_all = state.post_board_message(
+            "codex",
+            None,
+            "Heads up @all check build".to_string(),
+            None,
+        );
+        let _other = state.post_board_message(
+            "user",
+            None,
+            "Hey @codex only".to_string(),
+            None,
+        );
+
+        let unread = state.unread_board_mentions("claude-code", 5);
+        assert_eq!(unread.len(), 2);
+        assert_eq!(unread[0].id, m1.id);
+        assert_eq!(unread[1].id, m_all.id);
+
+        state.mark_board_read("claude-code", m1.id);
+        let after_partial = state.unread_board_mentions("claude-code", 5);
+        assert_eq!(after_partial.len(), 1);
+        assert_eq!(after_partial[0].id, m_all.id);
+
+        state.mark_board_read("claude-code", m_all.id);
+        assert!(state.unread_board_mentions("claude-code", 5).is_empty());
+
+        let m_new = state.post_board_message(
+            "user",
+            Some("claude-code".to_string()),
+            "Follow-up question".to_string(),
+            None,
+        );
+        let unread_after_new = state.unread_board_mentions("claude-code", 5);
+        assert_eq!(unread_after_new.len(), 1);
+        assert_eq!(unread_after_new[0].id, m_new.id);
+
+        state.switch_workspace(ws_b, PineburstConfig::default());
+        assert!(state.board_read_cursors.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }
