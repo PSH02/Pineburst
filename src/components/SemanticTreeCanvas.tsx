@@ -357,7 +357,11 @@ function SemanticTreeCanvasInner({
       setBuilding(true);
     }
     try {
-      const g = await buildSemanticGraph({ scope: SCOPE, node_ids: nodeIds });
+      const g = await buildSemanticGraph({
+        scope: SCOPE,
+        node_ids: nodeIds,
+        summarize: Boolean(nodeIds),
+      });
       setFetched(g);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

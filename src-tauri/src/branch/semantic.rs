@@ -562,6 +562,30 @@ async fn reconcile_level(
     outcome
 }
 
+/// Include every ancestor of the requested nodes so a focused refresh also updates the
+/// labels on the path from L1 up to L3.
+pub(crate) fn expand_targets_with_ancestors(
+    graph: &SemanticGraph,
+    ids: &[String],
+) -> HashSet<String> {
+    let by_id: HashMap<&str, &SemanticNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut targets = HashSet::new();
+    for id in ids {
+        let mut current = by_id.get(id.as_str()).copied();
+        while let Some(node) = current {
+            if !targets.insert(node.id.clone()) {
+                break;
+            }
+            current = node
+                .parent_id
+                .as_deref()
+                .and_then(|parent| by_id.get(parent).copied());
+        }
+    }
+    targets
+}
+
 /// Build (or incrementally refresh) the Semantic Tree Graph for a scope.
 pub async fn build_semantic_graph(
     state: Arc<HubState>,
@@ -603,7 +627,9 @@ pub async fn build_semantic_graph(
     };
     let prev_graph = previous.as_ref().map(|c| &c.graph);
 
-    let resolution = if req.summarize.unwrap_or(true) {
+    // Labels are static (doc comments + symbol names) unless the caller explicitly asks
+    // for a summarizer run. This keeps the default build free of LLM token cost.
+    let resolution = if req.summarize.unwrap_or(false) {
         let mut r = summarizer::resolve(&state, &cfg);
         r.l1 = r.l1.filter(|w| summarizer::worker_runnable(w, &ws));
         r.upper = r.upper.filter(|w| summarizer::worker_runnable(w, &ws));
@@ -611,9 +637,12 @@ pub async fn build_semantic_graph(
     } else {
         summarizer::Resolution { l1: None, upper: None }
     };
-    let targets: Option<HashSet<String>> = req.node_ids.as_ref().map(|ids| ids.iter().cloned().collect());
 
     let mut graph = tree.graph;
+    let targets: Option<HashSet<String>> = req
+        .node_ids
+        .as_ref()
+        .map(|ids| expand_targets_with_ancestors(&graph, ids));
     let mut used: HashSet<String> = HashSet::new();
     let mut errors: Vec<String> = Vec::new();
     let lang = cfg.language.clone();

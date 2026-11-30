@@ -146,10 +146,17 @@ pub struct PineSemanticGraphParams {
     /// Include nodes whose code changed since their last summary (default true)
     #[serde(default)]
     pub include_stale: Option<bool>,
-    /// Rebuild before reading. With a configured summarizer worker this re-summarizes changed
-    /// nodes (slower); otherwise it refreshes the static skeleton and heuristic labels.
+    /// Rebuild before reading. Without `summarize`, this only refreshes the static skeleton
+    /// and doc/name-based labels.
     #[serde(default)]
     pub refresh: Option<bool>,
+    /// Run the configured summarizer worker for this build (default false: no LLM tokens).
+    #[serde(default)]
+    pub summarize: Option<bool>,
+    /// Restrict summarization to these node ids. Ancestors are included automatically so the
+    /// focused path keeps coherent labels.
+    #[serde(default)]
+    pub node_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -867,7 +874,7 @@ impl PineburstMcpServer {
 
     #[tool(
         name = "pine_semantic_graph",
-        description = "Read the Semantic Tree Graph: a hierarchical natural-language map of the codebase (L3 areas → L2 feature blocks → L1 behavior units) with rolled-up call arrows and @path:start-end evidence on every node. Read the big picture (default L3+L2) first, then pass focus_node_id to drill into one node's children and evidence instead of opening raw files."
+        description = "Read the Semantic Tree Graph: a hierarchical natural-language map of the codebase (L3 areas → L2 feature blocks → L1 behavior units) with rolled-up call arrows and @path:start-end evidence on every node. Read the big picture (default L3+L2) first, then pass focus_node_id to drill into one node's children and evidence instead of opening raw files. Builds are static (doc comments + symbol names) by default; pass summarize: true with focus_node_id or node_ids to label only that path with the configured worker."
     )]
     async fn pine_semantic_graph(
         &self,
@@ -885,13 +892,20 @@ impl PineburstMcpServer {
             Ok(v) => v,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
+        let summarize = params.summarize.unwrap_or(false);
+        let should_build = params.refresh.unwrap_or(false) || summarize;
         let graph = match cached {
-            Some(g) if !params.refresh.unwrap_or(false) => g,
+            Some(g) if !should_build => g,
             _ => {
-                // Missing cache → fast static skeleton (no LLM); explicit refresh → full build.
-                let summarize = params.refresh.unwrap_or(false);
+                // Missing cache or explicit refresh. The build is static unless the caller
+                // asked for summarization; a focus node scopes the worker run to its path.
+                let node_ids = params.node_ids.clone().or_else(|| {
+                    (summarize && params.focus_node_id.is_some())
+                        .then(|| vec![params.focus_node_id.clone().unwrap_or_default()])
+                });
                 let req = crate::branch::semantic::SemanticBuildRequest {
                     scope: params.scope.clone(),
+                    node_ids,
                     summarize: Some(summarize),
                     ..Default::default()
                 };
@@ -930,7 +944,7 @@ impl PineburstMcpServer {
         }
         let stale = graph.nodes.iter().filter(|n| n.is_stale).count();
         let hint = if graph.summarizer == "heuristic" {
-            "Labels are static heuristics (no summarizer worker). Delegate mode: read the evidence of L1/L2 nodes and save specific verb+object labels via pine_semantic_graph_save_labels."
+            "Labels are static (doc comments + symbol names, no LLM). To label on demand, call again with summarize: true and focus_node_id (or node_ids); to keep your own labels, save them via pine_semantic_graph_save_labels."
         } else if stale > 0 {
             "Some nodes are stale (code changed since summary); call again with refresh: true to re-summarize them."
         } else {

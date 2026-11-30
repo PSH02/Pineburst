@@ -440,16 +440,8 @@ async fn spawn_mock_llm(counters: Arc<MockCounters>) -> String {
     format!("http://{addr}/v1")
 }
 
-#[tokio::test]
-async fn worker_summaries_and_merkle_early_stop() {
-    let counters = Arc::new(MockCounters::default());
-    let base_url = spawn_mock_llm(counters.clone()).await;
-    let ws = TempWorkspace::new("worker");
-    ws.write(
-        "src/pool.rs",
-        "pub fn pick_worker() -> u32 {\n    7\n}\npub fn run_job() {\n    let _ = pick_worker();\n}\npub fn stop_job() {}\n",
-    );
-    let worker = WorkerConfig {
+fn fast_http_worker(base_url: String) -> WorkerConfig {
+    WorkerConfig {
         id: "local-fast".into(),
         display_name: "Local Fast".into(),
         role: "Summarizer".into(),
@@ -468,10 +460,26 @@ async fn worker_summaries_and_merkle_early_stop() {
             api_key_env: None,
             system_prompt: None,
         },
-    };
-    let state = enabled_state(&ws, vec![worker]);
+    }
+}
 
-    let g1 = build_semantic_graph(state.clone(), SemanticBuildRequest::default()).await.unwrap();
+#[tokio::test]
+async fn worker_summaries_and_merkle_early_stop() {
+    let counters = Arc::new(MockCounters::default());
+    let base_url = spawn_mock_llm(counters.clone()).await;
+    let ws = TempWorkspace::new("worker");
+    ws.write(
+        "src/pool.rs",
+        "pub fn pick_worker() -> u32 {\n    7\n}\npub fn run_job() {\n    let _ = pick_worker();\n}\npub fn stop_job() {}\n",
+    );
+    let worker = fast_http_worker(base_url);
+    let state = enabled_state(&ws, vec![worker]);
+    let summarize = || SemanticBuildRequest {
+        summarize: Some(true),
+        ..Default::default()
+    };
+
+    let g1 = build_semantic_graph(state.clone(), summarize()).await.unwrap();
     assert_eq!(g1.summarizer, "worker:local-fast");
     let pick = l1_containing(&g1, "pick_worker").unwrap().clone();
     assert_eq!(pick.label_source, "worker:local-fast");
@@ -480,7 +488,7 @@ async fn worker_summaries_and_merkle_early_stop() {
 
     // Unchanged rebuild: everything reused from cache, no requests.
     let before = counters.requests.load(Ordering::SeqCst);
-    build_semantic_graph(state.clone(), SemanticBuildRequest::default()).await.unwrap();
+    build_semantic_graph(state.clone(), summarize()).await.unwrap();
     assert_eq!(counters.requests.load(Ordering::SeqCst), before);
 
     // Refactor-only change: L1 is re-summarized, mock answers meaning_changed=false →
@@ -490,12 +498,55 @@ async fn worker_summaries_and_merkle_early_stop() {
         "pub fn pick_worker() -> u32 {\n    3 + 4\n}\npub fn run_job() {\n    let _ = pick_worker();\n}\npub fn stop_job() {}\n",
     );
     let l2_before = counters.l2_items.load(Ordering::SeqCst);
-    let g3 = build_semantic_graph(state.clone(), SemanticBuildRequest::default()).await.unwrap();
+    let g3 = build_semantic_graph(state.clone(), summarize()).await.unwrap();
     assert!(counters.requests.load(Ordering::SeqCst) > before, "changed L1 must be re-summarized");
     let pick3 = l1_containing(&g3, "pick_worker").unwrap();
     assert_eq!(pick3.label, pick.label);
     assert!(!pick3.is_stale);
     assert_eq!(counters.l2_items.load(Ordering::SeqCst), l2_before, "parents must not be re-summarized");
+}
+
+#[tokio::test]
+async fn default_build_is_static_even_with_worker() {
+    let counters = Arc::new(MockCounters::default());
+    let base_url = spawn_mock_llm(counters.clone()).await;
+    let ws = TempWorkspace::new("static-default");
+    ws.write("src/lib.rs", "pub fn load() -> u32 {\n    1\n}\n");
+    let state = enabled_state(&ws, vec![fast_http_worker(base_url)]);
+
+    let graph = build_semantic_graph(state, SemanticBuildRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(graph.summarizer, "heuristic");
+    assert_eq!(
+        counters.requests.load(Ordering::SeqCst),
+        0,
+        "default build must not call the summarizer"
+    );
+}
+
+#[tokio::test]
+async fn focused_targets_include_ancestors() {
+    let ws = TempWorkspace::new("targets");
+    ws.write(
+        "src/lib.rs",
+        "pub fn alpha() {}\npub fn beta() {}\npub fn gamma() {}\n",
+    );
+    let state = enabled_state(&ws, Vec::new());
+    let graph = build_semantic_graph(state, SemanticBuildRequest::default())
+        .await
+        .unwrap();
+
+    let l1 = l1_containing(&graph, "alpha").unwrap();
+    let targets = expand_targets_with_ancestors(&graph, &[l1.id.clone()]);
+    assert!(targets.contains(&l1.id));
+
+    let parent_id = l1.parent_id.clone().expect("L1 has an L2 parent");
+    assert!(targets.contains(&parent_id));
+    let parent = graph.nodes.iter().find(|n| n.id == parent_id).unwrap();
+    if let Some(grandparent) = &parent.parent_id {
+        assert!(targets.contains(grandparent));
+    }
 }
 
 /// Diagnostic: `cargo test --lib semantic_tree_on_this_repo -- --ignored --nocapture`

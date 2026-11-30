@@ -239,29 +239,50 @@ fn effect_phrase(effects: &[String], lang: &str) -> Option<String> {
     Some(names.join(", "))
 }
 
+/// Use a short leading doc comment as the label. Long doc sentences are left to the
+/// name-based heuristic so labels stay specific instead of becoming cut-off prose.
+pub(crate) fn doc_label(doc: &str) -> Option<String> {
+    let first = doc.lines().next()?.trim().trim_start_matches('#').trim();
+    let sentence = first
+        .split(['.', '!', '?', '。', '！', '？'])
+        .next()?
+        .trim()
+        .trim_end_matches([':', ',', ';'])
+        .trim();
+    let chars = sentence.chars().count();
+    if chars < 4 || chars > LABEL_HARD_MAX_CHARS || is_banned_label(sentence) {
+        return None;
+    }
+    Some(sentence.to_string())
+}
+
 pub fn l1_label(root: &WorkspaceSymbol, member_count: usize, digest: &L1Digest, lang: &str) -> (String, String) {
     let ws: Vec<String> = words(&root.name);
     let ko = lang.starts_with("ko");
-    let label = match ws.split_first() {
-        Some((verb, rest)) if ko && verb_ko(verb).is_some() => {
-            let mut obj: Vec<String> = rest.to_vec();
-            if obj.is_empty() {
-                if let Some(p) = &root.parent_name {
-                    obj = words(p);
+    let label = if let Some(doc) = digest.doc.as_deref().and_then(doc_label) {
+        doc
+    } else {
+        match ws.split_first() {
+            Some((verb, rest)) if ko && verb_ko(verb).is_some() => {
+                let mut obj: Vec<String> = rest.to_vec();
+                if obj.is_empty() {
+                    if let Some(p) = &root.parent_name {
+                        obj = words(p);
+                    }
                 }
+                fit_label(&obj, verb_ko(verb))
             }
-            fit_label(&obj, verb_ko(verb))
-        }
-        _ => {
-            let mut parts = ws.clone();
-            if parts.len() == 1 {
-                if let Some(p) = &root.parent_name {
-                    let mut pw = words(p);
-                    pw.extend(parts);
-                    parts = pw;
+            _ => {
+                let mut parts = ws.clone();
+                if parts.len() == 1 {
+                    if let Some(p) = &root.parent_name {
+                        let mut pw = words(p);
+                        pw.extend(parts);
+                        parts = pw;
+                    }
                 }
+                fit_label(&parts, None)
             }
-            fit_label(&parts, None)
         }
     };
 
@@ -521,6 +542,15 @@ mod tests {
         assert!(validate_label("유틸리티 모음").is_none());
         assert_eq!(validate_label(" 대체 워커 탐색 ").as_deref(), Some("대체 워커 탐색"));
         assert!(validate_label("this label is definitely far too long for the limit").is_none());
+    }
+
+    #[test]
+    fn doc_label_uses_short_specific_comments_only() {
+        assert_eq!(doc_label("설정 파일 저장").as_deref(), Some("설정 파일 저장"));
+        assert_eq!(doc_label("# 설정을 읽어 반환.").as_deref(), Some("설정을 읽어 반환"));
+        assert!(doc_label("Returns the configured hub port, if any").is_none());
+        assert!(doc_label("기타 처리").is_none());
+        assert!(doc_label("ab").is_none());
     }
 
     #[test]
