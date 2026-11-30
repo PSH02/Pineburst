@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
-  ApprovalDecision,
   AskRequest,
   BoardMessage,
   BoardPostRequest,
@@ -9,6 +8,7 @@ import type {
   BriefingPackage,
   BurstWidget,
   CatalogSnapshot,
+  CliInstallStatus,
   CodeLocation,
   CreateReviewRequest,
   ReviewItem,
@@ -16,10 +16,10 @@ import type {
   ResolveReviewRequest,
   DispatchWorkerRequest,
   DispatchWorkerResponse,
+  EnvironmentDetectResult,
   FilePayload,
   HubEvent,
   HubStateSnapshot,
-  PendingApproval,
   PineburstConfig,
   ProactiveStatus,
   ProactiveTriggerId,
@@ -617,25 +617,6 @@ export async function releaseLease(leaseId: string): Promise<boolean> {
   });
 }
 
-export async function resolveApproval(
-  approvalId: string,
-  decision: ApprovalDecision,
-): Promise<PendingApproval> {
-  if (isTauri()) {
-    return invoke<PendingApproval>("resolve_approval", {
-      approvalId,
-      decision,
-    });
-  }
-  return httpRequest<PendingApproval>(
-    `/api/approvals/${encodeURIComponent(approvalId)}/resolve`,
-    {
-      method: "POST",
-      body: JSON.stringify({ decision }),
-    },
-  );
-}
-
 export async function approveTidyPlan(
   planId: string,
   approved: boolean,
@@ -828,4 +809,27 @@ export function subscribeUpdateEvents(
       unlisten();
     }
   };
+}
+
+export async function detectEnvironment(): Promise<EnvironmentDetectResult> {
+  if (isTauri()) {
+    return invoke<EnvironmentDetectResult>("detect_environment");
+  }
+  return httpRequest<EnvironmentDetectResult>("/api/onboarding/detect");
+}
+
+export async function getCliInstallStatus(): Promise<CliInstallStatus> {
+  if (isTauri()) {
+    return invoke<CliInstallStatus>("get_cli_install_status");
+  }
+  return httpRequest<CliInstallStatus>("/api/setup/cli-status");
+}
+
+export async function installCliSymlink(): Promise<CliInstallStatus> {
+  if (isTauri()) {
+    return invoke<CliInstallStatus>("install_cli_symlink");
+  }
+  return httpRequest<CliInstallStatus>("/api/setup/install-cli", {
+    method: "POST",
+  });
 }

@@ -1,31 +1,65 @@
 {
-  "presets": [],
+  "presets": [
+    {
+      "id": "lever:pineburst-verify",
+      "name": "Pineburst Verification",
+      "description": "Core Rust and frontend verification levers for this repository",
+      "scope": "global",
+      "title": "Pineburst Verification",
+      "components": [
+        {
+          "type": "button",
+          "id": "cargo-test-lib",
+          "label": "Cargo Test (lib)",
+          "command": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
+          "destructive": false,
+          "variant": null,
+          "cwd": null
+        },
+        {
+          "type": "button",
+          "id": "frontend-check",
+          "label": "Frontend Typecheck & Build",
+          "command": "pnpm tsc --noEmit && pnpm build",
+          "destructive": false,
+          "variant": null,
+          "cwd": null
+        }
+      ],
+      "ui_uri": null,
+      "ui_html": null,
+      "kind": "lever"
+    }
+  ],
   "lsp": {},
   "hooks": {
-    "enabled": false,
-    "auto_follow": false,
+    "enabled": true,
+    "auto_follow": true,
     "destructive_patterns": []
   },
   "worker_pool": {
     "enabled": true,
-    "default_verify_cmd": null,
+    "default_verify_cmd": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
     "workers": [
       {
-        "id": "worktree-landing",
-        "display_name": "Codex · Worktree Landing",
-        "role": "Rust and React implementation",
-        "fruit_icon": null,
-        "enabled": false,
-        "auto_worktree": true,
+        "id": "opencode-deepseek-v4.1-flash-high",
+        "display_name": "OpenCode DeepSeek 4.1 Flash (High)",
+        "role": "Coding & Analysis Worker (opencode-go/deepseek-v4.1-flash#high)",
+        "fruit_icon": "blueberry",
+        "enabled": true,
+        "auto_worktree": false,
         "fallback_worker_id": null,
-        "tier": "heavy",
+        "tier": "standard",
         "verify_cmd": null,
         "max_verify_retries": 0,
         "max_diff_lines": null,
         "runner": {
           "type": "cli",
-          "command": "/var/folders/fs/706603d102n_bzm_3lg5_mx80000gn/T/pine-worktree-landing-i4wp9ewt/runner",
+          "command": "opencode",
           "args": [
+            "run",
+            "-m",
+            "opencode-go/deepseek-v4.1-flash#high",
             "{{prompt}}"
           ],
           "cwd": null
@@ -34,7 +68,7 @@
     ]
   },
   "librarian": {
-    "enabled": true,
+    "enabled": false,
     "worker_id": "librarian",
     "doc_roots": [
       "docs",
@@ -54,7 +88,8 @@
     "tidy_rules": {
       "max_moves_per_plan": 20,
       "require_worktree": true,
-      "require_verify_pass": true
+      "require_verify_pass": true,
+      "require_approval": true
     }
   },
   "research": {
@@ -64,9 +99,8 @@
     "include_in_brief": true
   },
   "architecture_guard": {
-    "enabled": true,
+    "enabled": false,
     "ratchet_diff_only": true,
-    "reconsider_max_diff_lines": 40,
     "canonical": [],
     "do_not_mimic": [],
     "frozen_paths": [],
@@ -74,7 +108,7 @@
     "max_file_lines_on_growth": 500
   },
   "gatekeeper": {
-    "enabled": true,
+    "enabled": false,
     "default_lease_ttl_sec": 300,
     "soft_lock_warning": true,
     "protected_paths": [
@@ -82,15 +116,10 @@
       "src-tauri/Cargo.toml",
       "package.json"
     ],
-    "require_approval_for": [
-      "protected_paths",
-      "folder_tidy",
-      "git_push"
-    ],
     "resource_limits": {}
   },
   "orchestration": {
-    "enabled": true,
+    "enabled": false,
     "auto_inject_hint_in_brief": true,
     "default_escalation_policy": "retry_then_escalate",
     "external_skill_path": null,
@@ -98,9 +127,9 @@
     "playbooks": {}
   },
   "proactive": {
-    "enabled": true,
+    "enabled": false,
     "worker_id": "librarian",
-    "prompt_language": "ko",
+    "prompt_language": "en",
     "focus_guard_sec": 45,
     "max_per_hour": 3,
     "topic_cooldown_min": 60,
@@ -124,5 +153,14 @@
         "away_threshold_hours": 4
       }
     }
+  },
+  "git": {
+    "auto_branch": true,
+    "branch_prefix": "pine/",
+    "pr_automerge_label": false,
+    "base_branches": [
+      "main",
+      "master"
+    ]
   }
 }

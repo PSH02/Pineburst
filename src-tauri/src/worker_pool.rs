@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::config;
 use crate::models::{
-    AvailableWorkerInfo, BoardMessage, BurstComponent, ClaimRequest, ClaimStatus, DiffStat,
+    AvailableWorkerInfo, BoardMessage, BurstComponent, ClaimRequest, DiffStat,
     DispatchWorkerRequest, DispatchWorkerResponse, HubEvent, LeaseMode, RerunVerifyRequest,
     RunLeverRequest, RunLeverResponse, StreamChunk, StreamRun, StreamSource, StreamStatus,
     WorkerConfig, WorkerJob, WorkerJobStatus, WorkerPoolSnapshot, WorkerRunnerConfig, WorkerStatus,
@@ -139,14 +139,65 @@ pub fn list_workers(state: &HubState, include_disabled: bool) -> (bool, Vec<Work
     }
 }
 
-pub fn register_worker(state: &HubState, mut cfg: WorkerConfig) -> Result<WorkerView, String> {
-    let trimmed_id = cfg.id.trim().to_string();
-    if trimmed_id.is_empty() {
-        return Err("worker id cannot be empty".to_string());
+fn derive_task_worker_id(role: &str, display_name: &str, existing_ids: &[String]) -> String {
+    const STOP_WORDS: &[&str] = &[
+        "and", "the", "for", "with", "to", "of", "in", "on", "a", "an", "or",
+    ];
+    let source = if role.trim().is_empty() {
+        display_name
+    } else {
+        role
+    };
+    let words: Vec<String> = source
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| !w.is_empty() && !STOP_WORDS.contains(&w.as_str()))
+        .take(3)
+        .collect();
+    let base = if words.is_empty() {
+        let fallback: Vec<String> = display_name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .map(|w| w.to_ascii_lowercase())
+            .filter(|w| !w.is_empty())
+            .take(3)
+            .collect();
+        if fallback.is_empty() {
+            "worker".to_string()
+        } else {
+            fallback.join("-")
+        }
+    } else {
+        words.join("-")
+    };
+    if !existing_ids.iter().any(|id| id == &base) {
+        return base;
     }
-    cfg.id = trimmed_id.clone();
+    for idx in 2..=999 {
+        let candidate = format!("{base}-{idx}");
+        if !existing_ids.iter().any(|id| id == &candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", Uuid::new_v4().simple())
+}
+
+pub fn register_worker(state: &HubState, mut cfg: WorkerConfig) -> Result<WorkerView, String> {
+    let mut full_cfg = state.config.read().expect("config lock poisoned").clone();
+    let trimmed_id = cfg.id.trim().to_string();
+    let resolved_id = if trimmed_id.is_empty() {
+        let existing_ids: Vec<String> = full_cfg
+            .worker_pool
+            .workers
+            .iter()
+            .map(|w| w.id.clone())
+            .collect();
+        derive_task_worker_id(&cfg.role, &cfg.display_name, &existing_ids)
+    } else {
+        trimmed_id
+    };
+    cfg.id = resolved_id.clone();
     if cfg.display_name.trim().is_empty() {
-        cfg.display_name = trimmed_id.clone();
+        cfg.display_name = resolved_id.clone();
     }
     if cfg.role.trim().is_empty() {
         cfg.role = "Worker".to_string();
@@ -168,7 +219,6 @@ pub fn register_worker(state: &HubState, mut cfg: WorkerConfig) -> Result<Worker
         }
     }
 
-    let mut full_cfg = state.config.read().expect("config lock poisoned").clone();
     if let Some(existing) = full_cfg
         .worker_pool
         .workers
@@ -186,9 +236,9 @@ pub fn register_worker(state: &HubState, mut cfg: WorkerConfig) -> Result<Worker
 
     state
         .workers
-        .get(&trimmed_id)
+        .get(&resolved_id)
         .map(|e| e.value().clone())
-        .ok_or_else(|| format!("worker not found after registration: {trimmed_id}"))
+        .ok_or_else(|| format!("worker not found after registration: {resolved_id}"))
 }
 
 pub fn remove_worker(state: &HubState, id: &str) -> Result<bool, String> {
@@ -2011,6 +2061,7 @@ fn start_worker_job(
         None,
     );
     state.worker_jobs.insert(job_id.clone(), job.clone());
+    state.save_worker_jobs();
 
     if let Some(mut entry) = state.workers.get_mut(&worker.id) {
         entry.status = WorkerStatus::Running;
@@ -2083,6 +2134,7 @@ async fn run_verify_and_retry_loop(
         job.verify_cmd = Some(verify_cmd.to_string());
         update_worker_card(state, worker, job, "Verifying…", false, None);
         state.worker_jobs.insert(job.job_id.clone(), job.clone());
+        state.save_worker_jobs();
         state.emit(HubEvent::WorkerJobUpdated(job.clone()));
         state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
 
@@ -2308,8 +2360,6 @@ fn acquire_worker_semaphores(
             acquired_at: now,
             expires_at: now + chrono::Duration::seconds(600),
             reason: Some(format!("worker dispatch semaphore ({})", worker.id)),
-            constrained: false,
-            max_diff_lines: None,
         };
         state.leases.insert(lease_id.clone(), lease);
         acquired_ids.push(lease_id);
@@ -2382,23 +2432,13 @@ fn start_worker_with_leases(
                 mode: LeaseMode::Write,
                 ttl_sec: None,
                 reason: Some("Worker dispatch".into()),
-                justification: None,
             },
         );
         let Some(lease) = claim.lease else {
             let reason = claim
                 .reason
                 .unwrap_or_else(|| format!("File claim {:?}", claim.status));
-            return Err(if claim.status == ClaimStatus::PendingApproval {
-                format!(
-                    "CONFIRMATION_REQUIRED: approval_request {}: {reason}",
-                    claim.approval_id.unwrap_or_default()
-                )
-            } else if claim.status == ClaimStatus::Reconsider {
-                format!("RECONSIDER: {reason}")
-            } else {
-                reason
-            });
+            return Err(reason);
         };
         let ttl = (lease.expires_at - lease.acquired_at).num_seconds().max(1);
         let lease_id = lease.lease_id;
@@ -2799,6 +2839,7 @@ async fn dispatch_worker_inner(
                 bg_state
                     .worker_jobs
                     .insert(current_job.job_id.clone(), current_job.clone());
+                bg_state.save_worker_jobs();
                 bg_state.emit(HubEvent::WorkerJobUpdated(current_job.clone()));
                 bg_state.emit(HubEvent::WorkerPoolUpdated(bg_state.worker_pool_snapshot()));
 
@@ -2973,6 +3014,7 @@ async fn dispatch_worker_inner(
             bg_state
                 .worker_jobs
                 .insert(current_job.job_id.clone(), current_job.clone());
+            bg_state.save_worker_jobs();
 
             drop(active_leases.take());
             set_worker_finished_status(&bg_state, &current_worker.id, job_error.clone());
@@ -3149,6 +3191,7 @@ pub async fn rerun_worker_verify(
         job.verify_cmd = Some(effective_verify_cmd.clone());
         update_worker_card(&state, &worker, &mut job, "Verifying…", false, None);
         state.worker_jobs.insert(job.job_id.clone(), job.clone());
+        state.save_worker_jobs();
         state.emit(HubEvent::WorkerJobUpdated(job.clone()));
         state.emit(HubEvent::WorkerPoolUpdated(state.worker_pool_snapshot()));
 
@@ -3221,6 +3264,7 @@ pub async fn rerun_worker_verify(
         verify_exit_code,
     );
     state.worker_jobs.insert(job.job_id.clone(), job.clone());
+    state.save_worker_jobs();
     if let Some(mut entry) = state.workers.get_mut(&worker.id) {
         entry.last_stream_id = Some(verify_stream_id);
     }

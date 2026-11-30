@@ -33,6 +33,7 @@ import {
   statusToFruitExpression,
 } from "./components/FruitIcons";
 import { HubSidebar } from "./components/HubSidebar";
+import { OnboardingCard } from "./components/OnboardingCard";
 import { PresetModal } from "./components/PresetModal";
 import { StreamDrawer } from "./components/StreamDrawer";
 import { UpdateModal } from "./components/UpdateModal";
@@ -43,12 +44,13 @@ import {
   cancelStream,
   clearBurst,
   deleteBurstPreset,
+  getCliInstallStatus,
   getUpdateStatus,
   openLocation,
   queryBranch,
   subscribeUpdateEvents,
 } from "./lib/api";
-import type { UpdateStatusPayload } from "./types/pineburst";
+import type { CliInstallStatus, UpdateStatusPayload } from "./types/pineburst";
 import {
   hubActions,
   useHubStore,
@@ -81,6 +83,7 @@ export function App() {
   const [branchSymbolInput, setBranchSymbolInput] = useState("");
   const [branchLoading, setBranchLoading] = useState(false);
   const [branchError, setBranchError] = useState<string | null>(null);
+  const [cliStatus, setCliStatus] = useState<CliInstallStatus | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
@@ -123,6 +126,20 @@ export function App() {
     return () => {
       active = false;
       unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void getCliInstallStatus()
+      .then((status) => {
+        if (active) setCliStatus(status);
+      })
+      .catch(() => {
+        // ignore if hub is offline
+      });
+    return () => {
+      active = false;
     };
   }, []);
 
@@ -280,7 +297,33 @@ export function App() {
       : t("common.loading"));
 
   const proactiveEnabled =
-    state.proactiveStatus?.enabled ?? state.config.proactive?.enabled ?? false;
+    state.config.proactive?.enabled ?? state.proactiveStatus?.enabled ?? false;
+  const gatekeeperEnabled = Boolean(state.config.gatekeeper?.enabled);
+  const hooksEnabled = Boolean(state.config.hooks?.enabled);
+  const branchFeatureEnabled = Boolean(
+    state.config.hooks?.enabled ||
+      state.config.librarian?.enabled ||
+      state.activeBranch,
+  );
+  const isStandbyWorkspace = (() => {
+    const normalized = state.workspaceRoot
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "");
+    return (
+      normalized.endsWith("/.pineburst/standby") ||
+      normalized.endsWith("/pineburst-standby")
+    );
+  })();
+  const hasLeversOrPresets =
+    state.config.presets.length > 0 ||
+    state.widgets.some((w) => w.kind === "lever");
+  const showOnboarding =
+    state.connected &&
+    !state.activeFile &&
+    !state.activeLocation &&
+    state.centerMode === "code" &&
+    (isStandbyWorkspace ||
+      (state.workerPool.workers.length === 0 && !hasLeversOrPresets));
   const isProactiveSnoozed = Boolean(
     state.proactiveStatus?.snoozed_until &&
       Date.parse(state.proactiveStatus.snoozed_until) > nowMs,
@@ -547,44 +590,46 @@ export function App() {
               ))}
             </div>
           </details>
-          {/* Proactive Companion Quick Toggle + Snooze 1h */}
-          <div className="hidden items-center gap-1 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)]/60 p-0.5 lg:inline-flex">
-            <button
-              type="button"
-              onClick={() => void hubActions.toggleProactive(!proactiveEnabled)}
-              title={`${t("proactive.title")}: ${proactiveEnabled ? t("common.enabled") : t("common.disabled")}`}
-              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-transform active:scale-95 ${
-                proactiveEnabled
-                  ? "bg-[var(--pb-accent-soft)] text-[var(--pb-accent)]"
-                  : "text-[var(--pb-text-faint)] hover:text-[var(--pb-text)]"
-              }`}
-            >
-              <Sparkles className="h-3 w-3" />
-              <span>Proactive</span>
-            </button>
+          {/* Proactive Companion Quick Toggle + Snooze 1h (hidden when proactive disabled) */}
+          {proactiveEnabled && (
+            <div className="hidden items-center gap-1 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-subtle)]/60 p-0.5 lg:inline-flex">
+              <button
+                type="button"
+                onClick={() => void hubActions.toggleProactive(!proactiveEnabled)}
+                title={`${t("proactive.title")}: ${proactiveEnabled ? t("common.enabled") : t("common.disabled")}`}
+                className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-transform active:scale-95 ${
+                  proactiveEnabled
+                    ? "bg-[var(--pb-accent-soft)] text-[var(--pb-accent)]"
+                    : "text-[var(--pb-text-faint)] hover:text-[var(--pb-text)]"
+                }`}
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>Proactive</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => void hubActions.snoozeProactive(60)}
-              title={
-                isProactiveSnoozed
-                  ? t("proactive.snoozed")
-                  : `${t("proactive.snooze")} 1h`
-              }
-              className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[10.5px] font-medium transition-transform active:scale-95 ${
-                isProactiveSnoozed
-                  ? "bg-[var(--pb-warning-soft)] text-[var(--pb-warning)]"
-                  : "text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
-              }`}
-            >
-              <BellOff className="h-3 w-3" />
-              <span>
-                {isProactiveSnoozed
-                  ? t("proactive.snoozed")
-                  : `${t("proactive.snooze")} 1h`}
-              </span>
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => void hubActions.snoozeProactive(60)}
+                title={
+                  isProactiveSnoozed
+                    ? t("proactive.snoozed")
+                    : `${t("proactive.snooze")} 1h`
+                }
+                className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[10.5px] font-medium transition-transform active:scale-95 ${
+                  isProactiveSnoozed
+                    ? "bg-[var(--pb-warning-soft)] text-[var(--pb-warning)]"
+                    : "text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                }`}
+              >
+                <BellOff className="h-3 w-3" />
+                <span>
+                  {isProactiveSnoozed
+                    ? t("proactive.snoozed")
+                    : `${t("proactive.snooze")} 1h`}
+                </span>
+              </button>
+            </div>
+          )}
 
           {/* Agent-Friendly Copy (Cmd/Ctrl+C) Default Toggle */}
           <button
@@ -670,14 +715,20 @@ export function App() {
             )}
           </button>
 
-          {/* Preset / Hooks modal trigger */}
+          {/* Settings / Presets & Advanced Modules modal trigger */}
           <button
             type="button"
             onClick={() => setPresetModalOpen(true)}
             className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium text-[var(--pb-text-muted)] transition-transform hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)] active:scale-95"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Presets &amp; Hooks</span>
+            <span className="hidden md:inline">{t("settings.title")}</span>
+            {cliStatus && !cliStatus.installed && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-[var(--pb-warning)]"
+                title={t("settings.cliNotInstalled")}
+              />
+            )}
           </button>
 
           {/* App Version & Auto-Update trigger */}
@@ -730,7 +781,10 @@ export function App() {
           workerPool={state.workerPool}
           activeTab={state.activeHubTab}
           leases={state.leases}
-          pendingApprovals={state.pendingApprovals}
+          gatekeeperEnabled={gatekeeperEnabled}
+          hooksEnabled={hooksEnabled}
+          proactiveEnabled={proactiveEnabled}
+          pulsesCount={state.pulses.length}
           proactiveStatus={state.proactiveStatus}
           activePlaybook={state.activePlaybook}
           qaHistory={state.qaHistory}
@@ -751,9 +805,6 @@ export function App() {
             setWorkerModalOpen(true);
           }}
           onReleaseLease={(leaseId) => hubActions.releaseLease(leaseId)}
-          onResolveApproval={(approvalId, decision) =>
-            hubActions.resolveApproval(approvalId, decision)
-          }
           onApproveTidyPlan={(planId, approved) =>
             hubActions.approveTidyPlan(planId, approved)
           }
@@ -781,8 +832,20 @@ export function App() {
                 {(
                   [
                     { id: "code", label: t("code.title"), icon: Code2 },
-                    { id: "branch", label: t("branch.title"), icon: GitBranch },
-                    { id: "split", label: "Split", icon: Columns2 },
+                    ...(branchFeatureEnabled
+                      ? [
+                          {
+                            id: "branch" as const,
+                            label: t("branch.title"),
+                            icon: GitBranch,
+                          },
+                          {
+                            id: "split" as const,
+                            label: "Split",
+                            icon: Columns2,
+                          },
+                        ]
+                      : []),
                   ] as Array<{
                     id: CenterMode;
                     label: string;
@@ -855,6 +918,7 @@ export function App() {
 
             {/* Right Toolbar: Quick Inspect Branch + Active Agent Indicator */}
             <div className="flex shrink-0 items-center gap-2">
+              {branchFeatureEnabled && (
               <form
                 onSubmit={(e) => void handleInspectBranch(e)}
                 className="hidden items-center gap-1.5 md:flex"
@@ -893,8 +957,9 @@ export function App() {
                   <span>{t("branch.title")}</span>
                 </button>
               </form>
+              )}
 
-              {branchError && (
+              {branchFeatureEnabled && branchError && (
                 <span
                   className="max-w-[160px] truncate text-[10.5px] text-[var(--pb-danger)]"
                   title={branchError}
@@ -925,49 +990,117 @@ export function App() {
 
           {/* Center Content Area */}
           <div className="flex min-h-0 flex-1 overflow-hidden">
-            {(state.centerMode === "code" || state.centerMode === "split") && (
-              <div
-                className={`min-h-0 min-w-0 flex-1 ${
-                  state.centerMode === "split"
-                    ? "border-r border-[var(--pb-border)]"
-                    : ""
-                }`}
-              >
-                <CodeViewer
-                  file={state.activeFile}
-                  location={state.activeLocation}
-                  pulses={state.pulses}
-                  replayEvent={state.replayEvent}
-                  agents={state.agents}
-                  theme={state.theme}
-                  onQuickAsk={(ctx) => hubActions.openQuickAsk(ctx)}
-                  reviews={state.reviews}
-                  focusedJobId={state.focusedJobId}
-                  onCreateReview={hubActions.addReview}
-                />
-              </div>
-            )}
-
-            {(state.centerMode === "branch" ||
-              state.centerMode === "split") && (
+            {showOnboarding ? (
               <div className="min-h-0 min-w-0 flex-1">
-                <BranchCanvas
-                  graph={state.activeBranch}
-                  activeFilePath={activeFilePath}
-                  trajectory={state.trajectory}
-                  agents={state.agents}
-                  theme={state.theme}
-                  onReplayEvent={(ev) => hubActions.setReplayEvent(ev)}
-                  onSelectNode={(node) => {
-                    void openLocation({
-                      path: node.path,
-                      start_line: node.start_line,
-                      end_line: node.end_line,
-                      title: node.label,
-                    });
+                <OnboardingCard
+                  workspaceRoot={state.workspaceRoot}
+                  config={state.config}
+                  projects={sortedProjects}
+                  onUpdateConfig={(next) =>
+                    hubActions.updateWorkspaceConfig(next)
+                  }
+                  onSwitchWorkspace={(root) =>
+                    hubActions.switchWorkspace(root)
+                  }
+                  onOpenWorkerSettings={() => {
+                    setEditingWorkerId(null);
+                    setWorkerModalOpen(true);
                   }}
                 />
               </div>
+            ) : (
+              <>
+                {(state.centerMode === "code" || state.centerMode === "split") && (
+                  <div
+                    className={`min-h-0 min-w-0 flex-1 ${
+                      state.centerMode === "split"
+                        ? "border-r border-[var(--pb-border)]"
+                        : ""
+                    }`}
+                  >
+                    <CodeViewer
+                      file={state.activeFile}
+                      location={state.activeLocation}
+                      pulses={state.pulses}
+                      replayEvent={state.replayEvent}
+                      agents={state.agents}
+                      theme={state.theme}
+                      onQuickAsk={(ctx) => hubActions.openQuickAsk(ctx)}
+                      reviews={state.reviews}
+                      focusedJobId={state.focusedJobId}
+                      onCreateReview={hubActions.addReview}
+                      diffs={state.diffs}
+                      worktreeDiffs={state.worktreeDiffs}
+                      catalogEntries={state.catalog?.entries ?? []}
+                      onOpenFile={(path, worktreePath) => {
+                        hubActions.jumpToLocation({
+                          path,
+                          start_line: 1,
+                          end_line: 1,
+                          worktree_path: worktreePath ?? null,
+                        });
+                      }}
+                      onGraphSymbol={
+                        branchFeatureEnabled
+                          ? (path, symbolName) => {
+                              setBranchSymbolInput(symbolName);
+                              setBranchLoading(true);
+                              setBranchError(null);
+                              void queryBranch({
+                                path,
+                                symbol_name: symbolName,
+                                depth: 1,
+                              })
+                                .then(() => {
+                                  if (state.centerMode === "code") {
+                                    hubActions.setCenterMode("branch");
+                                  }
+                                })
+                                .catch((err) => {
+                                  setBranchError(
+                                    err instanceof Error
+                                      ? err.message
+                                      : String(err),
+                                  );
+                                })
+                                .finally(() => setBranchLoading(false));
+                            }
+                          : undefined
+                      }
+                    />
+                  </div>
+                )}
+
+                {branchFeatureEnabled &&
+                  (state.centerMode === "branch" ||
+                    state.centerMode === "split") && (
+                    <div className="min-h-0 min-w-0 flex-1">
+                      <BranchCanvas
+                        graph={state.activeBranch}
+                        activeFilePath={activeFilePath}
+                        trajectory={state.trajectory}
+                        agents={state.agents}
+                        theme={state.theme}
+                        catalogEntries={state.catalog?.entries ?? []}
+                        changedPaths={Object.entries(state.diffs)
+                          .filter(([, list]) => list.length > 0)
+                          .map(([p]) => p)}
+                        onReplayEvent={(ev) => hubActions.setReplayEvent(ev)}
+                        onSelectNode={(node) => {
+                          if (state.centerMode === "branch") {
+                            hubActions.setCenterMode("code");
+                          }
+                          void openLocation({
+                            path: node.path,
+                            start_line: node.start_line,
+                            end_line: node.end_line,
+                            title: node.label,
+                          });
+                        }}
+                      />
+                    </div>
+                  )}
+              </>
             )}
           </div>
         </main>
@@ -1008,6 +1141,10 @@ export function App() {
       <PresetModal
         open={presetModalOpen}
         presets={state.config.presets}
+        config={state.config}
+        cliStatus={cliStatus}
+        onCliStatusChange={setCliStatus}
+        onUpdateConfig={(next) => hubActions.updateWorkspaceConfig(next)}
         hubPort={state.hubPort}
         workspaceRoot={state.workspaceRoot}
         onClose={() => setPresetModalOpen(false)}

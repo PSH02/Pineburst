@@ -27,10 +27,10 @@ use chrono::Utc;
 use tauri::{Emitter, Manager};
 
 use crate::models::{
-    AgentSession, AgentStatus, ApprovalDecision, AskRequest, BoardMessage, BoardPostRequest,
+    AgentSession, AgentStatus, AskRequest, BoardMessage, BoardPostRequest,
     BranchGraph, BriefingPackage, BurstWidget, CatalogSnapshot, CodeLocation,
     DispatchWorkerRequest, DispatchWorkerResponse, FilePayload, HubEvent, HubStateSnapshot,
-    PendingApproval, PineburstConfig, ProactiveStatus, ProactiveTriggerId,
+    PineburstConfig, ProactiveStatus, ProactiveTriggerId,
     ProjectRegistrySnapshot, QaEntry, RerunVerifyRequest, ResearchDoc, ResourceLease,
     RunCommandRequest, RunLeverRequest, RunLeverResponse, StreamRun, TidyPlan, TrajectoryEvent,
     WorkerConfig, WorkerJob, WorkerPoolSnapshot, WorkerStatus, WorkerTestResult, WorkerView,
@@ -465,15 +465,6 @@ fn release_lease(state: tauri::State<'_, Arc<HubState>>, lease_id: String) -> bo
 }
 
 #[tauri::command]
-fn resolve_approval(
-    state: tauri::State<'_, Arc<HubState>>,
-    approval_id: String,
-    decision: ApprovalDecision,
-) -> Result<PendingApproval, String> {
-    gatekeeper::resolve_approval(&state, &approval_id, decision)
-}
-
-#[tauri::command]
 fn approve_tidy_plan(
     state: tauri::State<'_, Arc<HubState>>,
     plan_id: String,
@@ -570,6 +561,23 @@ async fn check_for_updates(
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle, endpoint: Option<String>) -> Result<(), String> {
     updater::perform_install(&app, endpoint.as_deref()).await
+}
+
+#[tauri::command]
+async fn detect_environment(
+    state: tauri::State<'_, Arc<HubState>>,
+) -> Result<setup::EnvironmentDetectResult, String> {
+    setup::detect_environment(&state.workspace_root()).await
+}
+
+#[tauri::command]
+fn get_cli_install_status() -> Result<setup::CliInstallStatus, String> {
+    setup::get_cli_install_status()
+}
+
+#[tauri::command]
+fn install_cli_symlink() -> Result<setup::CliInstallStatus, String> {
+    setup::install_cli_symlink()
 }
 
 pub async fn pulse_idle_decay_loop(state: Arc<HubState>) {
@@ -702,7 +710,6 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             list_research,
             list_leases,
             release_lease,
-            resolve_approval,
             approve_tidy_plan,
             get_proactive_status,
             toggle_proactive,
@@ -712,6 +719,9 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             get_update_status,
             check_for_updates,
             install_update,
+            detect_environment,
+            get_cli_install_status,
+            install_cli_symlink,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pineburst Tauri application");

@@ -4,6 +4,7 @@ import {
   askQuestion as apiAskQuestion,
   deleteQaEntry as apiDeleteQaEntry,
   dispatchWorker,
+  getCatalog,
   getFile,
   getSnapshot,
   hideProject as apiHideProject,
@@ -17,17 +18,17 @@ import {
   removeWorker,
   rerunWorkerVerify,
   resetWorker,
-  resolveApproval as apiResolveApproval,
   runBurstCommand,
   snoozeProactive as apiSnoozeProactive,
   subscribeEvents,
   switchProject as apiSwitchProject,
+  switchWorkspace as apiSwitchWorkspace,
   toggleProactive as apiToggleProactive,
   toggleWorker,
+  updateConfig as apiUpdateConfig,
 } from "../lib/api";
 import type {
   AgentSession,
-  ApprovalDecision,
   AskRequest,
   BoardMessage,
   CreateReviewRequest,
@@ -35,6 +36,7 @@ import type {
   BoardPostRequest,
   BranchGraph,
   BurstWidget,
+  CatalogSnapshot,
   CodeLocation,
   DispatchWorkerRequest,
   DispatchWorkerResponse,
@@ -43,7 +45,6 @@ import type {
   HubStateSnapshot,
   InlineNote,
   LineDiff,
-  PendingApproval,
   PineburstConfig,
   ProactiveStatus,
   ProactiveTriggerId,
@@ -147,7 +148,7 @@ export interface HubStoreState {
   workerPool: WorkerPoolSnapshot;
   qaHistory: QaEntry[];
   leases: ResourceLease[];
-  pendingApprovals: PendingApproval[];
+  catalog: CatalogSnapshot | null;
   proactiveStatus: ProactiveStatus | null;
   activePlaybook: string | null;
   projectRegistry: ProjectRegistrySnapshot;
@@ -203,7 +204,7 @@ const initialState: HubStoreState = {
   workerPool: DEFAULT_WORKER_POOL,
   qaHistory: [],
   leases: [],
-  pendingApprovals: [],
+  catalog: null,
   proactiveStatus: null,
   activePlaybook: null,
   projectRegistry: DEFAULT_PROJECT_REGISTRY,
@@ -213,7 +214,7 @@ const initialState: HubStoreState = {
   config: {
     presets: [],
     lsp: {},
-    hooks: { enabled: true, auto_follow: true, destructive_patterns: [] },
+    hooks: { enabled: false, auto_follow: false, destructive_patterns: [] },
   },
   pendingDestructive: null,
   commandError: null,
@@ -467,7 +468,7 @@ function applySnapshot(snap: HubStateSnapshot): void {
       workerPool: normalizeWorkerPool(snap.worker_pool),
       qaHistory: snap.qa_history ?? [],
       leases: snap.leases ?? [],
-      pendingApprovals: snap.pending_approvals ?? [],
+      catalog: workspaceChanged ? null : prev.catalog,
       proactiveStatus: snap.proactive_status ?? null,
       activePlaybook: snap.active_playbook ?? null,
       projectRegistry: snap.project_registry ?? DEFAULT_PROJECT_REGISTRY,
@@ -785,11 +786,28 @@ function applyEvent(event: HubEvent): void {
       break;
 
     case "config_updated":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        config: event.payload,
-      }));
+      setStore((prev) => {
+        const nextProactiveEnabled = event.payload.proactive?.enabled;
+        const nextProactiveStatus =
+          prev.proactiveStatus && nextProactiveEnabled !== undefined
+            ? { ...prev.proactiveStatus, enabled: nextProactiveEnabled }
+            : prev.proactiveStatus;
+        const branchAllowed = Boolean(
+          event.payload.hooks?.enabled ||
+            event.payload.librarian?.enabled ||
+            prev.activeBranch,
+        );
+        return {
+          ...prev,
+          connected: true,
+          config: event.payload,
+          proactiveStatus: nextProactiveStatus,
+          centerMode:
+            !branchAllowed && prev.centerMode !== "code"
+              ? "code"
+              : prev.centerMode,
+        };
+      });
       break;
 
     case "worker_pool_updated":
@@ -879,14 +897,6 @@ function applyEvent(event: HubEvent): void {
       }));
       break;
 
-    case "approvals_updated":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        pendingApprovals: event.payload,
-      }));
-      break;
-
     case "proactive_status_updated":
       setStore((prev) => ({
         ...prev,
@@ -907,6 +917,7 @@ function applyEvent(event: HubEvent): void {
       setStore((prev) => ({
         ...prev,
         connected: true,
+        catalog: event.payload,
       }));
       break;
   }
@@ -1130,6 +1141,16 @@ export const hubActions = {
     setStore((prev) => ({ ...prev, commandError: null }));
   },
 
+  async loadCatalog(refresh = false): Promise<CatalogSnapshot | null> {
+    try {
+      const cat = await getCatalog(refresh);
+      setStore((prev) => ({ ...prev, catalog: cat }));
+      return cat;
+    } catch {
+      return null;
+    }
+  },
+
   async refreshSnapshot(): Promise<void> {
     try {
       const snap = await getSnapshot();
@@ -1140,6 +1161,20 @@ export const hubActions = {
           snap.active_location.agent_id,
           snap.active_location.worktree_path ?? undefined,
         );
+      } else if (!storeState.activeFile) {
+        const firstDiffPath = Object.entries(snap.diffs ?? {}).find(
+          ([, lines]) => lines.length > 0,
+        )?.[0];
+        if (firstDiffPath) {
+          this.jumpToLocation({
+            path: firstDiffPath,
+            start_line: 1,
+            end_line: 1,
+          });
+        }
+      }
+      if (!storeState.catalog) {
+        void this.loadCatalog(false);
       }
     } catch (err: unknown) {
       setStore((prev) => ({
@@ -1368,20 +1403,6 @@ export const hubActions = {
     return removed;
   },
 
-  async resolveApproval(
-    approvalId: string,
-    decision: ApprovalDecision,
-  ): Promise<PendingApproval> {
-    const updated = await apiResolveApproval(approvalId, decision);
-    setStore((prev) => ({
-      ...prev,
-      pendingApprovals: prev.pendingApprovals.filter(
-        (a) => a.approval_id !== approvalId,
-      ),
-    }));
-    return updated;
-  },
-
   async approveTidyPlan(planId: string, approved: boolean): Promise<TidyPlan> {
     return apiApproveTidyPlan(planId, approved);
   },
@@ -1420,6 +1441,40 @@ export const hubActions = {
       setStore((prev) => ({ ...prev, activeFile: null }));
     }
     return snap;
+  },
+
+  async switchWorkspace(workspaceRoot: string): Promise<HubStateSnapshot> {
+    const snap = await apiSwitchWorkspace(workspaceRoot);
+    applySnapshot(snap);
+    if (snap.active_location) {
+      await loadActiveFile(
+        snap.active_location.path,
+        snap.active_location.agent_id,
+        snap.active_location.worktree_path ?? undefined,
+      );
+    } else {
+      setStore((prev) => ({ ...prev, activeFile: null }));
+    }
+    return snap;
+  },
+
+  async updateWorkspaceConfig(
+    config: PineburstConfig,
+  ): Promise<PineburstConfig> {
+    const saved = await apiUpdateConfig(config);
+    setStore((prev) => {
+      const nextProactiveEnabled = saved.proactive?.enabled;
+      const nextProactiveStatus =
+        prev.proactiveStatus && nextProactiveEnabled !== undefined
+          ? { ...prev.proactiveStatus, enabled: nextProactiveEnabled }
+          : prev.proactiveStatus;
+      return {
+        ...prev,
+        config: saved,
+        proactiveStatus: nextProactiveStatus,
+      };
+    });
+    return saved;
   },
 
   async pinProject(

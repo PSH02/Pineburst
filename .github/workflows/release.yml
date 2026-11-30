@@ -19,6 +19,11 @@ jobs:
             args: "--target aarch64-apple-darwin -c src-tauri/tauri.release.conf.json"
           - platform: macos-latest
             args: "--target x86_64-apple-darwin -c src-tauri/tauri.release.conf.json"
+          # Phase 2 cross-platform matrix targets:
+          # - platform: ubuntu-22.04
+          #   args: "--bundles appimage,deb -c src-tauri/tauri.release.conf.json"
+          # - platform: windows-latest
+          #   args: "--bundles msi,nsis -c src-tauri/tauri.release.conf.json"
 
     runs-on: ${{ matrix.platform }}
 
@@ -53,7 +58,89 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Pineburst ${{ github.ref_name }}"
-          releaseBody: "See the assets to download and install Pineburst, or update automatically from inside the app."
+          releaseBody: |
+            Download the installer for your platform from the assets below, or update automatically from inside the Pineburst desktop app.
+
+            ### macOS Gatekeeper Note (Pre-Notarization)
+            Until Apple Developer ID notarization is enabled, macOS may flag the downloaded app as unverified on first launch. After moving `Pineburst.app` to `/Applications`, clear the quarantine attribute:
+            ```bash
+            xattr -cr /Applications/Pineburst.app
+            ```
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+  # Automated Homebrew Cask update for PSH02/homebrew-tap.
+  # Note: GitHub Actions does not allow referencing `secrets` in job-level `if:`,
+  # so the token guard is placed at the step level below so releases succeed
+  # before HOMEBREW_TAP_TOKEN is configured.
+  update-homebrew-cask:
+    needs: publish-tauri
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Update Homebrew Cask in PSH02/homebrew-tap
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG_NAME#v}"
+
+          # Download release asset checksums for macOS DMGs (arm64 / x86_64)
+          API_JSON="$(gh api "repos/${REPO}/releases/tags/${TAG_NAME}")"
+          ARM_URL="$(echo "$API_JSON" | jq -r '.assets[] | select(.name | test("aarch64.*\\.dmg$")) | .browser_download_url' | head -n1)"
+          INTEL_URL="$(echo "$API_JSON" | jq -r '.assets[] | select(.name | test("(x64|x86_64).*\\.dmg$")) | .browser_download_url' | head -n1)"
+
+          if [[ -z "$ARM_URL" || -z "$INTEL_URL" ]]; then
+            echo "Could not locate both macOS DMG assets for ${TAG_NAME}; skipping Cask update."
+            exit 0
+          fi
+
+          curl -fsSL "$ARM_URL" -o /tmp/pineburst-arm64.dmg
+          curl -fsSL "$INTEL_URL" -o /tmp/pineburst-x64.dmg
+          ARM_SHA="$(sha256sum /tmp/pineburst-arm64.dmg | awk '{print $1}')"
+          INTEL_SHA="$(sha256sum /tmp/pineburst-x64.dmg | awk '{print $1}')"
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-tap.git" /tmp/homebrew-tap
+          cd /tmp/homebrew-tap
+          mkdir -p Casks
+
+          cat > Casks/pineburst.rb <<EOF
+          cask "pineburst" do
+            arch arm: "aarch64", intel: "x64"
+
+            version "${VERSION}"
+            sha256 arm:   "${ARM_SHA}",
+                   intel: "${INTEL_SHA}"
+
+            url "https://github.com/${REPO}/releases/download/v#{version}/Pineburst_#{version}_#{arch}.dmg"
+            name "Pineburst"
+            desc "Lightweight multi-agent coding workbench in parallel git worktrees"
+            homepage "https://github.com/${REPO}"
+
+            app "Pineburst.app"
+            binary "#{appdir}/Pineburst.app/Contents/MacOS/pine"
+
+            postflight do
+              system_command "/usr/bin/xattr", args: ["-cr", "#{appdir}/Pineburst.app"]
+            end
+
+            zap trash: [
+              "~/.pineburst",
+            ]
+          end
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/pineburst.rb
+          if git diff --cached --quiet; then
+            echo "No changes to Casks/pineburst.rb"
+            exit 0
+          fi
+          git commit -m "chore(cask): bump pineburst to ${VERSION}"
+          git push origin HEAD

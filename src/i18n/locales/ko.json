@@ -94,7 +94,7 @@
     "worktreeBadge": "워크트리"
   },
   "code": {
-    "title": "Code View",
+    "title": "Code / Diff View",
     "readOnly": "읽기 전용",
     "noFileOpen": "열린 파일이 없습니다",
     "selectAgentOrFile": "에이전트가 파일을 열기를 기다리거나 Hub 기록에서 선택하세요.",
@@ -108,7 +108,7 @@
     "inlineNotes": "인라인 노트"
   },
   "branch": {
-    "title": "Branch",
+    "title": "Graph",
     "includeDocs": "문서 포함",
     "depth": "깊이 {{depth}}",
     "timelineReplay": "타임라인 리플레이",
@@ -116,7 +116,7 @@
     "pause": "일시정지",
     "stepCount": "{{current}} / {{total}}",
     "noGraph": "활성화된 심볼 그래프가 없습니다",
-    "noGraphHint": "에이전트에게 심볼 분석을 요청하거나 pine_branch를 호출하세요.",
+    "noGraphHint": "에이전트에게 심볼 분석을 요청하거나 pine_graph를 호출하세요.",
     "callers": "호출자",
     "callees": "피호출자",
     "copyNodeContext": "노드 컨텍스트 복사",
@@ -219,7 +219,53 @@
     "agentInstallPromptLabel": "자연어 설치 프롬프트",
     "agentInstallPrompt": "./scripts/install.sh --agent auto로 Pineburst를 설치하고 pine doctor로 온디맨드 스킬을 확인해 줘.",
     "agentInstallCliLabel": "원커맨드 CLI 설치",
-    "agentInstallVerifyLabel": "검증 및 제거"
+    "agentInstallVerifyLabel": "검증 및 제거",
+    "presetsTab": "프리셋",
+    "advancedModulesTab": "Advanced Modules (Opt-in)",
+    "hooksMcpTab": "Hooks & MCP",
+    "advancedModulesHint": "병렬 워크트리, Diff, 검증 게이트 등 핵심 기능은 항상 활성 상태입니다. 아래에서 선택적 백오피스 및 실시간 관측 모듈을 켜거나 끌 수 있습니다 (.pineburst.json).",
+    "moduleLibrarianTitle": "Project Librarian & Research",
+    "moduleLibrarianDesc": "문서 카탈로그, 브리핑 패키지, 리서치 만료 추적, 정리(Tidy) 플랜.",
+    "moduleArchGuardTitle": "Architecture Guard",
+    "moduleArchGuardDesc": "정본 경로, 모방 금지 패턴, 동결 파일, 금지 임포트 규칙 검사.",
+    "moduleGatekeeperTitle": "Resource Gatekeeper (Leases & Semaphores)",
+    "moduleGatekeeperDesc": "공유 리소스 리스, 동시성 세마포어, 보호 경로 소프트 락.",
+    "moduleProactiveTitle": "Proactive Companion",
+    "moduleProactiveDesc": "반복 실패 감지, 마일스톤 이후 리뷰, 복귀 브리핑 자동 제안.",
+    "moduleOrchestrationTitle": "Orchestration Skill Layer",
+    "moduleOrchestrationDesc": "커스텀 플레이북, 에스컬레이션 정책, 오케스트레이션 힌트 자동 주입.",
+    "moduleHooksTitle": "Realtime Pulse Hooks & Branch Graph",
+    "moduleHooksDesc": "실시간 읽기/수정 Pulse 커서, 활동 궤적(Trajectory), Branch 심볼 그래프.",
+    "cliSectionTitle": "Pineburst CLI ('pine')",
+    "cliInstalledInPath": "설치됨 · $PATH 포함",
+    "cliNotInPath": "설치됨 · $PATH 미포함",
+    "cliNotInstalled": "미설치",
+    "installCliButton": "Install 'pine' CLI",
+    "cliShellHintLabel": "어디서든 `pine` 명령을 실행하려면 셸 설정에 아래 경로를 추가하세요:"
+  },
+  "onboarding": {
+    "standbyTitle": "Git 저장소 열기",
+    "standbySubtitle": "Pineburst가 대기 폴더에 있습니다. 로컬 Git 저장소를 열어 병렬 에이전트 워크트리와 검증 게이트를 시작하세요.",
+    "dropZoneTitle": "저장소 폴더를 여기에 드래그하세요",
+    "dropZoneHint": "또는 아래 버튼을 눌러 로컬 저장소 경로를 입력하세요",
+    "openGitRepo": "Open Git Repository",
+    "openAction": "열기",
+    "recentRepos": "최근 저장소",
+    "title": "Zero-Config 워크스페이스 설정",
+    "subtitle": "탐지된 CLI 에이전트, 로컬 LLM 서버, 기본 Verification Gate를 한 번의 클릭으로 활성화합니다.",
+    "detectedTitle": "탐지된 로컬 환경",
+    "scanning": "PATH 및 로컬 LLM 서버 탐색 중...",
+    "suggestedVerifyLabel": "기본 Verification Gate",
+    "nothingDetected": "자동으로 탐지된 CLI 에이전트나 로컬 서버가 없습니다. 아래에서 직접 워커를 추가하세요.",
+    "enableSelected": "Enable Selected (1-Click)",
+    "defaultVerifyPresetName": "Verification Gate",
+    "defaultVerifyPresetDesc": "온보딩 시 자동 생성된 기본 검증 레버"
+  },
+  "workerModal": {
+    "autoFallbackLabel": "Auto-Fallback 워커 (할당량/속도 제한 초과 시)",
+    "tierAndVerification": "티어 및 검증",
+    "verificationGateBadge": "Verification Gate",
+    "blastRadiusHint": "Blast Radius Guard 경고 임계값 (최대 Diff 줄 수)."
   },
   "empty": {
     "welcomeTitle": "Pineburst가 대기 중입니다",
@@ -229,18 +275,11 @@
   "gatekeeper": {
     "title": "리소스 게이트키퍼",
     "activeLeases": "활성 리스",
-    "pendingApprovals": "승인 대기",
     "releaseLease": "해제",
-    "approve": "승인",
-    "approveOnce": "1회 승인",
-    "deny": "거부",
-    "reconsiderNotice": "재검토 권고: {{reason}}",
-    "protectedPath": "보호 경로",
     "leaseModeRead": "읽기",
     "leaseModeWrite": "쓰기",
     "leaseModeExclusive": "단독",
-    "noLeases": "활성 리스가 없습니다",
-    "noApprovals": "대기 중인 승인 요청이 없습니다"
+    "noLeases": "활성 리스가 없습니다"
   },
   "proactive": {
     "title": "선제적 프롬프트 도우미",

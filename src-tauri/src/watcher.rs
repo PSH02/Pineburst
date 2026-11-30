@@ -447,6 +447,38 @@ pub fn restart_watcher(state: &Arc<HubState>) {
     spawn_watcher(state.clone());
 }
 
+pub fn scan_initial_git_diffs(state: &HubState) {
+    let root = state.workspace_root();
+    let Ok(output) = std::process::Command::new("git")
+        .args(["status", "--porcelain=v1", "-z", "--no-renames"])
+        .current_dir(&root)
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+
+    for entry in output.stdout.split(|b| *b == 0) {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        if x == 'D' || y == 'D' || (x == '?' && y == '?') {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(&entry[3..]) else {
+            continue;
+        };
+        let abs = root.join(rel);
+        if abs.is_file() && !is_ignored_path(Path::new(rel)) {
+            handle_file_change(state, &abs);
+        }
+    }
+}
+
 pub fn spawn_watcher(state: Arc<HubState>) {
     if let Some((_, old_stop)) = watcher_stops().remove(&state_key(&state)) {
         let _ = old_stop.send(true);
@@ -455,6 +487,14 @@ pub fn spawn_watcher(state: Arc<HubState>) {
     watcher_stops().insert(state_key(&state), stop_tx);
 
     let root = state.workspace_root();
+    if crate::config::is_unsafe_workspace_root(&root) {
+        tracing::warn!(workspace = %root.display(), "Skipping recursive file watch on root/home directory");
+        return;
+    }
+    let init_state = state.clone();
+    std::thread::spawn(move || {
+        scan_initial_git_diffs(&init_state);
+    });
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     let mut registered_watcher = state.file_watcher.lock().unwrap();
     *registered_watcher = None;

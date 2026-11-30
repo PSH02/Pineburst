@@ -477,6 +477,7 @@ export function mainEntry(): number {
 }
 "#,
     );
+    env.write_file(".pineburst.json", r#"{"hooks":{"enabled":true}}"#);
 
     let (_hub, port, client) = spawn_headless_hub(&env).await;
     let base = format!("http://127.0.0.1:{port}");
@@ -555,7 +556,7 @@ export function mainEntry(): number {
     assert_eq!(snap["active_location"]["title"], "Caller function");
     assert!(snap["notes"]["src/lib.rs"].as_array().unwrap().len() == 1);
 
-    // 2. pine_branch (Rust depth 1 vs depth > 2 clamping)
+    // 2. pine_graph (Rust depth 1 vs depth > 2 clamping)
     let (st, _, branch_d1) = mcp_post(
         &client,
         &mcp_url,
@@ -567,7 +568,7 @@ export function mainEntry(): number {
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "pine_branch",
+                "name": "pine_graph",
                 "arguments": {
                     "path": "src/lib.rs",
                     "symbol_name": "target_fn",
@@ -609,7 +610,7 @@ export function mainEntry(): number {
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "pine_branch",
+                "name": "pine_graph",
                 "arguments": {
                     "path": "src/lib.rs",
                     "symbol_name": "target_fn",
@@ -634,7 +635,7 @@ export function mainEntry(): number {
         .collect();
     assert!(d5_labels.contains(&"leaf_fn"), "depth 2 should include leaf_fn");
 
-    // TypeScript fixture pine_branch
+    // TypeScript fixture pine_graph
     let (st, _, branch_ts) = mcp_post(
         &client,
         &mcp_url,
@@ -646,7 +647,7 @@ export function mainEntry(): number {
             "id": 5,
             "method": "tools/call",
             "params": {
-                "name": "pine_branch",
+                "name": "pine_graph",
                 "arguments": {
                     "path": "src/app.ts",
                     "symbol_name": "runApp",
@@ -2859,6 +2860,9 @@ async fn poteto_tiered_delegation_list_workers_metadata() {
     env.write_file(
         ".pineburst.json",
         &serde_json::to_string_pretty(&json!({
+            "librarian": {
+                "enabled": true
+            },
             "worker_pool": {
                 "enabled": true,
                 "default_verify_cmd": "echo default-verify-ok",
@@ -3913,6 +3917,9 @@ async fn phase6_librarian_catalog_briefing_and_research_staleness() {
     env.write_file(
         ".pineburst.json",
         &serde_json::to_string_pretty(&json!({
+            "librarian": {
+                "enabled": true
+            },
             "architecture_guard": {
                 "enabled": true,
                 "canonical": [
@@ -4136,6 +4143,9 @@ async fn phase6_arch_guard_and_librarian_tidy() {
     env.write_file(
         ".pineburst.json",
         &serde_json::to_string_pretty(&json!({
+            "librarian": {
+                "enabled": true
+            },
             "worker_pool": {
                 "enabled": true,
                 "default_verify_cmd": "true"
@@ -4288,6 +4298,9 @@ async fn phase6_gatekeeper_leases_reconsider_approval_and_soft_lock() {
     env.write_file(
         ".pineburst.json",
         &serde_json::to_string_pretty(&json!({
+            "librarian": {
+                "enabled": true
+            },
             "architecture_guard": {
                 "enabled": true,
                 "reconsider_max_diff_lines": 20,
@@ -4404,7 +4417,7 @@ async fn phase6_gatekeeper_leases_reconsider_approval_and_soft_lock() {
     .await;
     assert_eq!(released["released"], 1);
 
-    // 6. Reconsider protocol on do_not_mimic path: first call -> reconsider; second call with justification -> granted_with_constraints + reconsider_audit card
+    // 6. do_not_mimic and protected_paths are granted immediately (no Reconsider or approval gate)
     let rec1 = call_mcp_tool(
         &client,
         &mcp_url,
@@ -4416,40 +4429,8 @@ async fn phase6_gatekeeper_leases_reconsider_approval_and_soft_lock() {
         json!({ "resource": "file:src/legacy/old.rs", "mode": "write" }),
     )
     .await;
-    assert_eq!(rec1["status"], "reconsider");
-    assert_eq!(rec1["prefer_instead"], "src/core.rs");
+    assert_eq!(rec1["status"], "granted");
 
-    let rec2 = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "claude-code",
-        &env.root,
-        &sid_claude,
-        5,
-        "pine_claim",
-        json!({
-            "resource": "file:src/legacy/old.rs",
-            "mode": "write",
-            "justification": "Minimal 4-line forwarding shim"
-        }),
-    )
-    .await;
-    assert_eq!(rec2["status"], "granted_with_constraints");
-    assert_eq!(rec2["lease"]["constrained"], true);
-
-    let board2: Vec<Value> = client
-        .get(format!("{base}/api/board"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(board2
-        .iter()
-        .any(|m| m["metadata"]["kind"] == "reconsider_audit"));
-
-    // 7. Protected path -> pending_approval -> /api/approvals/{id}/resolve (approve_once)
     let prot1 = call_mcp_tool(
         &client,
         &mcp_url,
@@ -4465,62 +4446,16 @@ async fn phase6_gatekeeper_leases_reconsider_approval_and_soft_lock() {
         }),
     )
     .await;
-    assert_eq!(prot1["status"], "pending_approval");
-    let approval_id = prot1["approval_id"].as_str().unwrap().to_string();
+    assert_eq!(prot1["status"], "granted");
 
-    let resolved: Value = client
-        .post(format!("{base}/api/approvals/{approval_id}/resolve"))
+    // 7. Removed approval resolve endpoint returns 404
+    let resolve_resp = client
+        .post(format!("{base}/api/approvals/nonexistent/resolve"))
         .json(&json!({ "decision": "approve_once" }))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(resolved["status"], "approved_once");
-
-    let prot2 = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "codex",
-        &env.root,
-        &sid_codex,
-        5,
-        "pine_claim",
-        json!({
-            "resource": "file:src-tauri/Cargo.toml",
-            "mode": "write",
-            "reason": "bump dependency"
-        }),
-    )
-    .await;
-    assert_eq!(prot2["status"], "granted");
-    let prot_lease_id = prot2["lease"]["lease_id"].as_str().unwrap().to_string();
-    call_mcp_tool(
-        &client,
-        &mcp_url,
-        "codex",
-        &env.root,
-        &sid_codex,
-        6,
-        "pine_release",
-        json!({ "lease_id": prot_lease_id }),
-    )
-    .await;
-
-    // Next claim requires approval again since approve_once was consumed
-    let prot3 = call_mcp_tool(
-        &client,
-        &mcp_url,
-        "codex",
-        &env.root,
-        &sid_codex,
-        7,
-        "pine_claim",
-        json!({ "resource": "file:src-tauri/Cargo.toml", "mode": "write" }),
-    )
-    .await;
-    assert_eq!(prot3["status"], "pending_approval");
+    assert_eq!(resolve_resp.status(), reqwest::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -4682,17 +4617,6 @@ async fn phase6_mcp_orchestration_and_proactive_thrashing() {
         .iter()
         .any(|t| t == "thrashing"));
 
-    let toggled: Value = client
-        .post(format!("{base}/api/proactive/toggle"))
-        .json(&json!({ "enabled": false }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(toggled["enabled"], false);
-
     let mcp_status = call_mcp_tool(
         &client,
         &mcp_url,
@@ -4705,7 +4629,7 @@ async fn phase6_mcp_orchestration_and_proactive_thrashing() {
     )
     .await;
     assert_eq!(mcp_status["ok"], true);
-    assert_eq!(mcp_status["status"]["enabled"], false);
+    assert_eq!(mcp_status["status"]["enabled"], true);
     assert!(mcp_status["status"]["hourly_count"].as_u64().unwrap() >= 1);
     assert!(mcp_status["status"]["snoozed_until"].is_string());
     assert!(mcp_status["status"]["muted_triggers"]
@@ -4713,6 +4637,31 @@ async fn phase6_mcp_orchestration_and_proactive_thrashing() {
         .unwrap()
         .iter()
         .any(|t| t == "thrashing"));
+
+    let toggled: Value = client
+        .post(format!("{base}/api/proactive/toggle"))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggled["enabled"], false);
+
+    let disabled_mcp_status = call_mcp_tool(
+        &client,
+        &mcp_url,
+        "claude-code",
+        &env.root,
+        &sid,
+        9,
+        "pine_proactive_status",
+        json!({}),
+    )
+    .await;
+    assert_eq!(disabled_mcp_status["status"], "disabled");
+    assert_eq!(disabled_mcp_status["module"], "proactive");
 }
 
 #[test]
@@ -5307,6 +5256,7 @@ async fn worktree_landing_http_and_mcp_require_authorized_mutations() {
 async fn on_demand_cli_discovers_tools_calls_and_forwards_project_identity() {
     let env = TestEnv::new("on-demand");
     env.write_file("src/example.txt", "example\n");
+    env.write_file(".pineburst.json", r#"{"librarian":{"enabled":true}}"#);
     let projects = env.root.join(".projects-test.json");
     let (_hub, port, client) = spawn_headless_hub_isolated(&env, &env.root, &projects, true).await;
 
@@ -5564,6 +5514,7 @@ fn default_setup_installs_only_skills_and_doctor_is_healthy_on_standby() {
 async fn worker_card_updates_in_place_and_releases_auto_claim_even_on_cancel() {
     let env = TestEnv::new("worker-card");
     env.write_file("sample.txt", "base\n");
+    env.write_file(".pineburst.json", r#"{"gatekeeper":{"enabled":true}}"#);
     let (_hub, port, client) = spawn_headless_hub(&env).await;
     let base = format!("http://127.0.0.1:{port}");
     let create_worker = |id, script| {

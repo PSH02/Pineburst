@@ -402,6 +402,9 @@ fn status_paths(root: &Path, target: bool) -> LandingResult<Vec<String>> {
             ":(exclude,top).pineburst-worktrees",
             ":(exclude,top).pineburst/cache",
             ":(exclude,top).pineburst/reviews.json",
+            ":(exclude,top).pineburst/board.json",
+            ":(exclude,top).pineburst/worker-jobs.json",
+            ":(exclude,top).pineburst/qa-history.json",
         ]);
     }
     let mut bytes = git_bytes(root, &args)?;
@@ -1009,6 +1012,7 @@ impl LandingTarget {
                 state.emit(HubEvent::WorkerJobUpdated(entry.value().clone()));
             }
         }
+        state.save_worker_jobs();
         state.emit(HubEvent::WorktreeUpdated {
             worktree_path: self.path.to_string_lossy().into_owned(),
             status,
@@ -2069,6 +2073,27 @@ mod tests {
             normalize_project_root_with_opts(&internal_wt, true),
             Some(canon_main)
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn status_paths_excludes_persisted_runtime_files() {
+        let base = std::env::temp_dir().join(format!("pineburst-wt-ignore-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(base.join(".pineburst")).unwrap();
+        git(&base, &["init"]);
+        git(&base, &["config", "user.email", "test@example.com"]);
+        git(&base, &["config", "user.name", "Test"]);
+        std::fs::write(base.join("README.md"), "hello\n").unwrap();
+        git(&base, &["add", "README.md"]);
+        git(&base, &["commit", "-m", "init"]);
+
+        std::fs::write(base.join(".pineburst/board.json"), "[]").unwrap();
+        std::fs::write(base.join(".pineburst/worker-jobs.json"), "[]").unwrap();
+        std::fs::write(base.join(".pineburst/qa-history.json"), "[]").unwrap();
+
+        let paths = status_paths(&base, true).unwrap();
+        assert!(paths.is_empty(), "expected clean target status, got {paths:?}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

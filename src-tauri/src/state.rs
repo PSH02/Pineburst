@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -11,10 +11,11 @@ use uuid::Uuid;
 use crate::models::{
     AgentSession, AgentStatus, BoardMessage, BranchGraph, BurstWidget, BurstWidgetKind,
     CatalogSnapshot, CodeLocation, HubEvent, HubStateSnapshot, InlineNote, LineDiff,
-    PendingApproval, PineburstConfig, ProactiveRuntimeState, ProactiveStatus, ProjectAgentBadge,
+    PineburstConfig, ProactiveRuntimeState, ProactiveStatus, ProjectAgentBadge,
     ProjectEntry, ProjectRegistry, ProjectRegistrySnapshot, ProjectView, PulseAction, PulseCursor,
     PulseRequest, QaEntry, ResourceLease, StreamChunk, StreamRun, StreamStatus, TidyPlan,
-    TrajectoryEvent, TrajectoryKind, WorkerJob, WorkerPoolSnapshot, WorkerStatus, WorkerView,
+    TrajectoryEvent, TrajectoryKind, WorkerJob, WorkerJobStatus, WorkerPoolSnapshot,
+    WorkerStatus, WorkerView,
 };
 
 const AGENT_PALETTE: &[&str] = &[
@@ -42,6 +43,99 @@ const AGENT_AVATARS: &[&str] = &[
 const MAX_HISTORY_LEN: usize = 200;
 const MAX_STREAM_CHUNKS: usize = 5000;
 const MAX_TRAJECTORY_LEN: usize = 1000;
+const BOARD_FILE: &str = ".pineburst/board.json";
+const WORKER_JOBS_FILE: &str = ".pineburst/worker-jobs.json";
+const MAX_BOARD_MESSAGES: usize = 500;
+const MAX_WORKER_JOBS: usize = 200;
+
+fn load_board_messages(root: &Path) -> Vec<BoardMessage> {
+    let path = root.join(BOARD_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut messages: Vec<BoardMessage> = serde_json::from_str(&raw).unwrap_or_default();
+    if messages.len() > MAX_BOARD_MESSAGES {
+        let drop_count = messages.len() - MAX_BOARD_MESSAGES;
+        messages.drain(0..drop_count);
+    }
+    messages
+}
+
+fn save_board_messages_to_root(root: &Path, messages: &[BoardMessage]) {
+    let start = messages.len().saturating_sub(MAX_BOARD_MESSAGES);
+    if let Ok(json) = serde_json::to_string_pretty(&messages[start..]) {
+        let _ = crate::setup::write_atomic(&root.join(BOARD_FILE), &json);
+    }
+}
+
+fn load_worker_jobs(root: &Path) -> Vec<WorkerJob> {
+    let path = root.join(WORKER_JOBS_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut jobs: Vec<WorkerJob> = serde_json::from_str(&raw).unwrap_or_default();
+    jobs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    jobs.truncate(MAX_WORKER_JOBS);
+    jobs
+}
+
+fn save_worker_jobs_to_root(root: &Path, jobs: &[WorkerJob]) {
+    let mut sorted = jobs.to_vec();
+    sorted.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    sorted.truncate(MAX_WORKER_JOBS);
+    if let Ok(json) = serde_json::to_string_pretty(&sorted) {
+        let _ = crate::setup::write_atomic(&root.join(WORKER_JOBS_FILE), &json);
+    }
+}
+
+fn load_and_reconcile_persisted(root: &Path) -> (Vec<BoardMessage>, u64, Vec<WorkerJob>) {
+    let mut board = load_board_messages(root);
+    let mut jobs = load_worker_jobs(root);
+    let now = Utc::now();
+
+    let mut jobs_dirty = false;
+    for job in &mut jobs {
+        if matches!(job.status, WorkerJobStatus::Running | WorkerJobStatus::Verifying) {
+            job.status = WorkerJobStatus::Failed;
+            job.error = Some("Interrupted by Hub restart".to_string());
+            if job.finished_at.is_none() {
+                job.finished_at = Some(now);
+            }
+            jobs_dirty = true;
+        }
+    }
+
+    let mut board_dirty = false;
+    for msg in &mut board {
+        let Some(meta) = msg.metadata.as_mut().and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+        if meta.get("kind").and_then(|v| v.as_str()) != Some("worker_evidence") {
+            continue;
+        }
+        let status = meta.get("status").and_then(|v| v.as_str());
+        if matches!(status, Some("running" | "verifying")) {
+            meta.insert("status".to_string(), serde_json::json!("failed"));
+            if meta.get("error").is_none_or(|v| v.is_null()) {
+                meta.insert(
+                    "error".to_string(),
+                    serde_json::json!("Interrupted by Hub restart"),
+                );
+            }
+            board_dirty = true;
+        }
+    }
+
+    if jobs_dirty {
+        save_worker_jobs_to_root(root, &jobs);
+    }
+    if board_dirty {
+        save_board_messages_to_root(root, &board);
+    }
+
+    let max_board_id = board.iter().map(|m| m.id).max().unwrap_or(0);
+    (board, max_board_id, jobs)
+}
 
 pub struct HubState {
     pub workspace_root: RwLock<PathBuf>,
@@ -75,9 +169,6 @@ pub struct HubState {
     pub tidy_plans: DashMap<String, TidyPlan>,
     pub leases: DashMap<String, ResourceLease>,
     pub(crate) lease_claims: std::sync::Mutex<()>,
-    pub pending_approvals: DashMap<String, PendingApproval>,
-    pub approved_once: DashMap<String, ()>,
-    pub reconsider_history: DashMap<(String, String), DateTime<Utc>>,
     pub proactive_runtime: RwLock<ProactiveRuntimeState>,
     pub active_playbook: RwLock<Option<String>>,
     pub project_registry: RwLock<ProjectRegistry>,
@@ -146,6 +237,12 @@ impl HubState {
         }
         let qa_history = crate::ask::load_qa_history(&workspace_root);
         let reviews = crate::reviews::load(&workspace_root);
+        let (persisted_board, persisted_board_seq, persisted_jobs) =
+            load_and_reconcile_persisted(&workspace_root);
+        let worker_jobs = DashMap::new();
+        for job in persisted_jobs {
+            worker_jobs.insert(job.job_id.clone(), job);
+        }
         let mut project_registry = if load_global_registry {
             crate::config::load_project_registry()
         } else {
@@ -204,12 +301,12 @@ impl HubState {
             history: RwLock::new(Vec::new()),
             active_location: RwLock::new(None),
             active_branch: RwLock::new(None),
-            board: RwLock::new(Vec::new()),
-            board_seq: AtomicU64::new(0),
+            board: RwLock::new(persisted_board),
+            board_seq: AtomicU64::new(persisted_board_seq),
             trajectory: RwLock::new(Vec::new()),
             trajectory_seq: AtomicU64::new(0),
             workers,
-            worker_jobs: DashMap::new(),
+            worker_jobs,
             worker_pool_enabled: RwLock::new(pool_enabled),
             qa_history: RwLock::new(qa_history),
             reviews: RwLock::new(reviews),
@@ -217,9 +314,6 @@ impl HubState {
             tidy_plans: DashMap::new(),
             leases: DashMap::new(),
             lease_claims: std::sync::Mutex::new(()),
-            pending_approvals: DashMap::new(),
-            approved_once: DashMap::new(),
-            reconsider_history: DashMap::new(),
             proactive_runtime: RwLock::new(ProactiveRuntimeState::default()),
             active_playbook: RwLock::new(None),
             project_registry: RwLock::new(project_registry),
@@ -805,7 +899,12 @@ impl HubState {
         {
             let mut board = self.board.write().expect("board lock poisoned");
             board.push(msg.clone());
+            if board.len() > MAX_BOARD_MESSAGES {
+                let drop_count = board.len() - MAX_BOARD_MESSAGES;
+                board.drain(0..drop_count);
+            }
         }
+        self.save_board();
         self.emit(HubEvent::BoardPosted(msg.clone()));
         msg
     }
@@ -816,14 +915,34 @@ impl HubState {
         content: String,
         metadata: serde_json::Value,
     ) -> bool {
-        let mut board = self.board.write().expect("board lock poisoned");
-        let Some(message) = board.iter_mut().find(|message| message.id == id) else {
-            return false;
+        let updated = {
+            let mut board = self.board.write().expect("board lock poisoned");
+            let Some(message) = board.iter_mut().find(|message| message.id == id) else {
+                return false;
+            };
+            message.content = content;
+            message.metadata = Some(metadata);
+            message.clone()
         };
-        message.content = content;
-        message.metadata = Some(metadata);
-        self.emit(HubEvent::BoardMessageUpdated(message.clone()));
+        self.save_board();
+        self.emit(HubEvent::BoardMessageUpdated(updated));
         true
+    }
+
+    pub fn save_board(&self) {
+        let root = self.workspace_root();
+        let board = self.board.read().expect("board lock poisoned");
+        save_board_messages_to_root(&root, &board);
+    }
+
+    pub fn save_worker_jobs(&self) {
+        let root = self.workspace_root();
+        let jobs: Vec<WorkerJob> = self
+            .worker_jobs
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        save_worker_jobs_to_root(&root, &jobs);
     }
 
     pub fn read_board_messages(
@@ -1038,12 +1157,6 @@ impl HubState {
             .filter(|l| l.expires_at > now)
             .collect();
         leases.sort_by(|a, b| b.acquired_at.cmp(&a.acquired_at));
-        let mut pending_approvals: Vec<PendingApproval> = self
-            .pending_approvals
-            .iter()
-            .map(|e| e.value().clone())
-            .collect();
-        pending_approvals.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         let proactive_status = Some(self.proactive_status());
         let active_playbook = self
             .active_playbook
@@ -1077,7 +1190,6 @@ impl HubState {
             worker_pool,
             qa_history,
             leases,
-            pending_approvals,
             proactive_status,
             active_playbook,
             project_registry,
@@ -1133,9 +1245,6 @@ impl HubState {
         *self.catalog.write().expect("catalog lock poisoned") = None;
         self.tidy_plans.clear();
         self.leases.clear();
-        self.pending_approvals.clear();
-        self.approved_once.clear();
-        self.reconsider_history.clear();
         *self
             .active_playbook
             .write()
@@ -1144,6 +1253,15 @@ impl HubState {
         *self.reviews.write().unwrap() = crate::reviews::load(&canon_new);
         let reloaded_qa = crate::ask::load_qa_history(&canon_new);
         *self.qa_history.write().expect("qa_history lock poisoned") = reloaded_qa;
+        self.worktree_land_status.clear();
+        self.worker_jobs.clear();
+        let (reloaded_board, reloaded_board_seq, reloaded_jobs) =
+            load_and_reconcile_persisted(&canon_new);
+        *self.board.write().expect("board lock poisoned") = reloaded_board;
+        self.board_seq.store(reloaded_board_seq, Ordering::Relaxed);
+        for job in reloaded_jobs {
+            self.worker_jobs.insert(job.job_id.clone(), job);
+        }
 
         self.set_config(new_config.clone());
         crate::config::sync_lever_widgets_from_config(self, &new_config);
@@ -1195,6 +1313,9 @@ impl HubState {
         persist: bool,
     ) -> Option<(ProjectEntry, bool)> {
         let norm_root = crate::worktree::normalize_project_root_with_opts(raw_path, allow_tmp)?;
+        if crate::config::is_unsafe_workspace_root(&norm_root) {
+            return None;
+        }
         let norm_str = norm_root.to_string_lossy().to_string();
 
         let current_root = self.workspace_root();
@@ -1481,7 +1602,14 @@ mod tests {
 
     #[test]
     fn board_posting_and_mention_filtering() {
-        let state = HubState::new(PathBuf::from("/tmp"), 0, PineburstConfig::default());
+        let base = std::env::temp_dir().join(format!("pineburst-board-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = HubState::new_with_registry_opts(
+            base.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        );
         state.upsert_agent(
             "claude".to_string(),
             Some("Claude".to_string()),
@@ -1537,6 +1665,7 @@ mod tests {
             for_claude_code_all.iter().map(|m| m.id).collect::<Vec<_>>(),
             vec![1, 3]
         );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1734,6 +1863,148 @@ mod tests {
         assert_eq!(ids, vec![entry_c.id.as_str(), entry_a.id.as_str()]);
         assert_eq!(snap.projects[0].active_agents.len(), 1);
         assert!(snap.projects[1].pinned);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn board_and_worker_jobs_persist_and_reconcile_on_restart() {
+        let base = std::env::temp_dir().join(format!("pineburst-persist-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        {
+            let state = HubState::new_with_registry_opts(
+                base.clone(),
+                0,
+                PineburstConfig::default(),
+                false,
+            );
+            state.post_board_message_with_meta(
+                "worker-1",
+                None,
+                "Running job".to_string(),
+                None,
+                Some(serde_json::json!({
+                    "kind": "worker_evidence",
+                    "job_id": "job-1",
+                    "status": "running"
+                })),
+            );
+            state.worker_jobs.insert(
+                "job-1".to_string(),
+                WorkerJob {
+                    job_id: "job-1".to_string(),
+                    worker_id: "worker-1".to_string(),
+                    requested_by: None,
+                    delegated_from: None,
+                    task: "Do work".to_string(),
+                    related_path: None,
+                    status: WorkerJobStatus::Running,
+                    started_at: Utc::now(),
+                    finished_at: None,
+                    stream_run_id: None,
+                    verify_stream_id: None,
+                    board_message_id: Some(1),
+                    worktree_path: None,
+                    branch_name: None,
+                    land_status: None,
+                    verify_cmd: None,
+                    acceptance_criteria: None,
+                    verify_attempts: 0,
+                    verified: false,
+                    verify_output: None,
+                    diff_stat: None,
+                    summary: None,
+                    error: None,
+                    changed_files: Vec::new(),
+                },
+            );
+            state.save_worker_jobs();
+        }
+
+        let reloaded = HubState::new_with_registry_opts(
+            base.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        );
+        let board = reloaded.board.read().unwrap();
+        assert_eq!(board.len(), 1);
+        assert_eq!(board[0].id, 1);
+        assert_eq!(
+            board[0].metadata.as_ref().unwrap()["status"],
+            serde_json::json!("failed")
+        );
+        drop(board);
+
+        let next_msg = reloaded.post_board_message("user", None, "hello".to_string(), None);
+        assert_eq!(next_msg.id, 2);
+
+        let job = reloaded.worker_jobs.get("job-1").expect("job restored");
+        assert_eq!(job.status, WorkerJobStatus::Failed);
+        assert_eq!(job.error.as_deref(), Some("Interrupted by Hub restart"));
+        assert!(job.finished_at.is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn switch_workspace_isolates_board_and_worker_jobs() {
+        let base = std::env::temp_dir().join(format!("pineburst-ws-iso-{}", Uuid::new_v4()));
+        let ws_a = base.join("ws_a");
+        let ws_b = base.join("ws_b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let state = HubState::new_with_registry_opts(
+            ws_a.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        );
+        state.post_board_message("user", None, "msg in A".to_string(), None);
+        state.worker_jobs.insert(
+            "job-a".to_string(),
+            WorkerJob {
+                job_id: "job-a".to_string(),
+                worker_id: "w".to_string(),
+                requested_by: None,
+                delegated_from: None,
+                task: "Task A".to_string(),
+                related_path: None,
+                status: WorkerJobStatus::Done,
+                started_at: Utc::now(),
+                finished_at: Some(Utc::now()),
+                stream_run_id: None,
+                verify_stream_id: None,
+                board_message_id: Some(1),
+                worktree_path: None,
+                branch_name: None,
+                land_status: None,
+                verify_cmd: None,
+                acceptance_criteria: None,
+                verify_attempts: 0,
+                verified: false,
+                verify_output: None,
+                diff_stat: None,
+                summary: None,
+                error: None,
+                changed_files: Vec::new(),
+            },
+        );
+        state.save_worker_jobs();
+
+        state.switch_workspace(ws_b.clone(), PineburstConfig::default());
+        assert!(state.board.read().unwrap().is_empty());
+        assert!(state.worker_jobs.is_empty());
+        let msg_b = state.post_board_message("user", None, "msg in B".to_string(), None);
+        assert_eq!(msg_b.id, 1);
+
+        state.switch_workspace(ws_a.clone(), PineburstConfig::default());
+        let board_a = state.board.read().unwrap();
+        assert_eq!(board_a.len(), 1);
+        assert_eq!(board_a[0].content, "msg in A");
+        assert!(state.worker_jobs.contains_key("job-a"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
+  Blocks,
   Check,
+  CheckCircle2,
   Code2,
   Copy,
   Layers,
+  Loader2,
   Play,
   Sparkles,
   Terminal,
@@ -12,20 +16,40 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "../i18n";
-import { getHubBaseUrl, getHubPort } from "../lib/api";
-import type { BurstPreset } from "../types/pineburst";
+import {
+  getCliInstallStatus,
+  getHubBaseUrl,
+  getHubPort,
+  installCliSymlink,
+} from "../lib/api";
+import type {
+  BurstPreset,
+  CliInstallStatus,
+  PineburstConfig,
+} from "../types/pineburst";
 
 export interface PresetModalProps {
   open: boolean;
   presets: BurstPreset[];
+  config: PineburstConfig;
   onClose: () => void;
   onApplyPreset: (presetId: string) => void;
   onDeletePreset: (presetId: string) => void;
+  onUpdateConfig: (nextConfig: PineburstConfig) => Promise<unknown>;
+  cliStatus?: CliInstallStatus | null;
+  onCliStatusChange?: (status: CliInstallStatus) => void;
   hubPort?: number;
   workspaceRoot?: string;
 }
 
-type ModalTab = "presets" | "hooks";
+type ModalTab = "presets" | "advanced" | "hooks";
+type AdvancedModuleKey =
+  | "librarian"
+  | "architecture_guard"
+  | "gatekeeper"
+  | "proactive"
+  | "orchestration"
+  | "hooks";
 
 interface CopyButtonProps {
   text: string;
@@ -70,9 +94,13 @@ function CopyButton({ text, label }: CopyButtonProps) {
 export function PresetModal({
   open,
   presets,
+  config,
   onClose,
   onApplyPreset,
   onDeletePreset,
+  onUpdateConfig,
+  cliStatus: controlledCliStatus = null,
+  onCliStatusChange,
   hubPort,
   workspaceRoot,
 }: PresetModalProps) {
@@ -82,11 +110,211 @@ export function PresetModal({
   const [showAllJson, setShowAllJson] = useState(false);
   const [serverHooksConfig, setServerHooksConfig] = useState<unknown>(null);
   const [hooksError, setHooksError] = useState<string | null>(null);
+  const [savingModule, setSavingModule] = useState<AdvancedModuleKey | null>(
+    null,
+  );
+  const [moduleError, setModuleError] = useState<string | null>(null);
+  const [localCliStatus, setLocalCliStatus] =
+    useState<CliInstallStatus | null>(controlledCliStatus);
+  const [cliBusy, setCliBusy] = useState(false);
+  const [cliError, setCliError] = useState<string | null>(null);
+
+  const cliStatus = controlledCliStatus ?? localCliStatus;
 
   const effectivePort = String(hubPort || getHubPort());
   const baseUrl = hubPort
     ? `http://127.0.0.1:${hubPort}`
     : getHubBaseUrl();
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setCliError(null);
+    void getCliInstallStatus()
+      .then((status) => {
+        if (cancelled) return;
+        setLocalCliStatus(status);
+        onCliStatusChange?.(status);
+      })
+      .catch(() => {
+        // ignore if hub offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, onCliStatusChange]);
+
+  const handleInstallCli = async () => {
+    setCliBusy(true);
+    setCliError(null);
+    try {
+      const next = await installCliSymlink();
+      setLocalCliStatus(next);
+      onCliStatusChange?.(next);
+    } catch (err: unknown) {
+      setCliError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCliBusy(false);
+    }
+  };
+
+  const advancedModules: Array<{
+    key: AdvancedModuleKey;
+    title: string;
+    configKey: string;
+    description: string;
+    enabled: boolean;
+  }> = useMemo(
+    () => [
+      {
+        key: "librarian",
+        title: t("settings.moduleLibrarianTitle"),
+        configKey: "librarian.enabled",
+        description: t("settings.moduleLibrarianDesc"),
+        enabled: Boolean(config.librarian?.enabled),
+      },
+      {
+        key: "architecture_guard",
+        title: t("settings.moduleArchGuardTitle"),
+        configKey: "architecture_guard.enabled",
+        description: t("settings.moduleArchGuardDesc"),
+        enabled: Boolean(config.architecture_guard?.enabled),
+      },
+      {
+        key: "gatekeeper",
+        title: t("settings.moduleGatekeeperTitle"),
+        configKey: "gatekeeper.enabled",
+        description: t("settings.moduleGatekeeperDesc"),
+        enabled: Boolean(config.gatekeeper?.enabled),
+      },
+      {
+        key: "proactive",
+        title: t("settings.moduleProactiveTitle"),
+        configKey: "proactive.enabled",
+        description: t("settings.moduleProactiveDesc"),
+        enabled: Boolean(config.proactive?.enabled),
+      },
+      {
+        key: "orchestration",
+        title: t("settings.moduleOrchestrationTitle"),
+        configKey: "orchestration.enabled",
+        description: t("settings.moduleOrchestrationDesc"),
+        enabled: Boolean(config.orchestration?.enabled),
+      },
+      {
+        key: "hooks",
+        title: t("settings.moduleHooksTitle"),
+        configKey: "hooks.enabled",
+        description: t("settings.moduleHooksDesc"),
+        enabled: Boolean(config.hooks?.enabled),
+      },
+    ],
+    [config, t],
+  );
+
+  const enabledModulesCount = advancedModules.filter((m) => m.enabled).length;
+
+  const handleToggleModule = async (
+    key: AdvancedModuleKey,
+    enabled: boolean,
+  ) => {
+    setSavingModule(key);
+    setModuleError(null);
+    try {
+      const next: PineburstConfig = { ...config };
+      if (key === "hooks") {
+        next.hooks = { ...config.hooks, enabled };
+      } else if (key === "librarian") {
+        next.librarian = {
+          ...(config.librarian ?? {
+            worker_id: "librarian",
+            doc_roots: ["docs", "README.md", "ARCHITECTURE.md"],
+            ignore_patterns: [
+              ".git",
+              "node_modules",
+              "target",
+              "dist",
+              ".pineburst-worktrees",
+            ],
+            default_brief_max_tokens: 2400,
+            always_include_excluded_candidates: true,
+            auto_inject_worker_brief: true,
+            tidy_rules: {
+              max_moves_per_plan: 20,
+              require_worktree: true,
+              require_verify_pass: true,
+              require_approval: true,
+            },
+          }),
+          enabled,
+        };
+      } else if (key === "architecture_guard") {
+        next.architecture_guard = {
+          ...(config.architecture_guard ?? {
+            ratchet_diff_only: true,
+            canonical: [],
+            do_not_mimic: [],
+            frozen_paths: [],
+            forbidden_imports: [],
+            max_file_lines_on_growth: 500,
+          }),
+          enabled,
+        };
+      } else if (key === "gatekeeper") {
+        next.gatekeeper = {
+          ...(config.gatekeeper ?? {
+            default_lease_ttl_sec: 300,
+            soft_lock_warning: true,
+            protected_paths: [
+              ".pineburst.json",
+              "src-tauri/Cargo.toml",
+              "package.json",
+            ],
+            resource_limits: {},
+          }),
+          enabled,
+        };
+      } else if (key === "orchestration") {
+        next.orchestration = {
+          ...(config.orchestration ?? {
+            auto_inject_hint_in_brief: true,
+            default_escalation_policy: "retry_then_escalate",
+            external_skill_path: null,
+            custom_rules: [],
+            playbooks: {},
+          }),
+          enabled,
+        };
+      } else if (key === "proactive") {
+        next.proactive = {
+          ...(config.proactive ?? {
+            worker_id: "librarian",
+            prompt_language: "en",
+            focus_guard_sec: 45,
+            max_per_hour: 3,
+            topic_cooldown_min: 60,
+            max_prompt_chars: 350,
+            triggers: {
+              thrashing: { enabled: true, failure_threshold: 3, window_min: 10 },
+              post_milestone: {
+                enabled: true,
+                min_diff_lines: 40,
+                idle_after_sec: 120,
+              },
+              hygiene_alert: { enabled: true },
+              welcome_back: { enabled: true, away_threshold_hours: 4 },
+            },
+          }),
+          enabled,
+        };
+      }
+      await onUpdateConfig(next);
+    } catch (err: unknown) {
+      setModuleError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingModule(null);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -206,7 +434,7 @@ export function PresetModal({
         <div className="flex items-center justify-between border-b border-[var(--pb-border)] px-4 py-3">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold tracking-tight text-[var(--pb-text)]">
-              {t("burst.title")} · Presets &amp; Hooks
+              {t("settings.title")} · {t("burst.title")}
             </h2>
             {workspaceRoot && (
               <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--pb-text-faint)]">
@@ -243,9 +471,26 @@ export function PresetModal({
               }`}
             >
               <Layers className="h-3.5 w-3.5" />
-              <span>Presets</span>
+              <span>{t("settings.presetsTab")}</span>
               <span className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[var(--pb-text-muted)]">
                 {presets.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "advanced"}
+              onClick={() => setActiveTab("advanced")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-all active:scale-95 ${
+                activeTab === "advanced"
+                  ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
+                  : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
+              }`}
+            >
+              <Blocks className="h-3.5 w-3.5" />
+              <span>{t("settings.advancedModulesTab")}</span>
+              <span className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-[var(--pb-text-muted)]">
+                {enabledModulesCount}/{advancedModules.length}
               </span>
             </button>
             <button
@@ -260,13 +505,84 @@ export function PresetModal({
               }`}
             >
               <Webhook className="h-3.5 w-3.5" />
-              <span>Hooks &amp; MCP</span>
+              <span>{t("settings.hooksMcpTab")}</span>
             </button>
           </div>
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4">
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {/* CLI PATH Install Strip */}
+          <section className="rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--pb-text)]">
+                    <Terminal className="h-3.5 w-3.5 text-[var(--pb-accent)]" />
+                    <span>{t("settings.cliSectionTitle")}</span>
+                  </span>
+                  {cliStatus ? (
+                    cliStatus.installed && cliStatus.in_path ? (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--pb-accent)]/30 bg-[var(--pb-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--pb-accent)]">
+                        <CheckCircle2 className="h-3 w-3" />
+                        <span>{t("settings.cliInstalledInPath")}</span>
+                      </span>
+                    ) : cliStatus.installed ? (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--pb-warning)]/30 bg-[var(--pb-warning-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--pb-warning)]">
+                        <AlertTriangle className="h-3 w-3" />
+                        <span>{t("settings.cliNotInPath")}</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--pb-text-muted)]">
+                        <span>{t("settings.cliNotInstalled")}</span>
+                      </span>
+                    )
+                  ) : null}
+                </div>
+                {cliStatus?.symlink_path && (
+                  <p className="truncate font-mono text-[10.5px] text-[var(--pb-text-faint)]">
+                    {cliStatus.symlink_path}
+                    {cliStatus.target_path ? ` -> ${cliStatus.target_path}` : ""}
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={cliBusy}
+                onClick={() => void handleInstallCli()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--pb-primary-bg)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--pb-primary-text)] shadow-[var(--pb-shadow-sm)] transition-all hover:bg-[var(--pb-primary-hover)] active:scale-95 disabled:opacity-50"
+              >
+                {cliBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Terminal className="h-3 w-3" />
+                )}
+                <span>{t("settings.installCliButton")}</span>
+              </button>
+            </div>
+
+            {cliStatus?.shell_hint && (
+              <div className="mt-2.5 space-y-1 rounded-lg border border-[var(--pb-warning)]/30 bg-[var(--pb-warning-soft)]/50 p-2">
+                <p className="text-[11px] text-[var(--pb-text)]">
+                  {t("settings.cliShellHintLabel")}
+                </p>
+                <div className="flex items-center justify-between gap-2 rounded-md bg-[var(--pb-elevated)] px-2 py-1">
+                  <code className="min-w-0 break-all font-mono text-[11px] text-[var(--pb-text)]">
+                    {cliStatus.shell_hint}
+                  </code>
+                  <CopyButton text={cliStatus.shell_hint} />
+                </div>
+              </div>
+            )}
+
+            {cliError && (
+              <p className="mt-2 text-[11px] text-[var(--pb-danger)]">
+                {cliError}
+              </p>
+            )}
+          </section>
+
           {activeTab === "presets" ? (
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -404,6 +720,71 @@ export function PresetModal({
                   })}
                 </ul>
               )}
+            </div>
+          ) : activeTab === "advanced" ? (
+            <div className="space-y-3">
+              <p className="text-xs text-[var(--pb-text-muted)]">
+                {t("settings.advancedModulesHint")}
+              </p>
+
+              {moduleError && (
+                <div className="rounded-xl border border-[var(--pb-danger)]/35 bg-[var(--pb-danger-soft)] px-3 py-2 text-xs text-[var(--pb-danger)]">
+                  {moduleError}
+                </div>
+              )}
+
+              <ul className="space-y-2">
+                {advancedModules.map((mod) => {
+                  const busy = savingModule === mod.key;
+                  return (
+                    <li
+                      key={mod.key}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-3"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-[var(--pb-text)]">
+                            {mod.title}
+                          </span>
+                          <code className="rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-text-muted)]">
+                            {mod.configKey}
+                          </code>
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-[var(--pb-text-muted)]">
+                          {mod.description}
+                        </p>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        {busy && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--pb-accent)]" />
+                        )}
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={mod.enabled}
+                          aria-label={mod.title}
+                          disabled={savingModule !== null}
+                          onClick={() =>
+                            void handleToggleModule(mod.key, !mod.enabled)
+                          }
+                          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--pb-border-strong)] disabled:opacity-50 ${
+                            mod.enabled
+                              ? "bg-[var(--pb-accent)]"
+                              : "bg-[var(--pb-border-strong)]"
+                          }`}
+                        >
+                          <span
+                            className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-[var(--pb-elevated)] shadow-[var(--pb-shadow-sm)] transition-transform ${
+                              mod.enabled ? "translate-x-4" : "translate-x-0"
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           ) : (
             <div className="space-y-3.5">

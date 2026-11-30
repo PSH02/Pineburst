@@ -16,9 +16,9 @@ use serde::Deserialize;
 use crate::librarian::SaveResearchRequest;
 use crate::models::{
     AgentSession, AgentStatus, BurstComponent, BurstScope, BurstWidget, BurstWidgetKind,
-    ClaimRequest, DispatchWorkerRequest, LeaseMode, ResearchStatus, RunLeverRequest,
-    WorkerConfig, WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest, WorktreeLandRequest,
-    WorktreePreflightRequest,
+    ClaimRequest, DispatchWorkerRequest, LeaseMode, PineburstConfig, ResearchStatus,
+    RunLeverRequest, WorkerConfig, WorkerRunnerConfig, WorkerTier, WorktreeDiscardRequest,
+    WorktreeLandRequest, WorktreePreflightRequest,
 };
 use crate::models::{ResolveReviewsRequest, ReviewQuery};
 use crate::state::HubState;
@@ -61,6 +61,39 @@ fn worktree_confirmation_required() -> CallToolResult {
 
 const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 
+pub fn opt_in_tool_disabled_module(tool_name: &str, cfg: &PineburstConfig) -> Option<&'static str> {
+    match tool_name {
+        "pine_graph" => (!cfg.hooks.enabled && !cfg.librarian.enabled).then_some("hooks"),
+        "pine_catalog"
+        | "pine_brief"
+        | "pine_librarian_audit"
+        | "pine_librarian_tidy"
+        | "pine_research_save"
+        | "pine_research_list" => (!cfg.librarian.enabled).then_some("librarian"),
+        "pine_claim" | "pine_release" | "pine_resources" => {
+            (!cfg.gatekeeper.enabled).then_some("gatekeeper")
+        }
+        "pine_proactive_status" => (!cfg.proactive.enabled).then_some("proactive"),
+        _ => None,
+    }
+}
+
+pub fn is_tool_enabled(tool_name: &str, cfg: &PineburstConfig) -> bool {
+    opt_in_tool_disabled_module(tool_name, cfg).is_none()
+}
+
+pub fn disabled_tool_response(module: &str) -> Result<CallToolResult, McpError> {
+    let payload = serde_json::json!({
+        "status": "disabled",
+        "module": module,
+        "hint": format!(
+            "Enable {module}.enabled in .pineburst.json or Settings > Advanced Modules."
+        ),
+    });
+    let content = ContentBlock::json(payload)?;
+    Ok(CallToolResult::success(vec![content]))
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PineOpenParams {
     /// File path (relative to workspace root or absolute)
@@ -82,7 +115,7 @@ pub struct PineOpenParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct PineBranchParams {
+pub struct PineGraphParams {
     /// File path containing the target symbol
     pub path: String,
     /// Symbol name (function, struct, class, method) to inspect
@@ -154,8 +187,9 @@ pub struct PineListWorkersParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PineRegisterWorkerParams {
-    /// Unique worker identifier (e.g. "local-qwen" or "codex-reviewer")
-    pub id: String,
+    /// Optional worker identifier (auto-derived from role/display_name if omitted)
+    #[serde(default)]
+    pub id: Option<String>,
     /// Human-readable display name
     pub display_name: String,
     /// Worker role description (e.g. "Code Reviewer", "Test Runner")
@@ -346,9 +380,6 @@ pub struct PineClaimParams {
     /// Optional reason for claiming the resource
     #[serde(default)]
     pub reason: Option<String>,
-    /// Justification when re-claiming a frozen or do_not_mimic path after Reconsider
-    #[serde(default)]
-    pub justification: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -366,9 +397,6 @@ pub struct PineResourcesParams {
     /// Optional resource prefix filter (e.g. "file:", "build:", "gpu:")
     #[serde(default)]
     pub prefix: Option<String>,
-    /// Whether to include pending approval requests in the response
-    #[serde(default)]
-    pub include_pending: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -743,13 +771,13 @@ impl PineburstMcpServer {
     }
 
     #[tool(
-        name = "pine_branch",
+        name = "pine_graph",
         description = "Inspect references and call relationships around a symbol and render the interactive Branch graph canvas (optionally including linked doc/research nodes)."
     )]
-    async fn pine_branch(
+    async fn pine_graph(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(params): Parameters<PineBranchParams>,
+        Parameters(params): Parameters<PineGraphParams>,
     ) -> Result<CallToolResult, McpError> {
         let _agent = self.ensure_agent_session(&ctx, None);
         self.maybe_register_project_from_context(&ctx, Some(&params.path))
@@ -1005,7 +1033,7 @@ impl PineburstMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let _agent = self.ensure_agent_session(&ctx, None);
         let cfg = WorkerConfig {
-            id: params.id,
+            id: params.id.unwrap_or_default(),
             display_name: params.display_name,
             role: params.role,
             fruit_icon: params.fruit_icon,
@@ -1543,7 +1571,7 @@ impl PineburstMcpServer {
 
     #[tool(
         name = "pine_claim",
-        description = "Claim a resource lease (file, dir, port, build, gpu, budget, action) via the Gatekeeper with conflict checks, Reconsider protocol, and Approval gates."
+        description = "Claim a resource lease (file, dir, port, build, gpu, budget) via the Gatekeeper with conflict and concurrency checks."
     )]
     async fn pine_claim(
         &self,
@@ -1565,7 +1593,6 @@ impl PineburstMcpServer {
                 mode: params.mode,
                 ttl_sec: params.ttl_sec,
                 reason: params.reason,
-                justification: params.justification,
             },
         );
         let mut val = serde_json::to_value(&resp).unwrap_or_else(|_| serde_json::json!({}));
@@ -1604,7 +1631,7 @@ impl PineburstMcpServer {
 
     #[tool(
         name = "pine_resources",
-        description = "List active Gatekeeper resource leases (optionally filtered by prefix) and pending approvals."
+        description = "List active Gatekeeper resource leases (optionally filtered by prefix)."
     )]
     async fn pine_resources(
         &self,
@@ -1624,22 +1651,10 @@ impl PineburstMcpServer {
             leases.retain(|l| l.resource.starts_with(pref));
         }
 
-        let include_pending = params.include_pending.unwrap_or(false);
-        let pending_approvals = if include_pending {
-            let mut list = crate::gatekeeper::list_pending_approvals(&self.state);
-            if let Some(pref) = prefix {
-                list.retain(|a| a.resource.starts_with(pref));
-            }
-            list
-        } else {
-            Vec::new()
-        };
-
         let content = ContentBlock::json(serde_json::json!({
             "ok": true,
             "count": leases.len(),
             "leases": leases,
-            "pending_approvals": pending_approvals,
         }))?;
         Ok(CallToolResult::success(vec![content]))
     }
@@ -1716,7 +1731,7 @@ impl ServerHandler for PineburstMcpServer {
         ServerConfig::new(caps)
             .with_server_info(Implementation::new("pineburst", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Pineburst multi-agent workbench MCP server. Use pine_catalog/pine_brief to orient with compressed context before opening raw files, pine_open/pine_branch to inspect code & doc links, pine_claim/pine_release/pine_resources for resource leases & reconsider gates, pine_research_save/pine_research_list for research memory, pine_librarian_audit/pine_librarian_tidy for workspace hygiene, pine_burst/pine_run_lever/pine_clear_burst for UI widgets & verification levers, pine_board_post/pine_board_read to coordinate on the shared Board, pine_list_workers/pine_register_worker/pine_remove_worker/pine_toggle_worker/pine_dispatch_worker/pine_worker_status for Standby Workers, pine_proactive_status for Proactive Companion state, and resources pine://catalog, pine://orchestration, pine://orchestration/playbooks plus prompt pine_orchestrate.",
+                "Pineburst multi-agent workbench MCP server. Use pine_catalog/pine_brief to orient with compressed context before opening raw files, pine_open/pine_graph to inspect code & doc links, pine_claim/pine_release/pine_resources for resource leases & concurrency coordination, pine_research_save/pine_research_list for research memory, pine_librarian_audit/pine_librarian_tidy for workspace hygiene, pine_burst/pine_run_lever/pine_clear_burst for UI widgets & verification levers, pine_board_post/pine_board_read to coordinate on the shared Board, pine_list_workers/pine_register_worker/pine_remove_worker/pine_toggle_worker/pine_dispatch_worker/pine_worker_status for Standby Workers, pine_proactive_status for Proactive Companion state, and resources pine://catalog, pine://orchestration, pine://orchestration/playbooks plus prompt pine_orchestrate.",
             )
     }
 
@@ -1761,6 +1776,67 @@ impl ServerHandler for PineburstMcpServer {
     async fn on_roots_list_changed(&self, context: NotificationContext<RoleServer>) {
         let (_agent, header_cwd) = Self::extract_headers_from_extensions(&context.extensions);
         self.spawn_roots_sync(context.peer, header_cwd);
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
+        let cfg = self
+            .state
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .clone();
+        let tools = self
+            .tool_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| is_tool_enabled(tool.name.as_ref(), &cfg))
+            .collect();
+        Ok(ListToolsResult {
+            result_type: Some(ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(CacheScope::Public),
+        })
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        let cfg = self
+            .state
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .clone();
+        if !is_tool_enabled(name, &cfg) {
+            return None;
+        }
+        self.tool_router.get(name).cloned()
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let cfg = self
+            .state
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .clone();
+        if let Some(module) = opt_in_tool_disabled_module(request.name.as_ref(), &cfg) {
+            return Ok(disabled_tool_response(module)?.into());
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
     }
 
     async fn list_prompts(
@@ -1940,6 +2016,127 @@ mod tests {
         assert!(info.capabilities.tools.is_some());
         assert!(info.capabilities.resources.is_some());
         assert!(info.capabilities.prompts.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_tool_filtering_and_disabled_tool_response() {
+        let dir = std::env::temp_dir().join(format!("pineburst-mcp-filter-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(HubState::new(dir.clone(), 47831, PineburstConfig::default()));
+        let server = PineburstMcpServer::new(state.clone(), Some("claude-code".to_string()));
+        let all_tools: Vec<String> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert_eq!(all_tools.len(), 29);
+
+        // Default config: only 18 Core tools enabled
+        let default_cfg = PineburstConfig::default();
+        let default_enabled: Vec<&str> = all_tools
+            .iter()
+            .map(String::as_str)
+            .filter(|name| is_tool_enabled(name, &default_cfg))
+            .collect();
+        assert_eq!(default_enabled.len(), 18);
+        for core in [
+            "pine_open",
+            "pine_burst",
+            "pine_clear_burst",
+            "pine_run_lever",
+            "pine_board_post",
+            "pine_board_read",
+            "pine_list_workers",
+            "pine_register_worker",
+            "pine_remove_worker",
+            "pine_toggle_worker",
+            "pine_dispatch_worker",
+            "pine_worker_status",
+            "pine_review_pull",
+            "pine_review_resolve",
+            "pine_worktree_preflight",
+            "pine_worktree_land",
+            "pine_worktree_discard",
+            "pine_ensure_branch",
+        ] {
+            assert!(default_enabled.contains(&core), "missing core tool {core}");
+        }
+        for opt_in in [
+            "pine_graph",
+            "pine_catalog",
+            "pine_brief",
+            "pine_librarian_audit",
+            "pine_librarian_tidy",
+            "pine_research_save",
+            "pine_research_list",
+            "pine_claim",
+            "pine_release",
+            "pine_resources",
+            "pine_proactive_status",
+        ] {
+            assert!(
+                !default_enabled.contains(&opt_in),
+                "opt-in tool {opt_in} should be hidden by default"
+            );
+        }
+
+        // hooks.enabled exposes pine_graph
+        let mut hooks_cfg = PineburstConfig::default();
+        hooks_cfg.hooks.enabled = true;
+        assert!(is_tool_enabled("pine_graph", &hooks_cfg));
+        assert!(!is_tool_enabled("pine_catalog", &hooks_cfg));
+
+        // librarian.enabled exposes pine_graph + 6 librarian/research tools
+        let mut lib_cfg = PineburstConfig::default();
+        lib_cfg.librarian.enabled = true;
+        let lib_count = all_tools
+            .iter()
+            .filter(|name| is_tool_enabled(name, &lib_cfg))
+            .count();
+        assert_eq!(lib_count, 25);
+
+        // gatekeeper.enabled exposes 3 lease tools
+        let mut gk_cfg = PineburstConfig::default();
+        gk_cfg.gatekeeper.enabled = true;
+        assert!(is_tool_enabled("pine_claim", &gk_cfg));
+        assert!(is_tool_enabled("pine_release", &gk_cfg));
+        assert!(is_tool_enabled("pine_resources", &gk_cfg));
+
+        // proactive.enabled exposes pine_proactive_status
+        let mut pro_cfg = PineburstConfig::default();
+        pro_cfg.proactive.enabled = true;
+        assert!(is_tool_enabled("pine_proactive_status", &pro_cfg));
+
+        // Disabled tool structured response payload
+        assert_eq!(
+            opt_in_tool_disabled_module("pine_graph", &default_cfg),
+            Some("hooks")
+        );
+        assert_eq!(
+            opt_in_tool_disabled_module("pine_catalog", &default_cfg),
+            Some("librarian")
+        );
+        assert_eq!(
+            opt_in_tool_disabled_module("pine_claim", &default_cfg),
+            Some("gatekeeper")
+        );
+        assert_eq!(
+            opt_in_tool_disabled_module("pine_proactive_status", &default_cfg),
+            Some("proactive")
+        );
+        let res = disabled_tool_response("librarian").unwrap();
+        assert_ne!(res.is_error, Some(true));
+        let txt = res.content[0].as_text().unwrap().text.as_str();
+        let parsed: serde_json::Value = serde_json::from_str(txt).unwrap();
+        assert_eq!(parsed["status"], "disabled");
+        assert_eq!(parsed["module"], "librarian");
+        assert_eq!(
+            parsed["hint"],
+            "Enable librarian.enabled in .pineburst.json or Settings > Advanced Modules."
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

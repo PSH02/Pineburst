@@ -26,7 +26,6 @@ import {
   Play,
   RotateCcw,
   Send,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -35,13 +34,11 @@ import {
 import { useTranslation } from "../i18n";
 import type {
   AgentSession,
-  ApprovalDecision,
   AvailableWorkerInfo,
   BoardMessage,
   BoardPostRequest,
   DiffStat,
   DispatchWorkerRequest,
-  PendingApproval,
   ProactiveStatus,
   ProactiveTriggerId,
   RerunVerifyRequest,
@@ -66,8 +63,8 @@ interface BoardFeedProps {
   messages: BoardMessage[];
   agents: AgentSession[];
   workers?: WorkerView[];
-  pendingApprovals?: PendingApproval[];
   proactiveStatus?: ProactiveStatus | null;
+  proactiveEnabled?: boolean;
   activeFilePath: string | null;
   focusedJobId?: string | null;
   onOpenStream?: (runId: string) => void;
@@ -89,10 +86,6 @@ interface BoardFeedProps {
     workerId?: string,
     worktreePath?: string | null,
   ) => void;
-  onResolveApproval?: (
-    approvalId: string,
-    decision: ApprovalDecision,
-  ) => Promise<unknown> | void;
   onApproveTidyPlan?: (
     planId: string,
     approved: boolean,
@@ -155,15 +148,6 @@ interface BriefingIssuedMetadata {
   legacyWarningsCount: number;
 }
 
-interface ReconsiderAuditMetadata {
-  resource: string | null;
-  reason: string | null;
-  justification: string | null;
-  preferInstead: string | null;
-  maxDiffLines: number | null;
-  constraints: string[];
-}
-
 interface ResearchUpdatedMetadata {
   topic: string | null;
   path: string | null;
@@ -185,14 +169,6 @@ interface TidyPlanMetadata {
   estimatedBlastRadius: number | null;
   moveCount: number;
   moves: TidyMoveItem[];
-}
-
-interface ApprovalRequestMetadata {
-  approvalId: string;
-  resource: string;
-  actionKind: string;
-  reason: string | null;
-  status: string | null;
 }
 
 interface LeaseConflictMetadata {
@@ -392,27 +368,6 @@ function parseBriefingIssued(
   };
 }
 
-function parseReconsiderAudit(
-  metadata: Record<string, unknown> | null | undefined,
-): ReconsiderAuditMetadata | null {
-  if (!metadata || typeof metadata !== "object") return null;
-  if (metadata.kind !== "reconsider_audit") return null;
-  const constraintsRaw = metadata.constraints;
-  const constraints = Array.isArray(constraintsRaw)
-    ? stringList(constraintsRaw)
-    : nonEmptyString(constraintsRaw)
-      ? [nonEmptyString(constraintsRaw)!]
-      : [];
-  return {
-    resource: nonEmptyString(metadata.resource),
-    reason: nonEmptyString(metadata.reason),
-    justification: nonEmptyString(metadata.justification),
-    preferInstead: nonEmptyString(metadata.prefer_instead),
-    maxDiffLines: finiteNumber(metadata.max_diff_lines),
-    constraints,
-  };
-}
-
 function parseResearchUpdated(
   metadata: Record<string, unknown> | null | undefined,
   fallbackPath: string | null,
@@ -459,24 +414,6 @@ function parseTidyPlan(
     estimatedBlastRadius: finiteNumber(metadata.estimated_blast_radius),
     moveCount: finiteNumber(metadata.move_count) ?? moves.length,
     moves,
-  };
-}
-
-function parseApprovalRequest(
-  metadata: Record<string, unknown> | null | undefined,
-): ApprovalRequestMetadata | null {
-  if (!metadata || typeof metadata !== "object") return null;
-  if (metadata.kind !== "approval_request") return null;
-  const approvalId = nonEmptyString(metadata.approval_id);
-  const resource = nonEmptyString(metadata.resource);
-  const actionKind = nonEmptyString(metadata.action_kind);
-  if (!approvalId || !resource) return null;
-  return {
-    approvalId,
-    resource,
-    actionKind: actionKind ?? "protected",
-    reason: nonEmptyString(metadata.reason),
-    status: nonEmptyString(metadata.status),
   };
 }
 
@@ -635,7 +572,7 @@ function proactiveTriggerLabel(
 }
 
 const HIGHLIGHT_KINDS = new Set([
-  "worker_evidence", "approval_request", "tidy_plan", "worker_exhausted",
+  "worker_evidence", "tidy_plan", "worker_exhausted",
   "worker_disabled", "worktree_landed", "worktree_discarded", "proactive_prompt",
 ]);
 
@@ -954,8 +891,8 @@ export function BoardFeed({
   messages,
   agents,
   workers = [],
-  pendingApprovals = [],
   proactiveStatus = null,
+  proactiveEnabled = false,
   activeFilePath,
   focusedJobId,
   onOpenStream,
@@ -966,7 +903,6 @@ export function BoardFeed({
   onRetryWithWorker,
   onRerunVerify,
   onViewDiff,
-  onResolveApproval,
   onApproveTidyPlan,
   onMuteProactiveTrigger,
   onDispatchWorker,
@@ -977,13 +913,17 @@ export function BoardFeed({
   const [toAgent, setToAgent] = useState<string>("");
   const [relatedPath, setRelatedPath] = useState<string>("");
   const [draft, setDraft] = useState<string>("");
+  const [mentionMatch, setMentionMatch] = useState<{
+    start: number;
+    end: number;
+    query: string;
+  } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const draftRef = useRef<HTMLTextAreaElement | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
   const [actionErrors, setActionErrors] = useState<Record<number, string>>({});
-  const [resolvedApprovals, setResolvedApprovals] = useState<
-    Record<string, ApprovalDecision>
-  >({});
   const [resolvedTidyPlans, setResolvedTidyPlans] = useState<
     Record<string, "approved" | "dismissed">
   >({});
@@ -1029,11 +969,6 @@ export function BoardFeed({
     return map;
   }, [agents, workers]);
 
-  const pendingApprovalIds = useMemo(
-    () => new Set(pendingApprovals.map((a) => a.approval_id)),
-    [pendingApprovals],
-  );
-
   const enabledWorkers = useMemo(
     () =>
       workers.filter(
@@ -1044,6 +979,90 @@ export function BoardFeed({
       ),
     [workers],
   );
+
+  const mentionCandidates = useMemo(() => {
+    const items: Array<{
+      id: string;
+      label: string;
+      subtitle: string;
+      avatar: string | null;
+    }> = [];
+    const seen = new Set<string>();
+    for (const w of workers) {
+      const key = w.id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        id: w.id,
+        label: w.display_name,
+        subtitle: w.role,
+        avatar: w.fruit_icon ?? w.avatar,
+      });
+    }
+    for (const a of agents) {
+      const key = a.id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        id: a.id,
+        label: a.name,
+        subtitle: a.status,
+        avatar: a.avatar ?? null,
+      });
+    }
+    if (!seen.has("all")) {
+      items.push({
+        id: "all",
+        label: t("board.allAgents"),
+        subtitle: "broadcast",
+        avatar: null,
+      });
+    }
+    return items;
+  }, [workers, agents, t]);
+
+  const filteredMentions = useMemo(() => {
+    if (!mentionMatch) return [];
+    const q = mentionMatch.query.toLowerCase();
+    if (!q) return mentionCandidates;
+    return mentionCandidates.filter(
+      (c) =>
+        c.id.toLowerCase().includes(q) || c.label.toLowerCase().includes(q),
+    );
+  }, [mentionCandidates, mentionMatch]);
+
+  const syncMentionMatch = (text: string, cursor: number | null) => {
+    const pos = cursor ?? text.length;
+    const before = text.slice(0, pos);
+    const match = /(^|\s)@([A-Za-z0-9._-]*)$/.exec(before);
+    if (!match) {
+      setMentionMatch(null);
+      return;
+    }
+    const start = match.index + match[1].length;
+    setMentionMatch({ start, end: pos, query: match[2] });
+    setMentionIndex(0);
+  };
+
+  const applyMentionSelection = (candidateId: string) => {
+    if (!mentionMatch) return;
+    const insertion = `@${candidateId} `;
+    const nextDraft =
+      draft.slice(0, mentionMatch.start) +
+      insertion +
+      draft.slice(mentionMatch.end);
+    const nextCursor = mentionMatch.start + insertion.length;
+    setDraft(nextDraft);
+    setMentionMatch(null);
+    setMentionIndex(0);
+    requestAnimationFrame(() => {
+      const el = draftRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  };
 
   const runRecoveryAction = async (
     msgId: number,
@@ -1070,17 +1089,25 @@ export function BoardFeed({
 
   const visibleMessages = useMemo(() => messages.filter((msg) => {
     if (dismissedPromptIds.has(msg.id)) return false;
+    if (!proactiveEnabled && msg.metadata?.kind === "proactive_prompt") {
+      return false;
+    }
     if (view === "mentions") {
       return messageHasMention(msg, targetFilter === "all" ? undefined : targetFilter);
     }
     return targetFilter === "all" ||
       msg.from_agent.toLowerCase() === targetFilter.toLowerCase() ||
       messageHasMention(msg, targetFilter);
-  }), [messages, view, targetFilter, dismissedPromptIds]);
+  }), [messages, view, targetFilter, dismissedPromptIds, proactiveEnabled]);
 
   const highlights = visibleMessages.filter(isHighlight);
   const hiddenEvents = view === "mentions"
-    ? messages.filter((msg) => !dismissedPromptIds.has(msg.id) && !isHighlight(msg)).length
+    ? messages.filter(
+        (msg) =>
+          !dismissedPromptIds.has(msg.id) &&
+          (proactiveEnabled || msg.metadata?.kind !== "proactive_prompt") &&
+          !isHighlight(msg),
+      ).length
     : visibleMessages.length - highlights.length;
   const filteredMessages = view === "highlights" ? highlights : visibleMessages;
 
@@ -1101,6 +1128,7 @@ export function BoardFeed({
         related_path: relatedPath.trim() ? relatedPath.trim() : null,
       });
       setDraft("");
+      setMentionMatch(null);
       setRelatedPath("");
     } catch (err: unknown) {
       setSendError(err instanceof Error ? err.message : String(err));
@@ -1115,6 +1143,33 @@ export function BoardFeed({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionMatch && filteredMentions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMentionIndex((prev) => (prev + 1) % filteredMentions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMentionIndex(
+          (prev) =>
+            (prev - 1 + filteredMentions.length) % filteredMentions.length,
+        );
+        return;
+      }
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+        e.preventDefault();
+        const chosen =
+          filteredMentions[mentionIndex] ?? filteredMentions[0];
+        if (chosen) applyMentionSelection(chosen.id);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMentionMatch(null);
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void submitPost();
@@ -1202,13 +1257,11 @@ export function BoardFeed({
             const workerAlert = parseWorkerAlertMetadata(msg.metadata);
             const workerEvidence = parseWorkerEvidenceMetadata(msg.metadata);
             const briefingCard = parseBriefingIssued(msg.metadata);
-            const reconsiderCard = parseReconsiderAudit(msg.metadata);
             const researchCard = parseResearchUpdated(
               msg.metadata,
               msg.related_path,
             );
             const tidyCard = parseTidyPlan(msg.metadata);
-            const approvalCard = parseApprovalRequest(msg.metadata);
             const leaseConflictCard = parseLeaseConflict(msg.metadata);
             const proactiveCard = parseProactivePrompt(
               msg.metadata,
@@ -1246,16 +1299,6 @@ export function BoardFeed({
               Boolean(workerAlert.task) &&
               Boolean(onRetryWithWorker);
             const actionError = actionErrors[msg.id];
-
-            const approvalDecision = approvalCard
-              ? resolvedApprovals[approvalCard.approvalId]
-              : undefined;
-            const approvalStillPending =
-              Boolean(approvalCard) &&
-              !approvalDecision &&
-              (pendingApprovals.length === 0
-                ? (approvalCard?.status ?? "pending") === "pending"
-                : pendingApprovalIds.has(approvalCard!.approvalId));
 
             const tidyState = tidyCard
               ? resolvedTidyPlans[tidyCard.planId] ??
@@ -1430,57 +1473,6 @@ export function BoardFeed({
                   </div>
                 )}
 
-                {/* 2) reconsider_audit Card */}
-                {reconsiderCard && (
-                  <div className="mt-2 ml-[24px] space-y-1.5 rounded-xl border border-[var(--pb-warning)]/30 bg-[var(--pb-warning-soft)]/50 p-2.5 shadow-[var(--pb-shadow-sm)]">
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--pb-warning)]">
-                        <AlertTriangle className="h-3 w-3" />
-                        Reconsider Audit
-                      </span>
-                      {reconsiderCard.maxDiffLines !== null && (
-                        <span className="rounded border border-[var(--pb-warning)]/30 bg-[var(--pb-elevated)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--pb-warning)]">
-                          max {reconsiderCard.maxDiffLines}L
-                        </span>
-                      )}
-                    </div>
-                    {reconsiderCard.resource && (
-                      <div className="font-mono text-[10.5px] text-[var(--pb-text)]">
-                        {reconsiderCard.resource}
-                      </div>
-                    )}
-                    {reconsiderCard.reason && (
-                      <p className="text-[11px] text-[var(--pb-text-muted)]">
-                        {t("gatekeeper.reconsiderNotice", {
-                          reason: reconsiderCard.reason,
-                        })}
-                      </p>
-                    )}
-                    {reconsiderCard.preferInstead && (
-                      <div className="font-mono text-[10px] text-[var(--pb-text-muted)]">
-                        prefer_instead: {reconsiderCard.preferInstead}
-                      </div>
-                    )}
-                    {reconsiderCard.justification && (
-                      <div className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-elevated)] px-2 py-1 text-[11px] text-[var(--pb-text)]">
-                        {reconsiderCard.justification}
-                      </div>
-                    )}
-                    {reconsiderCard.constraints.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
-                        {reconsiderCard.constraints.map((c, idx) => (
-                          <span
-                            key={idx}
-                            className="rounded bg-[var(--pb-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--pb-text-muted)]"
-                          >
-                            {c}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
                 {/* 3) research_updated Card */}
                 {researchCard && (
                   <div className="mt-2 ml-[24px] space-y-1.5 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-elevated)]/75 p-2.5 shadow-[var(--pb-shadow-sm)]">
@@ -1625,88 +1617,6 @@ export function BoardFeed({
                         </div>
                       )
                     )}
-                  </div>
-                )}
-
-                {/* 5) approval_request Card */}
-                {approvalCard && (
-                  <div className="mt-2 ml-[24px] space-y-2 rounded-xl border border-[var(--pb-warning)]/35 bg-[var(--pb-elevated)]/85 p-2.5 shadow-[var(--pb-shadow-sm)]">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--pb-warning)]">
-                        <ShieldAlert className="h-3.5 w-3.5" />
-                        {t("gatekeeper.protectedPath")}
-                      </span>
-                      <span className="rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--pb-text-muted)]">
-                        {approvalCard.actionKind}
-                      </span>
-                    </div>
-                    <div className="font-mono text-[11px] text-[var(--pb-text)]">
-                      {approvalCard.resource}
-                    </div>
-                    {approvalCard.reason && (
-                      <p className="text-[11px] text-[var(--pb-text-muted)]">
-                        {approvalCard.reason}
-                      </p>
-                    )}
-
-                    {approvalDecision ? (
-                      <span className="inline-flex items-center rounded border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)]">
-                        {approvalDecision}
-                      </span>
-                    ) : approvalStillPending && onResolveApproval ? (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {(
-                          [
-                            {
-                              decision: "approve" as ApprovalDecision,
-                              label: t("gatekeeper.approve"),
-                              primary: true,
-                            },
-                            {
-                              decision: "approve_once" as ApprovalDecision,
-                              label: t("gatekeeper.approveOnce"),
-                              primary: false,
-                            },
-                            {
-                              decision: "deny" as ApprovalDecision,
-                              label: t("gatekeeper.deny"),
-                              danger: true,
-                            },
-                          ] as const
-                        ).map((btn) => (
-                          <button
-                            key={btn.decision}
-                            type="button"
-                            disabled={busyActionKey !== null}
-                            onClick={() =>
-                              void runRecoveryAction(
-                                msg.id,
-                                `approval:${approvalCard.approvalId}:${btn.decision}`,
-                                async () => {
-                                  await onResolveApproval(
-                                    approvalCard.approvalId,
-                                    btn.decision,
-                                  );
-                                  setResolvedApprovals((prev) => ({
-                                    ...prev,
-                                    [approvalCard.approvalId]: btn.decision,
-                                  }));
-                                },
-                              )
-                            }
-                            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-transform active:scale-95 disabled:opacity-50 ${
-                              "primary" in btn && btn.primary
-                                ? "bg-[var(--pb-primary-bg)] text-[var(--pb-primary-text)] hover:bg-[var(--pb-primary-hover)]"
-                                : "danger" in btn && btn.danger
-                                  ? "border border-[var(--pb-danger)]/35 bg-[var(--pb-danger-soft)] text-[var(--pb-danger)] hover:brightness-110"
-                                  : "border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[var(--pb-text)] hover:bg-[var(--pb-hover)]"
-                            }`}
-                          >
-                            {btn.label}
-                          </button>
-                        ))}
-                      </div>
-                    ) : null}
                   </div>
                 )}
 
@@ -2032,11 +1942,71 @@ export function BoardFeed({
           </div>
         </div>
 
-        <div className="flex items-end gap-1.5">
+        <div className="relative flex items-end gap-1.5">
+          {mentionMatch && filteredMentions.length > 0 && (
+            <div
+              role="listbox"
+              aria-label="Mention agent or worker"
+              className="absolute right-0 bottom-full left-0 z-30 mb-1.5 max-h-44 overflow-y-auto rounded-xl border border-[var(--pb-border-strong)] bg-[var(--pb-elevated)] p-1 shadow-[var(--pb-shadow-md)]"
+            >
+              {filteredMentions.map((item, idx) => {
+                const active = idx === mentionIndex;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyMentionSelection(item.id);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[11px] transition-colors ${
+                      active
+                        ? "bg-[var(--pb-accent-soft)] text-[var(--pb-accent)]"
+                        : "text-[var(--pb-text)] hover:bg-[var(--pb-hover)]"
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {item.avatar ? (
+                        <FruitAvatar
+                          fruit={item.avatar}
+                          agentId={item.id}
+                          size={14}
+                          className="shrink-0"
+                        />
+                      ) : (
+                        <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-[var(--pb-subtle)] font-mono text-[9px] text-[var(--pb-text-muted)]">
+                          @
+                        </span>
+                      )}
+                      <span className="truncate font-mono font-medium">
+                        @{item.id}
+                      </span>
+                      <span className="truncate text-[10.5px] text-[var(--pb-text-muted)]">
+                        {item.label}
+                      </span>
+                    </span>
+                    <span className="shrink-0 truncate max-w-[110px] text-[10px] text-[var(--pb-text-faint)]">
+                      {item.subtitle}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <textarea
+            ref={draftRef}
             rows={2}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDraft(next);
+              syncMentionMatch(next, e.target.selectionStart);
+            }}
+            onClick={(e) =>
+              syncMentionMatch(draft, e.currentTarget.selectionStart)
+            }
             onKeyDown={handleKeyDown}
             placeholder={t("board.placeholder")}
             className="min-h-[44px] flex-1 resize-none rounded-xl border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--pb-text)] placeholder:text-[var(--pb-text-faint)] focus:border-[var(--pb-border-strong)] focus:bg-[var(--pb-elevated)] focus:outline-none"

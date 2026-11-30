@@ -544,6 +544,15 @@ fn persist_catalog_cache(workspace_root: &Path, snapshot: &CatalogSnapshot, forc
 /// persist `.pineburst/cache/index.json`, and emit `HubEvent::CatalogUpdated`.
 pub fn build_catalog(state: &HubState) -> CatalogSnapshot {
     let ws = state.workspace_root();
+    if crate::config::is_unsafe_workspace_root(&ws) {
+        return CatalogSnapshot {
+            workspace_root: ws.to_string_lossy().to_string(),
+            updated_at: Utc::now(),
+            total_files: 0,
+            entries: Vec::new(),
+            top_dirs: Vec::new(),
+        };
+    }
     let cfg = state.config.read().expect("config lock poisoned").clone();
     let prev_map: HashMap<String, CatalogEntry> = {
         let guard = state.catalog.read().expect("catalog lock poisoned");
@@ -1816,7 +1825,6 @@ pub async fn build_briefing(
                 "resource": l.resource,
                 "agent_id": l.agent_id,
                 "mode": l.mode,
-                "constrained": l.constrained,
             })
         })
         .collect();
@@ -1833,7 +1841,6 @@ pub async fn build_briefing(
     let arch_guard = serde_json::json!({
         "enabled": cfg.architecture_guard.enabled,
         "ratchet_diff_only": cfg.architecture_guard.ratchet_diff_only,
-        "reconsider_max_diff_lines": cfg.architecture_guard.reconsider_max_diff_lines,
         "max_file_lines_on_growth": cfg.architecture_guard.max_file_lines_on_growth,
         "canonical": cfg.architecture_guard.canonical,
         "do_not_mimic": cfg.architecture_guard.do_not_mimic,
@@ -1841,7 +1848,6 @@ pub async fn build_briefing(
         "protected_paths": cfg.gatekeeper.protected_paths,
         "verify_cmd": cfg.worker_pool.default_verify_cmd,
         "lever": "lever:arch-guard",
-        "max_diff_lines": cfg.architecture_guard.reconsider_max_diff_lines,
     });
 
     let mut legacy_warnings = Vec::new();
@@ -2369,11 +2375,7 @@ pub fn execute_tidy_plan(state: &HubState, plan_id: &str, dry_run: bool) -> Resu
     }
 
     let cfg = state.config.read().expect("config lock poisoned").clone();
-    let needs_approval = cfg
-        .gatekeeper
-        .require_approval_for
-        .iter()
-        .any(|r| r == "folder_tidy");
+    let needs_approval = cfg.librarian.tidy_rules.require_approval;
     if needs_approval && plan.status != "approved" {
         return Err(format!(
             "APPROVAL_REQUIRED: tidy plan `{plan_id}` has status `{}` and must be approved before execution",
@@ -2804,6 +2806,7 @@ mod tests {
         repo.write("target/debug/out.rs", "fn ignored_target() {}\n");
 
         let mut cfg = PineburstConfig::default();
+        cfg.architecture_guard.enabled = true;
         cfg.architecture_guard.canonical.push(CanonicalRule {
             topic: "core".to_string(),
             path: "src/lib.rs".to_string(),
@@ -2933,6 +2936,8 @@ mod tests {
         repo.write("docs/ARCH.md", "# Hub Architecture\nUse new_handler in src/hub.rs.\n");
 
         let mut cfg = PineburstConfig::default();
+        cfg.orchestration.enabled = true;
+        cfg.architecture_guard.enabled = true;
         cfg.architecture_guard.canonical.push(CanonicalRule {
             topic: "hub".to_string(),
             path: "src/hub.rs".to_string(),
@@ -3063,6 +3068,7 @@ mod tests {
         repo.write("src/legacy/old.rs", "pub fn old() { /* changed */ }\n");
 
         let mut cfg = PineburstConfig::default();
+        cfg.architecture_guard.enabled = true;
         cfg.architecture_guard.max_file_lines_on_growth = 10;
         cfg.architecture_guard.forbidden_imports.push(ForbiddenImportRule {
             from: "src/ui/*".to_string(),

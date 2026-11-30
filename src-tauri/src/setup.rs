@@ -392,22 +392,31 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn find_pine_in_path() -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    let bin_names: &[&str] = if cfg!(windows) {
-        &["pine.exe", "pine"]
-    } else {
-        &["pine"]
-    };
-    for dir in std::env::split_paths(&path_var) {
-        for name in bin_names {
-            let candidate = dir.join(name);
+fn find_binary_in_path_env(name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    #[cfg(windows)]
+    let bin_names = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        name.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let bin_names = [name.to_string()];
+
+    for dir in std::env::split_paths(path_var) {
+        for bin in &bin_names {
+            let candidate = dir.join(bin);
             if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+fn find_pine_in_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH");
+    find_binary_in_path_env("pine", path_var.as_deref())
 }
 
 pub fn check_pine_binary() -> BinaryCheck {
@@ -1850,6 +1859,375 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<DoctorReport, String> {
 }
 
 // ============================================================================
+// Onboarding Detection & CLI Symlink Installer
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedCliAgent {
+    pub id: String,
+    pub display_name: String,
+    pub command: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedLocalServer {
+    pub id: String,
+    pub display_name: String,
+    pub endpoint: String,
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedVerifyCmd {
+    pub command: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliInstallStatus {
+    pub installed: bool,
+    pub symlink_path: String,
+    pub target_path: Option<String>,
+    pub in_path: bool,
+    pub shell_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentDetectResult {
+    pub workspace_root: String,
+    pub is_standby_workspace: bool,
+    pub has_config_file: bool,
+    pub cli_agents: Vec<DetectedCliAgent>,
+    pub local_servers: Vec<DetectedLocalServer>,
+    pub suggested_verify_cmd: Option<SuggestedVerifyCmd>,
+    pub cli_status: CliInstallStatus,
+}
+
+const CLI_AGENT_PROBES: &[(&str, &str, &str)] = &[
+    ("claude", "Claude Code", "claude"),
+    ("codex", "Codex", "codex"),
+    ("opencode", "OpenCode", "opencode"),
+    ("cursor", "Cursor", "cursor"),
+    ("aider", "Aider", "aider"),
+];
+
+pub fn detect_cli_agents_in_path(path_var: Option<&std::ffi::OsStr>) -> Vec<DetectedCliAgent> {
+    CLI_AGENT_PROBES
+        .iter()
+        .filter_map(|&(id, display_name, cmd)| {
+            find_binary_in_path_env(cmd, path_var).map(|found| DetectedCliAgent {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                command: cmd.to_string(),
+                path: found.to_string_lossy().into_owned(),
+            })
+        })
+        .collect()
+}
+
+async fn probe_ollama(client: &reqwest::Client, base_url: &str) -> Option<DetectedLocalServer> {
+    let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<Value>().await.ok()?;
+    let models = body
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(DetectedLocalServer {
+        id: "ollama".to_string(),
+        display_name: "Ollama".to_string(),
+        endpoint: base_url.trim_end_matches('/').to_string(),
+        models,
+    })
+}
+
+async fn probe_lmstudio(client: &reqwest::Client, base_url: &str) -> Option<DetectedLocalServer> {
+    let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<Value>().await.ok()?;
+    let models = body
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(DetectedLocalServer {
+        id: "lmstudio".to_string(),
+        display_name: "LM Studio".to_string(),
+        endpoint: base_url.trim_end_matches('/').to_string(),
+        models,
+    })
+}
+
+pub async fn probe_local_servers_with(
+    ollama_base: &str,
+    lmstudio_base: &str,
+) -> Vec<DetectedLocalServer> {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(300))
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let (ollama, lmstudio) = tokio::join!(
+        probe_ollama(&client, ollama_base),
+        probe_lmstudio(&client, lmstudio_base)
+    );
+
+    let mut out = Vec::new();
+    if let Some(s) = ollama {
+        out.push(s);
+    }
+    if let Some(s) = lmstudio {
+        out.push(s);
+    }
+    out
+}
+
+pub fn suggest_verify_cmd(workspace_root: &Path) -> Option<SuggestedVerifyCmd> {
+    if workspace_root.join("Cargo.toml").is_file() {
+        return Some(SuggestedVerifyCmd {
+            command: "cargo test".to_string(),
+            reason: "Detected Cargo.toml".to_string(),
+        });
+    }
+
+    let pkg_path = workspace_root.join("package.json");
+    if pkg_path.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                let has_test_script = val
+                    .get("scripts")
+                    .and_then(Value::as_object)
+                    .and_then(|scripts| scripts.get("test"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_test_script {
+                    if workspace_root.join("pnpm-lock.yaml").is_file() {
+                        return Some(SuggestedVerifyCmd {
+                            command: "pnpm test".to_string(),
+                            reason: "Detected package.json and pnpm-lock.yaml".to_string(),
+                        });
+                    }
+                    return Some(SuggestedVerifyCmd {
+                        command: "npm test".to_string(),
+                        reason: "Detected package.json".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if workspace_root.join("pyproject.toml").is_file() {
+        return Some(SuggestedVerifyCmd {
+            command: "pytest".to_string(),
+            reason: "Detected pyproject.toml".to_string(),
+        });
+    }
+    if workspace_root.join("pytest.ini").is_file() {
+        return Some(SuggestedVerifyCmd {
+            command: "pytest".to_string(),
+            reason: "Detected pytest.ini".to_string(),
+        });
+    }
+
+    if workspace_root.join("go.mod").is_file() {
+        return Some(SuggestedVerifyCmd {
+            command: "go test ./...".to_string(),
+            reason: "Detected go.mod".to_string(),
+        });
+    }
+
+    None
+}
+
+fn is_standby_workspace_path(workspace_root: &Path, home: Option<&Path>) -> bool {
+    let ws_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut candidates = vec![std::env::temp_dir().join("pineburst-standby")];
+    if let Some(h) = home {
+        candidates.push(h.join(".pineburst").join("standby"));
+    }
+    candidates.into_iter().any(|cand| {
+        let cand_canon = cand.canonicalize().unwrap_or(cand);
+        ws_canon == cand_canon
+    })
+}
+
+fn cli_symlink_path(home: &Path) -> PathBuf {
+    let bin_name = if cfg!(windows) { "pine.exe" } else { "pine" };
+    home.join(".local").join("bin").join(bin_name)
+}
+
+fn is_dir_in_path(dir: &Path, path_var: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    std::env::split_paths(path_var).any(|entry| {
+        if entry == dir {
+            return true;
+        }
+        let entry_canon = entry.canonicalize().unwrap_or(entry);
+        entry_canon == dir_canon
+    })
+}
+
+pub fn cli_install_status_for(
+    home: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> CliInstallStatus {
+    let symlink_path = cli_symlink_path(home);
+    let bin_dir = home.join(".local").join("bin");
+    let in_path = is_dir_in_path(&bin_dir, path_var);
+    let shell_hint = (!in_path).then(|| "export PATH=\"$HOME/.local/bin:$PATH\"".to_string());
+
+    let (installed, target_path) = match std::fs::symlink_metadata(&symlink_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = std::fs::read_link(&symlink_path)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            (symlink_path.exists(), target)
+        }
+        Ok(meta) if meta.is_file() => {
+            (true, Some(symlink_path.to_string_lossy().into_owned()))
+        }
+        _ => (false, None),
+    };
+
+    CliInstallStatus {
+        installed,
+        symlink_path: symlink_path.to_string_lossy().into_owned(),
+        target_path,
+        in_path,
+        shell_hint,
+    }
+}
+
+pub fn get_cli_install_status() -> Result<CliInstallStatus, String> {
+    let home = resolve_home(None)?;
+    let path_var = std::env::var_os("PATH");
+    Ok(cli_install_status_for(&home, path_var.as_deref()))
+}
+
+pub fn install_cli_symlink_for(
+    home: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    target_exe: &Path,
+) -> Result<CliInstallStatus, String> {
+    let bin_dir = home.join(".local").join("bin");
+    std::fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("failed to create {}: {e}", bin_dir.display()))?;
+
+    let symlink_path = cli_symlink_path(home);
+    if let Ok(meta) = std::fs::symlink_metadata(&symlink_path) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(&symlink_path).map_err(|e| {
+                format!(
+                    "failed to remove existing symlink {}: {e}",
+                    symlink_path.display()
+                )
+            })?;
+        } else {
+            return Err(format!(
+                "{} already exists and is not a symlink",
+                symlink_path.display()
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target_exe, &symlink_path).map_err(|e| {
+        format!(
+            "failed to create symlink {} -> {}: {e}",
+            symlink_path.display(),
+            target_exe.display()
+        )
+    })?;
+
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target_exe, &symlink_path).map_err(|e| {
+        format!(
+            "failed to create symlink {} -> {}: {e}",
+            symlink_path.display(),
+            target_exe.display()
+        )
+    })?;
+
+    Ok(cli_install_status_for(home, path_var))
+}
+
+pub fn install_cli_symlink() -> Result<CliInstallStatus, String> {
+    let home = resolve_home(None)?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed to locate current executable: {e}"))?;
+    let path_var = std::env::var_os("PATH");
+    install_cli_symlink_for(&home, path_var.as_deref(), &exe)
+}
+
+pub async fn detect_environment_with(
+    workspace_root: &Path,
+    home: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    ollama_base: &str,
+    lmstudio_base: &str,
+) -> EnvironmentDetectResult {
+    let cli_agents = detect_cli_agents_in_path(path_var);
+    let local_servers = probe_local_servers_with(ollama_base, lmstudio_base).await;
+    let suggested_verify_cmd = suggest_verify_cmd(workspace_root);
+    let cli_status = cli_install_status_for(home, path_var);
+    let is_standby_workspace = is_standby_workspace_path(workspace_root, Some(home));
+    let has_config_file = config::config_path(workspace_root).is_file();
+
+    EnvironmentDetectResult {
+        workspace_root: workspace_root.to_string_lossy().into_owned(),
+        is_standby_workspace,
+        has_config_file,
+        cli_agents,
+        local_servers,
+        suggested_verify_cmd,
+        cli_status,
+    }
+}
+
+pub async fn detect_environment(workspace_root: &Path) -> Result<EnvironmentDetectResult, String> {
+    let home = resolve_home(None)?;
+    let path_var = std::env::var_os("PATH");
+    Ok(detect_environment_with(
+        workspace_root,
+        &home,
+        path_var.as_deref(),
+        "http://127.0.0.1:11434",
+        "http://127.0.0.1:1234",
+    )
+    .await)
+}
+
+// ============================================================================
 // CLI Printing Wrappers
 // ============================================================================
 
@@ -2432,5 +2810,183 @@ approval_policy = "on-request"
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn suggest_verify_cmd_follows_inference_order() {
+        let env = TempEnv::new("verify-cmd");
+        assert_eq!(suggest_verify_cmd(&env.project), None);
+
+        // go.mod
+        std::fs::write(env.project.join("go.mod"), "module example.com/test\n").unwrap();
+        assert_eq!(
+            suggest_verify_cmd(&env.project).map(|s| s.command),
+            Some("go test ./...".to_string())
+        );
+
+        // pytest.ini / pyproject.toml take precedence over go.mod
+        std::fs::write(env.project.join("pytest.ini"), "[pytest]\n").unwrap();
+        assert_eq!(
+            suggest_verify_cmd(&env.project).map(|s| s.command),
+            Some("pytest".to_string())
+        );
+
+        // package.json WITHOUT scripts.test falls through to pytest
+        std::fs::write(
+            env.project.join("package.json"),
+            r#"{"name":"web","scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            suggest_verify_cmd(&env.project).map(|s| s.command),
+            Some("pytest".to_string())
+        );
+
+        // package.json WITH scripts.test -> npm test, or pnpm test when pnpm-lock.yaml exists
+        std::fs::write(
+            env.project.join("package.json"),
+            r#"{"name":"web","scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            suggest_verify_cmd(&env.project).map(|s| s.command),
+            Some("npm test".to_string())
+        );
+        std::fs::write(env.project.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        assert_eq!(
+            suggest_verify_cmd(&env.project).map(|s| s.command),
+            Some("pnpm test".to_string())
+        );
+
+        // Cargo.toml takes highest precedence
+        std::fs::write(env.project.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        assert_eq!(
+            suggest_verify_cmd(&env.project).map(|s| s.command),
+            Some("cargo test".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_environment_probes_agents_servers_standby_and_cli_symlink() {
+        let env = TempEnv::new("detect-env");
+        let bin_dir = env.root.join("mock-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let make_exec = |dir: &Path, name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+            }
+            p
+        };
+        let claude_path = make_exec(&bin_dir, "claude");
+        let aider_path = make_exec(&bin_dir, "aider");
+        let fake_exe = make_exec(&env.root, "pine-app-binary");
+        let fake_exe_v2 = make_exec(&env.root, "pine-app-binary-v2");
+
+        // Mock Ollama + LM Studio servers
+        let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ollama_url = format!("http://127.0.0.1:{}", ollama_listener.local_addr().unwrap().port());
+        let ollama_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/api/tags",
+                get(|| async {
+                    axum::Json(json!({ "models": [{ "name": "qwen2.5-coder:7b" }] }))
+                }),
+            );
+            axum::serve(ollama_listener, app).await.unwrap();
+        });
+
+        let lms_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lms_url = format!("http://127.0.0.1:{}", lms_listener.local_addr().unwrap().port());
+        let lms_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(json!({ "data": [{ "id": "deepseek-coder-v2" }] }))
+                }),
+            );
+            axum::serve(lms_listener, app).await.unwrap();
+        });
+
+        std::fs::write(env.project.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        let path_os = std::ffi::OsString::from(bin_dir.as_os_str());
+        let detected = detect_environment_with(
+            &env.project,
+            &env.home,
+            Some(&path_os),
+            &ollama_url,
+            &lms_url,
+        )
+        .await;
+
+        assert!(!detected.is_standby_workspace);
+        assert!(!detected.has_config_file);
+        assert_eq!(detected.cli_agents.len(), 2);
+        assert_eq!(detected.cli_agents[0].id, "claude");
+        assert_eq!(detected.cli_agents[0].path, claude_path.to_string_lossy());
+        assert_eq!(detected.cli_agents[1].id, "aider");
+        assert_eq!(detected.cli_agents[1].path, aider_path.to_string_lossy());
+        assert_eq!(detected.local_servers.len(), 2);
+        assert_eq!(detected.local_servers[0].id, "ollama");
+        assert_eq!(detected.local_servers[0].models, vec!["qwen2.5-coder:7b"]);
+        assert_eq!(detected.local_servers[1].id, "lmstudio");
+        assert_eq!(detected.local_servers[1].models, vec!["deepseek-coder-v2"]);
+        assert_eq!(
+            detected.suggested_verify_cmd.as_ref().map(|s| s.command.as_str()),
+            Some("cargo test")
+        );
+        assert!(!detected.cli_status.installed);
+        assert!(!detected.cli_status.in_path);
+        assert_eq!(
+            detected.cli_status.shell_hint.as_deref(),
+            Some("export PATH=\"$HOME/.local/bin:$PATH\"")
+        );
+
+        // Standby detection + .pineburst.json presence
+        let standby_dir = env.home.join(".pineburst").join("standby");
+        std::fs::create_dir_all(&standby_dir).unwrap();
+        std::fs::write(standby_dir.join(".pineburst.json"), "{}").unwrap();
+        let standby_detect = detect_environment_with(
+            &standby_dir,
+            &env.home,
+            Some(&path_os),
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:2",
+        )
+        .await;
+        assert!(standby_detect.is_standby_workspace);
+        assert!(standby_detect.has_config_file);
+        assert!(standby_detect.local_servers.is_empty());
+
+        // Symlink installation + replacement + PATH check
+        let installed = install_cli_symlink_for(&env.home, Some(&path_os), &fake_exe).unwrap();
+        assert!(installed.installed);
+        assert_eq!(
+            installed.target_path.as_deref(),
+            Some(fake_exe.to_string_lossy().as_ref())
+        );
+        assert!(!installed.in_path);
+        assert!(installed.shell_hint.is_some());
+
+        let local_bin = env.home.join(".local").join("bin");
+        let with_local_bin = std::env::join_paths([local_bin.as_path(), bin_dir.as_path()]).unwrap();
+        let replaced =
+            install_cli_symlink_for(&env.home, Some(&with_local_bin), &fake_exe_v2).unwrap();
+        assert!(replaced.installed);
+        assert_eq!(
+            replaced.target_path.as_deref(),
+            Some(fake_exe_v2.to_string_lossy().as_ref())
+        );
+        assert!(replaced.in_path);
+        assert_eq!(replaced.shell_hint, None);
+
+        ollama_srv.abort();
+        lms_srv.abort();
     }
 }

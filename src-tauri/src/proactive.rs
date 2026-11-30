@@ -673,8 +673,8 @@ pub async fn record_edit_and_check_hygiene(
             .iter()
             .any(|p| path_matches_pattern(&norm_path, p));
 
-        let grows_past_threshold = diff_lines > arch_cfg.reconsider_max_diff_lines
-            || current_lines > arch_cfg.max_file_lines_on_growth;
+        let grows_past_threshold =
+            diff_lines > 0 || current_lines > arch_cfg.max_file_lines_on_growth;
 
         if (mimic_match.is_some() || frozen_match) && grows_past_threshold {
             let prefer = mimic_match
@@ -969,19 +969,6 @@ pub async fn check_welcome_back(state: Arc<HubState>) -> Option<ProactivePromptR
         related_paths.extend(diff_files.into_iter().take(4));
     }
 
-    let pending_approvals = state
-        .pending_approvals
-        .iter()
-        .filter(|e| e.value().status == "pending")
-        .count();
-    if pending_approvals > 0 {
-        summary_items.push(if is_ko {
-            format!("대기 중 승인 요청 {pending_approvals}건")
-        } else {
-            format!("{pending_approvals} pending approval(s)")
-        });
-    }
-
     let last_failure = {
         let det_fail = detector_for(&state)
             .lock()
@@ -1099,7 +1086,8 @@ mod tests {
     use super::*;
     use crate::models::{PineburstConfig, WorkerConfig};
 
-    fn make_state(cfg: PineburstConfig) -> Arc<HubState> {
+    fn make_state(mut cfg: PineburstConfig) -> Arc<HubState> {
+        cfg.proactive.enabled = true;
         let tmp = std::env::temp_dir().join(format!("pineburst-proactive-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         Arc::new(HubState::new(tmp, 0, cfg))

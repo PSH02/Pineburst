@@ -320,7 +320,7 @@ pub struct LspServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HooksConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub auto_follow: bool,
@@ -837,6 +837,8 @@ pub struct TidyRulesConfig {
     pub require_worktree: bool,
     #[serde(default = "default_true")]
     pub require_verify_pass: bool,
+    #[serde(default = "default_true")]
+    pub require_approval: bool,
 }
 
 impl Default for TidyRulesConfig {
@@ -845,13 +847,14 @@ impl Default for TidyRulesConfig {
             max_moves_per_plan: default_max_moves_per_plan(),
             require_worktree: true,
             require_verify_pass: true,
+            require_approval: true,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibrarianConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_librarian_worker_id")]
     pub worker_id: String,
@@ -872,7 +875,7 @@ pub struct LibrarianConfig {
 impl Default for LibrarianConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             worker_id: default_librarian_worker_id(),
             doc_roots: default_doc_roots(),
             ignore_patterns: default_ignore_patterns(),
@@ -936,22 +939,16 @@ pub struct ForbiddenImportRule {
     pub to: String,
 }
 
-fn default_reconsider_max_diff() -> u32 {
-    40
-}
-
 fn default_max_file_lines_growth() -> u32 {
     500
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchitectureGuardConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub ratchet_diff_only: bool,
-    #[serde(default = "default_reconsider_max_diff")]
-    pub reconsider_max_diff_lines: u32,
     #[serde(default)]
     pub canonical: Vec<CanonicalRule>,
     #[serde(default)]
@@ -967,9 +964,8 @@ pub struct ArchitectureGuardConfig {
 impl Default for ArchitectureGuardConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             ratchet_diff_only: true,
-            reconsider_max_diff_lines: default_reconsider_max_diff(),
             canonical: Vec::new(),
             do_not_mimic: Vec::new(),
             frozen_paths: Vec::new(),
@@ -996,17 +992,9 @@ fn default_protected_paths() -> Vec<String> {
     ]
 }
 
-fn default_require_approval_for() -> Vec<String> {
-    vec![
-        "protected_paths".to_string(),
-        "folder_tidy".to_string(),
-        "git_push".to_string(),
-    ]
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatekeeperConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_lease_ttl")]
     pub default_lease_ttl_sec: u64,
@@ -1014,8 +1002,6 @@ pub struct GatekeeperConfig {
     pub soft_lock_warning: bool,
     #[serde(default = "default_protected_paths")]
     pub protected_paths: Vec<String>,
-    #[serde(default = "default_require_approval_for")]
-    pub require_approval_for: Vec<String>,
     #[serde(default)]
     pub resource_limits: HashMap<String, ResourceLimitConfig>,
 }
@@ -1023,11 +1009,10 @@ pub struct GatekeeperConfig {
 impl Default for GatekeeperConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             default_lease_ttl_sec: default_lease_ttl(),
             soft_lock_warning: true,
             protected_paths: default_protected_paths(),
-            require_approval_for: default_require_approval_for(),
             resource_limits: HashMap::new(),
         }
     }
@@ -1051,7 +1036,7 @@ fn default_escalation_policy() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrchestrationConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub auto_inject_hint_in_brief: bool,
@@ -1068,7 +1053,7 @@ pub struct OrchestrationConfig {
 impl Default for OrchestrationConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             auto_inject_hint_in_brief: true,
             default_escalation_policy: default_escalation_policy(),
             external_skill_path: None,
@@ -1180,7 +1165,7 @@ pub struct ProactiveTriggersConfig {
 }
 
 fn default_prompt_lang() -> String {
-    "ko".to_string()
+    "en".to_string()
 }
 
 fn default_focus_guard_sec() -> u64 {
@@ -1201,7 +1186,7 @@ fn default_max_prompt_chars() -> usize {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProactiveConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_librarian_worker_id")]
     pub worker_id: String,
@@ -1222,7 +1207,7 @@ pub struct ProactiveConfig {
 impl Default for ProactiveConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             worker_id: default_librarian_worker_id(),
             prompt_language: default_prompt_lang(),
             focus_guard_sec: default_focus_guard_sec(),
@@ -1620,20 +1605,13 @@ pub struct ResourceLease {
     pub expires_at: DateTime<Utc>,
     #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
-    pub constrained: bool,
-    #[serde(default)]
-    pub max_diff_lines: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimStatus {
     Granted,
-    GrantedWithConstraints,
-    Reconsider,
     Denied,
-    PendingApproval,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1646,8 +1624,6 @@ pub struct ClaimRequest {
     pub ttl_sec: Option<u64>,
     #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
-    pub justification: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1661,32 +1637,6 @@ pub struct ClaimResponse {
     pub expires_in_sec: Option<i64>,
     #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
-    pub prefer_instead: Option<String>,
-    #[serde(default)]
-    pub reconsider_prompts: Vec<String>,
-    #[serde(default)]
-    pub approval_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingApproval {
-    pub approval_id: String,
-    pub agent_id: String,
-    pub action_kind: String,
-    pub resource: String,
-    #[serde(default)]
-    pub reason: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub status: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalDecision {
-    Approve,
-    ApproveOnce,
-    Deny,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1831,8 +1781,6 @@ pub struct HubStateSnapshot {
     #[serde(default)]
     pub leases: Vec<ResourceLease>,
     #[serde(default)]
-    pub pending_approvals: Vec<PendingApproval>,
-    #[serde(default)]
     pub proactive_status: Option<ProactiveStatus>,
     #[serde(default)]
     pub active_playbook: Option<String>,
@@ -1897,7 +1845,6 @@ pub enum HubEvent {
         workspace_root: String,
     },
     LeasesUpdated(Vec<ResourceLease>),
-    ApprovalsUpdated(Vec<PendingApproval>),
     ProactiveStatusUpdated(ProactiveStatus),
     CatalogUpdated(CatalogSnapshot),
     ProjectRegistryUpdated(ProjectRegistrySnapshot),

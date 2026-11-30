@@ -3,8 +3,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::models::{
-    ApprovalDecision, ClaimRequest, ClaimResponse, ClaimStatus, HubEvent, LeaseMode,
-    PendingApproval, PulseAction, ResourceLease,
+    ClaimRequest, ClaimResponse, ClaimStatus, HubEvent, LeaseMode, PulseAction, ResourceLease,
 };
 use crate::state::HubState;
 
@@ -137,16 +136,6 @@ fn active_leases_sorted(state: &HubState, now: DateTime<Utc>) -> Vec<ResourceLea
     leases
 }
 
-pub fn list_pending_approvals(state: &HubState) -> Vec<PendingApproval> {
-    let mut approvals: Vec<PendingApproval> = state
-        .pending_approvals
-        .iter()
-        .map(|e| e.value().clone())
-        .collect();
-    approvals.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    approvals
-}
-
 pub fn list_resources(state: &HubState) -> Vec<ResourceLease> {
     reap_expired_leases(state);
     active_leases_sorted(state, Utc::now())
@@ -203,163 +192,6 @@ pub fn extend_agent_leases(
         state.emit(HubEvent::LeasesUpdated(active_leases_sorted(state, now)));
     }
     extended
-}
-
-fn approval_key_once(agent_id: &str, norm_resource: &str) -> String {
-    format!("once:{agent_id}::{norm_resource}")
-}
-
-fn approval_key_agent(agent_id: &str, norm_resource: &str) -> String {
-    format!("{agent_id}::{norm_resource}")
-}
-
-fn is_resource_approved(state: &HubState, agent_id: &str, norm_resource: &str) -> bool {
-    if state.approved_once.contains_key(norm_resource)
-        || state
-            .approved_once
-            .contains_key(&approval_key_agent(agent_id, norm_resource))
-    {
-        return true;
-    }
-    let once_agent_key = approval_key_once(agent_id, norm_resource);
-    if state.approved_once.remove(&once_agent_key).is_some() {
-        return true;
-    }
-    let once_global_key = format!("once:{norm_resource}");
-    state.approved_once.remove(&once_global_key).is_some()
-}
-
-fn detect_approval_action_kind(
-    state: &HubState,
-    norm_resource: &str,
-    mode: LeaseMode,
-) -> Option<String> {
-    let gk = &state
-        .config
-        .read()
-        .expect("config lock poisoned")
-        .gatekeeper
-        .clone();
-
-    if let Some(action_name) = norm_resource.strip_prefix("action:") {
-        let action_name = action_name.trim();
-        if action_name == "git_push" || action_name == "folder_tidy" {
-            if gk.require_approval_for.is_empty()
-                || gk.require_approval_for.iter().any(|r| r == action_name)
-            {
-                return Some(action_name.to_string());
-            }
-        }
-        if gk.require_approval_for.iter().any(|r| r == action_name) {
-            return Some(action_name.to_string());
-        }
-        return None;
-    }
-
-    if mode == LeaseMode::Read {
-        return None;
-    }
-
-    let protected_enabled = gk
-        .require_approval_for
-        .iter()
-        .any(|r| r == "protected_paths" || r == "protected_path");
-    if protected_enabled {
-        if let Some(path) = extract_resource_path(norm_resource) {
-            if gk
-                .protected_paths
-                .iter()
-                .any(|pat| path_matches_pattern(path, pat))
-            {
-                return Some("protected_path".to_string());
-            }
-        }
-    }
-    None
-}
-
-struct ReconsiderMatch {
-    reason: String,
-    prefer_instead: Option<String>,
-    reconsider_prompts: Vec<String>,
-}
-
-fn detect_reconsider_match(
-    state: &HubState,
-    norm_resource: &str,
-    mode: LeaseMode,
-) -> Option<ReconsiderMatch> {
-    if mode == LeaseMode::Read {
-        return None;
-    }
-    let path = extract_resource_path(norm_resource)?;
-    let arch = state
-        .config
-        .read()
-        .expect("config lock poisoned")
-        .architecture_guard
-        .clone();
-    if !arch.enabled {
-        return None;
-    }
-
-    if let Some(rule) = arch
-        .do_not_mimic
-        .iter()
-        .find(|r| path_matches_pattern(path, &r.pattern))
-    {
-        let prefer = if rule.prefer_instead.trim().is_empty() {
-            arch.canonical.first().map(|c| c.path.clone())
-        } else {
-            Some(rule.prefer_instead.clone())
-        };
-        let mut prompts = vec![
-            "Can the new logic live in the canonical module with only a thin adapter here?"
-                .to_string(),
-        ];
-        if let Some(ref pref) = prefer {
-            prompts.push(format!(
-                "Prefer `{pref}` instead of duplicating patterns from `{path}`."
-            ));
-        }
-        prompts.push(format!(
-            "If an edit here is strictly required, re-claim with a non-empty `justification` (capped at {} diff lines).",
-            arch.reconsider_max_diff_lines
-        ));
-        return Some(ReconsiderMatch {
-            reason: rule.reason.clone(),
-            prefer_instead: prefer,
-            reconsider_prompts: prompts,
-        });
-    }
-
-    if arch
-        .frozen_paths
-        .iter()
-        .any(|pat| path_matches_pattern(path, pat))
-    {
-        let prefer = arch.canonical.first().map(|c| c.path.clone());
-        let mut prompts = vec![
-            "Can the new logic live in the canonical module with only a thin adapter here?"
-                .to_string(),
-        ];
-        if let Some(ref pref) = prefer {
-            prompts.push(format!(
-                "Consider placing new logic in `{pref}` instead of frozen path `{path}`."
-            ));
-        }
-        prompts.push(format!(
-            "If this frozen file must change, re-claim with a non-empty `justification` (capped at {} diff lines).",
-            arch.reconsider_max_diff_lines
-        ));
-        return Some(ReconsiderMatch {
-            reason: format!("Path `{path}` is frozen by architecture_guard.frozen_paths"),
-            prefer_instead: prefer,
-            reconsider_prompts: prompts,
-        });
-    }
-
-    None
 }
 
 fn resource_matches_limit_key(norm_resource: &str, limit_key: &str) -> bool {
@@ -457,8 +289,6 @@ pub fn claim_resource(state: &HubState, req: ClaimRequest) -> ClaimResponse {
             acquired_at: now,
             expires_at: now + ChronoDuration::seconds(ttl as i64),
             reason: req.reason.clone(),
-            constrained: false,
-            max_diff_lines: None,
         };
         state.leases.insert(lease.lease_id.clone(), lease.clone());
         state.emit(HubEvent::LeasesUpdated(active_leases_sorted(state, now)));
@@ -468,104 +298,10 @@ pub fn claim_resource(state: &HubState, req: ClaimRequest) -> ClaimResponse {
             held_by: None,
             expires_in_sec: None,
             reason: None,
-            prefer_instead: None,
-            reconsider_prompts: Vec::new(),
-            approval_id: None,
         };
     }
 
-    // 1. Approval Gate for protected_paths and sensitive actions (git_push, folder_tidy)
-    if let Some(action_kind) = detect_approval_action_kind(state, &norm_resource, req.mode) {
-        if !is_resource_approved(state, &agent_id, &norm_resource) {
-            let existing_pending = state
-                .pending_approvals
-                .iter()
-                .find(|e| {
-                    e.value().status == "pending"
-                        && e.value().agent_id == agent_id
-                        && e.value().resource == norm_resource
-                })
-                .map(|e| e.value().clone());
-
-            let approval = if let Some(existing) = existing_pending {
-                existing
-            } else {
-                let created = PendingApproval {
-                    approval_id: Uuid::new_v4().to_string(),
-                    agent_id: agent_id.clone(),
-                    action_kind: action_kind.clone(),
-                    resource: norm_resource.clone(),
-                    reason: req.reason.clone(),
-                    created_at: now,
-                    status: "pending".to_string(),
-                };
-                state
-                    .pending_approvals
-                    .insert(created.approval_id.clone(), created.clone());
-                state.emit(HubEvent::ApprovalsUpdated(list_pending_approvals(state)));
-                state.post_board_message_with_meta(
-                    "system",
-                    None,
-                    format!(
-                        "Approval required for `{agent_id}` to access `{norm_resource}` ({action_kind})"
-                    ),
-                    extract_resource_path(&norm_resource).map(str::to_string),
-                    Some(json!({
-                        "kind": "approval_request",
-                        "approval_id": created.approval_id,
-                        "agent_id": created.agent_id,
-                        "action_kind": created.action_kind,
-                        "resource": created.resource,
-                        "reason": created.reason,
-                        "status": created.status,
-                    })),
-                );
-                created
-            };
-
-            return ClaimResponse {
-                status: ClaimStatus::PendingApproval,
-                lease: None,
-                held_by: None,
-                expires_in_sec: None,
-                reason: Some(format!(
-                    "Approval required ({action_kind}) for `{norm_resource}`"
-                )),
-                prefer_instead: None,
-                reconsider_prompts: Vec::new(),
-                approval_id: Some(approval.approval_id),
-            };
-        }
-    }
-
-    // 2. Two-step reconsider self-check protocol for frozen_paths / do_not_mimic
-    let reconsider_match = detect_reconsider_match(state, &norm_resource, req.mode);
-    let justification = req
-        .justification
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    if let Some(ref rm) = reconsider_match {
-        if justification.is_none() {
-            state
-                .reconsider_history
-                .insert((agent_id, norm_resource), now);
-            return ClaimResponse {
-                status: ClaimStatus::Reconsider,
-                lease: None,
-                held_by: None,
-                expires_in_sec: None,
-                reason: Some(rm.reason.clone()),
-                prefer_instead: rm.prefer_instead.clone(),
-                reconsider_prompts: rm.reconsider_prompts.clone(),
-                approval_id: None,
-            };
-        }
-    }
-
-    // 3. Conflict check against other agents' active leases on the same resource
+    // 1. Conflict check against other agents' active leases on the same resource
     let conflict = state
         .leases
         .iter()
@@ -587,13 +323,10 @@ pub fn claim_resource(state: &HubState, req: ClaimRequest) -> ClaimResponse {
                 "Resource `{norm_resource}` is currently held ({:?}) by `{}`",
                 other.mode, other.agent_id
             )),
-            prefer_instead: None,
-            reconsider_prompts: Vec::new(),
-            approval_id: None,
         };
     }
 
-    // 4. Concurrency semaphore check (`resource_limits`)
+    // 2. Concurrency semaphore check (`resource_limits`)
     if let Err((reason, held_by, expires_in_sec)) =
         try_acquire_semaphore(state, &norm_resource, &agent_id, now)
     {
@@ -603,13 +336,10 @@ pub fn claim_resource(state: &HubState, req: ClaimRequest) -> ClaimResponse {
             held_by,
             expires_in_sec,
             reason: Some(reason),
-            prefer_instead: None,
-            reconsider_prompts: Vec::new(),
-            approval_id: None,
         };
     }
 
-    // Replace same agent's prior lease on the same resource (idempotent renewal / upgrade)
+    // 3. Replace same agent's prior lease on the same resource (idempotent renewal / upgrade)
     let prior_ids: Vec<String> = state
         .leases
         .iter()
@@ -623,61 +353,6 @@ pub fn claim_resource(state: &HubState, req: ClaimRequest) -> ClaimResponse {
     let ttl = req.ttl_sec.unwrap_or(default_ttl).max(1);
     let expires_at = now + ChronoDuration::seconds(ttl as i64);
 
-    if let (Some(rm), Some(just_text)) = (reconsider_match, justification) {
-        let max_diff = state
-            .config
-            .read()
-            .expect("config lock poisoned")
-            .architecture_guard
-            .reconsider_max_diff_lines;
-        let lease = ResourceLease {
-            lease_id: Uuid::new_v4().to_string(),
-            resource: norm_resource.clone(),
-            agent_id: agent_id.clone(),
-            agent_name,
-            agent_avatar,
-            agent_color,
-            mode: req.mode,
-            acquired_at: now,
-            expires_at,
-            reason: req.reason.clone().or_else(|| Some(just_text.clone())),
-            constrained: true,
-            max_diff_lines: Some(max_diff),
-        };
-        state.leases.insert(lease.lease_id.clone(), lease.clone());
-        state.emit(HubEvent::LeasesUpdated(active_leases_sorted(state, now)));
-
-        state.post_board_message_with_meta(
-            "system",
-            None,
-            format!(
-                "Reconsider audit: `{agent_id}` claimed `{norm_resource}` (max_diff_lines={max_diff}) — justification: {just_text}"
-            ),
-            extract_resource_path(&norm_resource).map(str::to_string),
-            Some(json!({
-                "kind": "reconsider_audit",
-                "agent_id": agent_id,
-                "resource": norm_resource,
-                "reason": rm.reason,
-                "prefer_instead": rm.prefer_instead,
-                "justification": just_text,
-                "max_diff_lines": max_diff,
-                "lease_id": lease.lease_id,
-            })),
-        );
-
-        return ClaimResponse {
-            status: ClaimStatus::GrantedWithConstraints,
-            lease: Some(lease),
-            held_by: None,
-            expires_in_sec: None,
-            reason: Some(rm.reason),
-            prefer_instead: rm.prefer_instead,
-            reconsider_prompts: Vec::new(),
-            approval_id: None,
-        };
-    }
-
     let lease = ResourceLease {
         lease_id: Uuid::new_v4().to_string(),
         resource: norm_resource,
@@ -689,8 +364,6 @@ pub fn claim_resource(state: &HubState, req: ClaimRequest) -> ClaimResponse {
         acquired_at: now,
         expires_at,
         reason: req.reason,
-        constrained: false,
-        max_diff_lines: None,
     };
     state.leases.insert(lease.lease_id.clone(), lease.clone());
     state.emit(HubEvent::LeasesUpdated(active_leases_sorted(state, now)));
@@ -701,9 +374,6 @@ pub fn claim_resource(state: &HubState, req: ClaimRequest) -> ClaimResponse {
         held_by: None,
         expires_in_sec: None,
         reason: None,
-        prefer_instead: None,
-        reconsider_prompts: Vec::new(),
-        approval_id: None,
     }
 }
 
@@ -755,63 +425,6 @@ pub fn release_resource(
         state.emit(HubEvent::LeasesUpdated(active_leases_sorted(state, now)));
     }
     removed
-}
-
-pub fn resolve_approval(
-    state: &HubState,
-    approval_id: &str,
-    decision: ApprovalDecision,
-) -> Result<PendingApproval, String> {
-    let mut entry = state
-        .pending_approvals
-        .get_mut(approval_id)
-        .ok_or_else(|| format!("approval not found: {approval_id}"))?;
-
-    let status_str = match decision {
-        ApprovalDecision::Approve => {
-            state
-                .approved_once
-                .insert(entry.resource.clone(), ());
-            state.approved_once.insert(
-                approval_key_agent(&entry.agent_id, &entry.resource),
-                (),
-            );
-            "approved"
-        }
-        ApprovalDecision::ApproveOnce => {
-            state.approved_once.insert(
-                approval_key_once(&entry.agent_id, &entry.resource),
-                (),
-            );
-            "approved_once"
-        }
-        ApprovalDecision::Deny => "denied",
-    };
-
-    entry.status = status_str.to_string();
-    let updated = entry.clone();
-    drop(entry);
-
-    state.emit(HubEvent::ApprovalsUpdated(list_pending_approvals(state)));
-    state.post_board_message_with_meta(
-        "system",
-        Some(updated.agent_id.clone()),
-        format!(
-            "Approval `{}` for `{}` ({}) -> {}",
-            updated.approval_id, updated.resource, updated.action_kind, updated.status
-        ),
-        extract_resource_path(&updated.resource).map(str::to_string),
-        Some(json!({
-            "kind": "approval_resolution",
-            "approval_id": updated.approval_id,
-            "agent_id": updated.agent_id,
-            "action_kind": updated.action_kind,
-            "resource": updated.resource,
-            "decision": decision,
-            "status": updated.status,
-        })),
-    );
-    Ok(updated)
 }
 
 pub fn check_soft_lock_on_pulse(
@@ -879,10 +492,11 @@ pub fn check_soft_lock_on_pulse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{CanonicalRule, DoNotMimicRule, PineburstConfig, ResourceLimitConfig};
+    use crate::models::{PineburstConfig, ResourceLimitConfig};
     use std::path::PathBuf;
 
-    fn test_state(cfg: PineburstConfig) -> HubState {
+    fn test_state(mut cfg: PineburstConfig) -> HubState {
+        cfg.gatekeeper.enabled = true;
         HubState::new(PathBuf::from("/tmp"), 0, cfg)
     }
 
@@ -899,7 +513,6 @@ mod tests {
                 mode: LeaseMode::Read,
                 ttl_sec: Some(60),
                 reason: None,
-                justification: None,
             },
         );
         assert_eq!(r1.status, ClaimStatus::Granted);
@@ -912,7 +525,6 @@ mod tests {
                 mode: LeaseMode::Read,
                 ttl_sec: Some(60),
                 reason: None,
-                justification: None,
             },
         );
         assert_eq!(r2.status, ClaimStatus::Granted);
@@ -926,7 +538,6 @@ mod tests {
                 mode: LeaseMode::Write,
                 ttl_sec: Some(60),
                 reason: None,
-                justification: None,
             },
         );
         assert_eq!(w_conflict.status, ClaimStatus::Denied);
@@ -945,7 +556,6 @@ mod tests {
                 mode: LeaseMode::Write,
                 ttl_sec: Some(120),
                 reason: Some("refactor".to_string()),
-                justification: None,
             },
         );
         assert_eq!(w_ok.status, ClaimStatus::Granted);
@@ -958,7 +568,6 @@ mod tests {
                 mode: LeaseMode::Exclusive,
                 ttl_sec: Some(60),
                 reason: None,
-                justification: None,
             },
         );
         assert_eq!(w_denied.status, ClaimStatus::Denied);
@@ -967,182 +576,69 @@ mod tests {
     }
 
     #[test]
-    fn reconsider_two_step_protocol_and_audit_card() {
+    fn protected_paths_and_frozen_paths_granted_without_approval_or_reconsider() {
         let mut cfg = PineburstConfig::default();
-        cfg.architecture_guard.reconsider_max_diff_lines = 25;
-        cfg.architecture_guard.canonical.push(CanonicalRule {
-            topic: "hub".to_string(),
-            path: "src-tauri/src/core/hub.rs".to_string(),
-            note: Some("Use core hub".to_string()),
-        });
-        cfg.architecture_guard.do_not_mimic.push(DoNotMimicRule {
-            pattern: "src-tauri/src/legacy/*".to_string(),
-            reason: "Legacy shim is frozen for new features".to_string(),
-            prefer_instead: "src-tauri/src/core/hub.rs".to_string(),
-        });
+        cfg.architecture_guard
+            .frozen_paths
+            .push("src-tauri/src/legacy/*".to_string());
         let state = test_state(cfg);
 
-        // Read mode bypasses reconsider
-        let read_res = claim_resource(
+        let protected = claim_resource(
             &state,
             ClaimRequest {
-                agent_id: Some("claude".to_string()),
-                resource: "file:src-tauri/src/legacy/old.rs".to_string(),
-                mode: LeaseMode::Read,
-                ttl_sec: None,
-                reason: None,
-                justification: None,
+                agent_id: Some("codex".to_string()),
+                resource: "file:src-tauri/Cargo.toml".to_string(),
+                mode: LeaseMode::Write,
+                ttl_sec: Some(60),
+                reason: Some("add dep".to_string()),
             },
         );
-        assert_eq!(read_res.status, ClaimStatus::Granted);
-        release_resource(&state, None, Some("claude"), None);
+        assert_eq!(protected.status, ClaimStatus::Granted);
+        assert!(protected.lease.is_some());
 
-        // Step 1: Write without justification -> Reconsider (NOT PendingApproval)
-        let step1 = claim_resource(
+        let git_push = claim_resource(
             &state,
             ClaimRequest {
-                agent_id: Some("claude".to_string()),
+                agent_id: Some("codex".to_string()),
+                resource: "action:git_push".to_string(),
+                mode: LeaseMode::Exclusive,
+                ttl_sec: Some(60),
+                reason: None,
+            },
+        );
+        assert_eq!(git_push.status, ClaimStatus::Granted);
+
+        let frozen = claim_resource(
+            &state,
+            ClaimRequest {
+                agent_id: Some("codex".to_string()),
                 resource: "file:src-tauri/src/legacy/old.rs".to_string(),
                 mode: LeaseMode::Write,
-                ttl_sec: None,
+                ttl_sec: Some(60),
                 reason: None,
-                justification: Some("   ".to_string()),
             },
         );
-        assert_eq!(step1.status, ClaimStatus::Reconsider);
-        assert!(step1.lease.is_none());
-        assert_eq!(
-            step1.prefer_instead.as_deref(),
-            Some("src-tauri/src/core/hub.rs")
-        );
-        assert!(!step1.reconsider_prompts.is_empty());
-        assert!(state.pending_approvals.is_empty());
-
-        // Step 2: Write WITH justification -> GrantedWithConstraints + reconsider_audit board card
-        let step2 = claim_resource(
-            &state,
-            ClaimRequest {
-                agent_id: Some("claude".to_string()),
-                resource: "file:src-tauri/src/legacy/old.rs".to_string(),
-                mode: LeaseMode::Write,
-                ttl_sec: None,
-                reason: None,
-                justification: Some("Thin 5-line adapter forwarding to core/hub.rs".to_string()),
-            },
-        );
-        assert_eq!(step2.status, ClaimStatus::GrantedWithConstraints);
-        let lease = step2.lease.expect("constrained lease must be granted");
-        assert!(lease.constrained);
-        assert_eq!(lease.max_diff_lines, Some(25));
-
-        let board = state.board.read().unwrap();
-        let audit_msg = board
-            .iter()
-            .find(|m| {
-                m.metadata
-                    .as_ref()
-                    .and_then(|v| v.get("kind"))
-                    .and_then(|k| k.as_str())
-                    == Some("reconsider_audit")
-            })
-            .expect("reconsider_audit board card must be posted");
-        assert_eq!(
-            audit_msg.metadata.as_ref().unwrap()["max_diff_lines"],
-            json!(25)
-        );
+        assert_eq!(frozen.status, ClaimStatus::Granted);
     }
 
     #[test]
-    fn pending_approval_and_approve_once_flow() {
-        let state = test_state(PineburstConfig::default());
-
-        // Protected path requires approval
-        let req1 = claim_resource(
-            &state,
-            ClaimRequest {
-                agent_id: Some("codex".to_string()),
-                resource: "file:src-tauri/Cargo.toml".to_string(),
-                mode: LeaseMode::Write,
-                ttl_sec: None,
-                reason: Some("add dep".to_string()),
-                justification: None,
+    fn legacy_config_unknown_fields_ignored_on_deserialize() {
+        let raw = r#"{
+            "architecture_guard": {
+                "enabled": true,
+                "reconsider_max_diff_lines": 40
             },
-        );
-        assert_eq!(req1.status, ClaimStatus::PendingApproval);
-        let approval_id = req1.approval_id.expect("approval_id expected");
-        assert!(state.pending_approvals.contains_key(&approval_id));
-
-        // Board card exists for approval_request
-        {
-            let board = state.board.read().unwrap();
-            assert!(board.iter().any(|m| {
-                m.metadata
-                    .as_ref()
-                    .and_then(|v| v.get("kind"))
-                    .and_then(|k| k.as_str())
-                    == Some("approval_request")
-            }));
-        }
-
-        // ApproveOnce lets codex claim once, then subsequent claim requires approval again
-        let resolved = resolve_approval(&state, &approval_id, ApprovalDecision::ApproveOnce).unwrap();
-        assert_eq!(resolved.status, "approved_once");
-
-        let req2 = claim_resource(
-            &state,
-            ClaimRequest {
-                agent_id: Some("codex".to_string()),
-                resource: "file:src-tauri/Cargo.toml".to_string(),
-                mode: LeaseMode::Write,
-                ttl_sec: None,
-                reason: Some("add dep".to_string()),
-                justification: None,
-            },
-        );
-        assert_eq!(req2.status, ClaimStatus::Granted);
-        release_resource(&state, None, Some("codex"), Some("file:src-tauri/Cargo.toml"));
-
-        let req3 = claim_resource(
-            &state,
-            ClaimRequest {
-                agent_id: Some("codex".to_string()),
-                resource: "file:src-tauri/Cargo.toml".to_string(),
-                mode: LeaseMode::Write,
-                ttl_sec: None,
-                reason: None,
-                justification: None,
-            },
-        );
-        assert_eq!(req3.status, ClaimStatus::PendingApproval);
-
-        // Action git_push + persistent Approve
-        let push_req = claim_resource(
-            &state,
-            ClaimRequest {
-                agent_id: Some("codex".to_string()),
-                resource: "action:git_push".to_string(),
-                mode: LeaseMode::Exclusive,
-                ttl_sec: None,
-                reason: Some("push feature".to_string()),
-                justification: None,
-            },
-        );
-        assert_eq!(push_req.status, ClaimStatus::PendingApproval);
-        let push_id = push_req.approval_id.unwrap();
-        resolve_approval(&state, &push_id, ApprovalDecision::Approve).unwrap();
-
-        let push_ok = claim_resource(
-            &state,
-            ClaimRequest {
-                agent_id: Some("codex".to_string()),
-                resource: "action:git_push".to_string(),
-                mode: LeaseMode::Exclusive,
-                ttl_sec: None,
-                reason: None,
-                justification: None,
-            },
-        );
-        assert_eq!(push_ok.status, ClaimStatus::Granted);
+            "gatekeeper": {
+                "enabled": true,
+                "require_approval_for": ["protected_paths", "folder_tidy", "git_push"]
+            }
+        }"#;
+        let parsed: PineburstConfig = serde_json::from_str(raw).unwrap();
+        assert!(parsed.architecture_guard.enabled);
+        assert!(parsed.gatekeeper.enabled);
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("reconsider_max_diff_lines"));
+        assert!(!serialized.contains("require_approval_for"));
     }
 
     #[test]
@@ -1157,7 +653,6 @@ mod tests {
                 mode: LeaseMode::Exclusive,
                 ttl_sec: Some(60),
                 reason: None,
-                justification: None,
             },
         );
         assert_eq!(holder_res.status, ClaimStatus::Granted);
@@ -1197,7 +692,6 @@ mod tests {
                 mode: LeaseMode::Exclusive,
                 ttl_sec: Some(60),
                 reason: None,
-                justification: None,
             },
         );
         assert_eq!(b1.status, ClaimStatus::Granted);
@@ -1211,7 +705,6 @@ mod tests {
                 mode: LeaseMode::Read,
                 ttl_sec: Some(60),
                 reason: None,
-                justification: None,
             },
         );
         assert_eq!(b2.status, ClaimStatus::Denied);
@@ -1244,7 +737,6 @@ mod tests {
                 mode: LeaseMode::Exclusive,
                 ttl_sec: Some(60),
                 reason: None,
-                justification: None,
             },
         );
         assert_eq!(b3.status, ClaimStatus::Granted);

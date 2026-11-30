@@ -52,6 +52,7 @@ type RunnerTab = "cli" | "openai_compatible";
 
 interface WorkerFormState {
   id: string;
+  idTouched: boolean;
   displayName: string;
   role: string;
   fruitIcon: FruitKind;
@@ -157,9 +158,53 @@ function formatArgsInput(args?: string[]): string {
     .join(" ");
 }
 
+function deriveWorkerId(
+  role: string,
+  displayName: string,
+  existingIds: string[],
+): string {
+  const stopWords = new Set([
+    "and",
+    "the",
+    "for",
+    "with",
+    "to",
+    "of",
+    "in",
+    "on",
+    "a",
+    "an",
+    "or",
+  ]);
+  const source = role.trim() || displayName.trim();
+  const words = source
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 0 && !stopWords.has(w))
+    .slice(0, 3);
+  const fallbackWords = displayName
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 0)
+    .slice(0, 3);
+  const base =
+    words.length > 0
+      ? words.join("-")
+      : fallbackWords.length > 0
+        ? fallbackWords.join("-")
+        : "worker";
+  if (!existingIds.includes(base)) return base;
+  for (let i = 2; i < 1000; i += 1) {
+    const candidate = `${base}-${i}`;
+    if (!existingIds.includes(candidate)) return candidate;
+  }
+  return base;
+}
+
 function createEmptyForm(): WorkerFormState {
   return {
     id: "",
+    idTouched: false,
     displayName: "",
     role: "",
     fruitIcon: "orange",
@@ -193,6 +238,7 @@ function formFromWorker(worker: WorkerView): WorkerFormState {
 
   return {
     id: worker.id,
+    idTouched: true,
     displayName: worker.display_name,
     role: worker.role,
     fruitIcon: resolvedFruit,
@@ -349,13 +395,28 @@ export function WorkerSettingsModal({
     key: K,
     value: WorkerFormState[K],
   ) => {
+    const existingIds = workers.map((w) => w.id);
     setForm((prev) => {
       const next = { ...prev, [key]: value };
-      if (key === "id" && !isEditing && !prev.fruitTouched) {
-        const trimmed = String(value).trim();
-        if (trimmed) {
-          next.fruitIcon = resolveAgentFruit(trimmed);
+      if (key === "id") {
+        next.idTouched = String(value).trim().length > 0;
+      }
+      if (
+        !isEditing &&
+        !prev.idTouched &&
+        (key === "role" || key === "displayName")
+      ) {
+        const nextRole = key === "role" ? String(value) : prev.role;
+        const nextName =
+          key === "displayName" ? String(value) : prev.displayName;
+        if (nextRole.trim() || nextName.trim()) {
+          next.id = deriveWorkerId(nextRole, nextName, existingIds);
+        } else {
+          next.id = "";
         }
+      }
+      if (!isEditing && !prev.fruitTouched && next.id.trim()) {
+        next.fruitIcon = resolveAgentFruit(next.id.trim());
       }
       return next;
     });
@@ -859,7 +920,7 @@ export function WorkerSettingsModal({
 
             <label className="block space-y-1">
               <span className="block text-[11px] font-medium text-[var(--pb-text-muted)]">
-                Fallback Worker (on quota / rate-limit exhaustion)
+                {t("workerModal.autoFallbackLabel")}
               </span>
               <select
                 value={form.fallbackWorkerId}
@@ -877,15 +938,15 @@ export function WorkerSettingsModal({
             </label>
           </section>
 
-          {/* Tier & Verification (Poteto Mode) Section */}
+          {/* Tier & Verification Gate Section */}
           <section className="space-y-3 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-3.5">
             <div className="flex items-center justify-between gap-2">
               <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[var(--pb-text)]">
                 <ShieldCheck className="h-3.5 w-3.5 text-[var(--pb-accent)]" />
-                <span>Tier &amp; Verification</span>
+                <span>{t("workerModal.tierAndVerification")}</span>
               </h3>
               <span className="rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--pb-text-muted)]">
-                Poteto Mode
+                {t("workerModal.verificationGateBadge")}
               </span>
             </div>
 
@@ -992,7 +1053,7 @@ export function WorkerSettingsModal({
                   className="w-full rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-elevated)] px-2.5 py-1.5 font-mono text-xs tabular-nums text-[var(--pb-text)] placeholder:text-[var(--pb-text-faint)] focus:border-[var(--pb-accent)] focus:outline-none"
                 />
                 <p className="text-[10.5px] text-[var(--pb-text-faint)]">
-                  Minimal Blast Radius warning threshold.
+                  {t("workerModal.blastRadiusHint")}
                 </p>
               </label>
             </div>

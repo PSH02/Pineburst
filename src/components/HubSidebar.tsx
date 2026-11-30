@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChevronDown,
+  ChevronRight,
   Compass,
   Cpu,
   Eye,
@@ -25,7 +27,6 @@ import {
 } from "../store/useHubStore";
 import type {
   AgentSession,
-  ApprovalDecision,
   AskRequest,
   BoardMessage,
   BoardPostRequest,
@@ -33,7 +34,6 @@ import type {
   DispatchWorkerRequest,
   LeaseMode,
   LineDiff,
-  PendingApproval,
   ProactiveStatus,
   ProactiveTriggerId,
   QaContext,
@@ -70,7 +70,10 @@ interface HubSidebarProps {
   workerPool?: WorkerPoolSnapshot;
   activeTab?: HubTab;
   leases?: ResourceLease[];
-  pendingApprovals?: PendingApproval[];
+  gatekeeperEnabled?: boolean;
+  hooksEnabled?: boolean;
+  proactiveEnabled?: boolean;
+  pulsesCount?: number;
   proactiveStatus?: ProactiveStatus | null;
   activePlaybook?: string | null;
   qaHistory?: QaEntry[];
@@ -97,10 +100,6 @@ interface HubSidebarProps {
     worktreePath?: string | null,
   ) => void;
   onReleaseLease?: (leaseId: string) => Promise<unknown> | void;
-  onResolveApproval?: (
-    approvalId: string,
-    decision: ApprovalDecision,
-  ) => Promise<unknown> | void;
   onApproveTidyPlan?: (
     planId: string,
     approved: boolean,
@@ -365,7 +364,10 @@ export function HubSidebar({
   workerPool = { enabled: true, workers: [], jobs: [] },
   activeTab: controlledTab,
   leases = [],
-  pendingApprovals = [],
+  gatekeeperEnabled = false,
+  hooksEnabled = false,
+  proactiveEnabled = false,
+  pulsesCount = 0,
   proactiveStatus = null,
   activePlaybook = null,
   qaHistory = [],
@@ -388,7 +390,6 @@ export function HubSidebar({
   onRerunVerify = hubActions.rerunWorkerVerify,
   onViewDiff = hubActions.viewWorkerDiff,
   onReleaseLease = hubActions.releaseLease,
-  onResolveApproval = hubActions.resolveApproval,
   onApproveTidyPlan = hubActions.approveTidyPlan,
   onMuteProactiveTrigger = hubActions.muteProactiveTrigger,
   onDispatchWorker = hubActions.dispatchStandbyWorker,
@@ -412,9 +413,18 @@ export function HubSidebar({
   const [seenBoardId, setSeenBoardId] = useState<number>(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [releasingLeaseId, setReleasingLeaseId] = useState<string | null>(null);
+  const [trajectoryOpenOverride, setTrajectoryOpenOverride] = useState<
+    boolean | null
+  >(null);
   const resizingRef = useRef<{ startX: number; startWidth: number } | null>(
     null,
   );
+
+  const hasPulseEvents = trajectory.length > 0 || pulsesCount > 0;
+  const trajectoryCollapsed =
+    trajectoryOpenOverride !== null
+      ? !trajectoryOpenOverride
+      : !hooksEnabled && !hasPulseEvents;
 
   useEffect(() => {
     const intervalMs = leases.length > 0 ? 1_000 : 15_000;
@@ -633,8 +643,8 @@ export function HubSidebar({
           onOpenStream={onOpenStream}
           agents={agents}
           workers={workerPool.workers}
-          pendingApprovals={pendingApprovals}
           proactiveStatus={proactiveStatus}
+          proactiveEnabled={proactiveEnabled}
           activeFilePath={activeFilePath}
           onPostBoard={onPostBoard}
           onOpenRelatedPath={handleOpenRelatedPath}
@@ -642,7 +652,6 @@ export function HubSidebar({
           onRetryWithWorker={onRetryWithWorker}
           onRerunVerify={onRerunVerify}
           onViewDiff={onViewDiff}
-          onResolveApproval={onResolveApproval}
           onApproveTidyPlan={onApproveTidyPlan}
           onMuteProactiveTrigger={onMuteProactiveTrigger}
           onDispatchWorker={onDispatchWorker}
@@ -995,8 +1004,8 @@ export function HubSidebar({
             )}
           </div>
 
-          {/* 3) Active Leases Mini Section (shown when leases exist) */}
-          {leases.length > 0 && (
+          {/* 3) Active Leases Mini Section (shown when gatekeeper enabled and leases exist) */}
+          {gatekeeperEnabled && leases.length > 0 && (
             <div className="max-h-[22%] space-y-1 overflow-y-auto border-b border-[var(--pb-border)] p-2">
               <div className="flex items-center justify-between px-1.5 pb-0.5">
                 <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)]">
@@ -1062,17 +1071,6 @@ export function HubSidebar({
                             {leaseModeLabel(lease.mode, t)}
                           </span>
                         </span>
-
-                        {lease.constrained && (
-                          <span
-                            className="shrink-0 rounded border border-[var(--pb-warning)]/30 bg-[var(--pb-warning-soft)] px-1 py-0.2 font-mono text-[9.5px] font-medium text-[var(--pb-warning)]"
-                            title={lease.reason ?? undefined}
-                          >
-                            {lease.max_diff_lines
-                              ? `max ${lease.max_diff_lines}L`
-                              : "constrained"}
-                          </span>
-                        )}
                       </div>
                     </div>
                   );
@@ -1084,13 +1082,28 @@ export function HubSidebar({
           {/* Lower Section: Agent Activity (Trajectory) when agent selected, else Recent History */}
           {selectedAgent ? (
             <div className="flex min-h-0 flex-1 flex-col">
-              <div className="flex items-center justify-between px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)]">
-                <span className="truncate">{t("hub.trajectory")}</span>
+              <button
+                type="button"
+                aria-expanded={!trajectoryCollapsed}
+                onClick={() =>
+                  setTrajectoryOpenOverride(trajectoryCollapsed)
+                }
+                className="flex w-full items-center justify-between px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)] transition-colors hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  {trajectoryCollapsed ? (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--pb-text-faint)]" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--pb-text-faint)]" />
+                  )}
+                  <span className="truncate">{t("hub.trajectory")}</span>
+                </span>
                 <span className="shrink-0 font-mono text-[10.5px] font-normal tabular-nums text-[var(--pb-text-faint)]">
                   {selectedAgentTrajectory.length}
                 </span>
-              </div>
+              </button>
 
+              {!trajectoryCollapsed && (
               <div className="flex-1 overflow-y-auto px-2 pb-3">
                 {selectedAgentTrajectory.length === 0 ? (
                   <p className="px-2 py-2 text-xs text-[var(--pb-text-faint)]">
@@ -1175,6 +1188,7 @@ export function HubSidebar({
                   </ul>
                 )}
               </div>
+              )}
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">

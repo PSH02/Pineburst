@@ -488,6 +488,7 @@ export interface TidyRulesConfig {
   max_moves_per_plan: number;
   require_worktree: boolean;
   require_verify_pass: boolean;
+  require_approval?: boolean;
 }
 
 export interface LibrarianConfig {
@@ -528,7 +529,6 @@ export interface ForbiddenImportRule {
 export interface ArchitectureGuardConfig {
   enabled: boolean;
   ratchet_diff_only: boolean;
-  reconsider_max_diff_lines: number;
   canonical: CanonicalRule[];
   do_not_mimic: DoNotMimicRule[];
   frozen_paths: string[];
@@ -545,7 +545,6 @@ export interface GatekeeperConfig {
   default_lease_ttl_sec: number;
   soft_lock_warning: boolean;
   protected_paths: string[];
-  require_approval_for: string[];
   resource_limits: Record<string, ResourceLimitConfig>;
 }
 
@@ -890,16 +889,9 @@ export interface ResourceLease {
   acquired_at: string;
   expires_at: string;
   reason?: string | null;
-  constrained: boolean;
-  max_diff_lines?: number | null;
 }
 
-export type ClaimStatus =
-  | "granted"
-  | "granted_with_constraints"
-  | "reconsider"
-  | "denied"
-  | "pending_approval";
+export type ClaimStatus = "granted" | "denied";
 
 export interface ClaimRequest {
   agent_id?: string | null;
@@ -907,7 +899,6 @@ export interface ClaimRequest {
   mode: LeaseMode;
   ttl_sec?: number | null;
   reason?: string | null;
-  justification?: string | null;
 }
 
 export interface ClaimResponse {
@@ -916,22 +907,7 @@ export interface ClaimResponse {
   held_by?: string | null;
   expires_in_sec?: number | null;
   reason?: string | null;
-  prefer_instead?: string | null;
-  reconsider_prompts: string[];
-  approval_id?: string | null;
 }
-
-export interface PendingApproval {
-  approval_id: string;
-  agent_id: string;
-  action_kind: string;
-  resource: string;
-  reason?: string | null;
-  created_at: string;
-  status: string;
-}
-
-export type ApprovalDecision = "approve" | "approve_once" | "deny";
 
 export type ProactiveTriggerId =
   | "thrashing"
@@ -1007,7 +983,6 @@ export interface HubStateSnapshot {
   worker_pool?: WorkerPoolSnapshot;
   qa_history?: QaEntry[];
   leases?: ResourceLease[];
-  pending_approvals?: PendingApproval[];
   proactive_status?: ProactiveStatus | null;
   active_playbook?: string | null;
   project_registry?: ProjectRegistrySnapshot;
@@ -1059,7 +1034,6 @@ export type HubEvent =
   | { type: "ask_deleted"; payload: { id: string } }
   | { type: "workspace_changed"; payload: { workspace_root: string } }
   | { type: "leases_updated"; payload: ResourceLease[] }
-  | { type: "approvals_updated"; payload: PendingApproval[] }
   | { type: "proactive_status_updated"; payload: ProactiveStatus }
   | { type: "catalog_updated"; payload: CatalogSnapshot }
   | { type: "project_registry_updated"; payload: ProjectRegistrySnapshot };
@@ -1083,4 +1057,41 @@ export interface UpdateStatusPayload {
   downloaded_bytes: number;
   total_bytes?: number | null;
   error?: string | null;
+}
+
+export interface DetectedCliAgent {
+  id: string;
+  display_name: string;
+  command: string;
+  path: string;
+}
+
+export interface DetectedLocalServer {
+  id: string;
+  display_name: string;
+  endpoint: string;
+  models: string[];
+}
+
+export interface SuggestedVerifyCmd {
+  command: string;
+  reason: string;
+}
+
+export interface CliInstallStatus {
+  installed: boolean;
+  symlink_path: string;
+  target_path: string | null;
+  in_path: boolean;
+  shell_hint: string | null;
+}
+
+export interface EnvironmentDetectResult {
+  workspace_root: string;
+  is_standby_workspace: boolean;
+  has_config_file: boolean;
+  cli_agents: DetectedCliAgent[];
+  local_servers: DetectedLocalServer[];
+  suggested_verify_cmd: SuggestedVerifyCmd | null;
+  cli_status: CliInstallStatus;
 }

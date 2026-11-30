@@ -94,7 +94,7 @@
     "worktreeBadge": "ワークツリー"
   },
   "code": {
-    "title": "Code View",
+    "title": "Code / Diff View",
     "readOnly": "読み取り専用",
     "noFileOpen": "ファイルが開かれていません",
     "selectAgentOrFile": "エージェントがファイルを開くのを待つか、Hub 履歴から選択してください。",
@@ -108,7 +108,7 @@
     "inlineNotes": "インラインノート"
   },
   "branch": {
-    "title": "Branch",
+    "title": "Graph",
     "includeDocs": "ドキュメントを含む",
     "depth": "深さ {{depth}}",
     "timelineReplay": "タイムライン再生",
@@ -116,7 +116,7 @@
     "pause": "一時停止",
     "stepCount": "{{current}} / {{total}}",
     "noGraph": "アクティブなシンボルグラフがありません",
-    "noGraphHint": "エージェントにシンボル解析を依頼するか pine_branch を呼び出してください。",
+    "noGraphHint": "エージェントにシンボル解析を依頼するか pine_graph を呼び出してください。",
     "callers": "呼び出し元",
     "callees": "呼び出し先",
     "copyNodeContext": "ノードコンテキストをコピー",
@@ -219,7 +219,53 @@
     "agentInstallPromptLabel": "自然言語プロンプト",
     "agentInstallPrompt": "./scripts/install.sh --agent auto で Pineburst をインストールし、pine doctor でオンデマンドスキルを確認してください。",
     "agentInstallCliLabel": "ワンコマンド CLI セットアップ",
-    "agentInstallVerifyLabel": "検証とアンインストール"
+    "agentInstallVerifyLabel": "検証とアンインストール",
+    "presetsTab": "プリセット",
+    "advancedModulesTab": "Advanced Modules (Opt-in)",
+    "hooksMcpTab": "Hooks & MCP",
+    "advancedModulesHint": "並列ワークツリー、Diff、検証ゲートなどのコア機能は常に有効です。以下のオプションモジュールを切り替えて .pineburst.json に保存できます。",
+    "moduleLibrarianTitle": "Project Librarian & Research",
+    "moduleLibrarianDesc": "ドキュメント索引、ブリーフィング生成、リサーチ期限管理、整理プラン。",
+    "moduleArchGuardTitle": "Architecture Guard",
+    "moduleArchGuardDesc": "正規パス、模倣禁止パターン、凍結ファイル、インポート制約の検証。",
+    "moduleGatekeeperTitle": "Resource Gatekeeper (Leases & Semaphores)",
+    "moduleGatekeeperDesc": "共有リソースのリース制御、同時実行数制限、保護パスのソフトロック。",
+    "moduleProactiveTitle": "Proactive Companion",
+    "moduleProactiveDesc": "連続失敗の検知、マイルストーン後の確認、おかえりブリーフィングの自動提案。",
+    "moduleOrchestrationTitle": "Orchestration Skill Layer",
+    "moduleOrchestrationDesc": "カスタムプレイブック、エスカレーション方針、指示ヒントの自動注入。",
+    "moduleHooksTitle": "Realtime Pulse Hooks & Branch Graph",
+    "moduleHooksDesc": "リアルタイムの Pulse カーソル追跡、アクティビティ軌跡、Branch シンボルグラフ。",
+    "cliSectionTitle": "Pineburst CLI ('pine')",
+    "cliInstalledInPath": "インストール済み · $PATH 設定済み",
+    "cliNotInPath": "インストール済み · $PATH 未設定",
+    "cliNotInstalled": "未インストール",
+    "installCliButton": "Install 'pine' CLI",
+    "cliShellHintLabel": "任意のターミナルから `pine` を実行するには、シェルに以下を追加してください:"
+  },
+  "onboarding": {
+    "standbyTitle": "Git リポジトリを開く",
+    "standbySubtitle": "Pineburst はスタンバイ中です。ローカルの Git リポジトリを開いて並列ワークツリーと検証を開始してください。",
+    "dropZoneTitle": "リポジトリフォルダをここにドロップ",
+    "dropZoneHint": "または下のボタンからローカルパスを入力してください",
+    "openGitRepo": "Open Git Repository",
+    "openAction": "開く",
+    "recentRepos": "最近のリポジトリ",
+    "title": "Zero-Config ワークスペース設定",
+    "subtitle": "検出された CLI エージェント、ローカル LLM サーバー、既定の Verification Gate をワンクリックで有効化します。",
+    "detectedTitle": "検出されたローカル環境",
+    "scanning": "PATH とローカル LLM サーバーをスキャン中...",
+    "suggestedVerifyLabel": "既定の Verification Gate",
+    "nothingDetected": "対応する CLI エージェントやローカルサーバーが見つかりませんでした。手動でワーカーを追加してください。",
+    "enableSelected": "Enable Selected (1-Click)",
+    "defaultVerifyPresetName": "Verification Gate",
+    "defaultVerifyPresetDesc": "オンボーディング時に生成された既定の検証レバー"
+  },
+  "workerModal": {
+    "autoFallbackLabel": "Auto-Fallback ワーカー（クォータ・レート制限超過時）",
+    "tierAndVerification": "ティアと検証",
+    "verificationGateBadge": "Verification Gate",
+    "blastRadiusHint": "Blast Radius Guard の警告しきい値（最大 Diff 行数）。"
   },
   "empty": {
     "welcomeTitle": "Pineburst は待機中です",
@@ -229,18 +275,11 @@
   "gatekeeper": {
     "title": "リソースゲートキーパー",
     "activeLeases": "アクティブなリース",
-    "pendingApprovals": "承認待ち",
     "releaseLease": "解放",
-    "approve": "承認",
-    "approveOnce": "今回のみ承認",
-    "deny": "拒否",
-    "reconsiderNotice": "再検討の案内: {{reason}}",
-    "protectedPath": "保護対象パス",
     "leaseModeRead": "読み取り",
     "leaseModeWrite": "書き込み",
     "leaseModeExclusive": "排他",
-    "noLeases": "アクティブなリースはありません",
-    "noApprovals": "承認待ちのリクエストはありません"
+    "noLeases": "アクティブなリースはありません"
   },
   "proactive": {
     "title": "プロアクティブ・コンパニオン",

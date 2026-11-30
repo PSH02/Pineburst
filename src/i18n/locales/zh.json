@@ -94,7 +94,7 @@
     "worktreeBadge": "工作树"
   },
   "code": {
-    "title": "Code View",
+    "title": "Code / Diff View",
     "readOnly": "只读",
     "noFileOpen": "尚未打开文件",
     "selectAgentOrFile": "等待智能体打开文件，或从 Hub 历史记录中选择。",
@@ -108,7 +108,7 @@
     "inlineNotes": "行内注释"
   },
   "branch": {
-    "title": "Branch",
+    "title": "Graph",
     "includeDocs": "包含文档",
     "depth": "深度 {{depth}}",
     "timelineReplay": "时间线回放",
@@ -116,7 +116,7 @@
     "pause": "暂停",
     "stepCount": "{{current}} / {{total}}",
     "noGraph": "暂无活跃的符号图谱",
-    "noGraphHint": "请让智能体检查符号或调用 pine_branch。",
+    "noGraphHint": "请让智能体检查符号或调用 pine_graph。",
     "callers": "调用方",
     "callees": "被调用方",
     "copyNodeContext": "复制节点上下文",
@@ -219,7 +219,53 @@
     "agentInstallPromptLabel": "自然语言提示词",
     "agentInstallPrompt": "使用 ./scripts/install.sh --agent auto 安装 Pineburst，再用 pine doctor 验证按需技能。",
     "agentInstallCliLabel": "一键 CLI 安装",
-    "agentInstallVerifyLabel": "验证与卸载"
+    "agentInstallVerifyLabel": "验证与卸载",
+    "presetsTab": "预设",
+    "advancedModulesTab": "Advanced Modules (Opt-in)",
+    "hooksMcpTab": "Hooks & MCP",
+    "advancedModulesHint": "并行工作树、Diff 与验证门禁等核心功能始终开启。可在下方按需启用或关闭可选增强模块（保存至 .pineburst.json）。",
+    "moduleLibrarianTitle": "Project Librarian & Research",
+    "moduleLibrarianDesc": "文档目录索引、任务简报打包、过期调研追踪与整理计划。",
+    "moduleArchGuardTitle": "Architecture Guard",
+    "moduleArchGuardDesc": "校验规范路径、禁止模仿模式、冻结文件与禁止导入边界。",
+    "moduleGatekeeperTitle": "Resource Gatekeeper (Leases & Semaphores)",
+    "moduleGatekeeperDesc": "共享资源租约、并发信号量控制与受保护路径软锁定。",
+    "moduleProactiveTitle": "Proactive Companion",
+    "moduleProactiveDesc": "连续失败检测、里程碑后审查与欢迎回来提示。",
+    "moduleOrchestrationTitle": "Orchestration Skill Layer",
+    "moduleOrchestrationDesc": "向工作节点简报注入自定义战术手册、升级策略与编排提示。",
+    "moduleHooksTitle": "Realtime Pulse Hooks & Branch Graph",
+    "moduleHooksDesc": "实时读写 Pulse 光标流、活动轨迹与 Branch 符号图谱。",
+    "cliSectionTitle": "Pineburst CLI ('pine')",
+    "cliInstalledInPath": "已安装 · 已加入 $PATH",
+    "cliNotInPath": "已安装 · 未加入 $PATH",
+    "cliNotInstalled": "未安装",
+    "installCliButton": "Install 'pine' CLI",
+    "cliShellHintLabel": "将以下路径加入 Shell 配置后即可在任意终端运行 `pine`："
+  },
+  "onboarding": {
+    "standbyTitle": "打开 Git 仓库",
+    "standbySubtitle": "Pineburst 当前处于待命目录。请打开本地 Git 仓库以启用并行工作树隔离与自动验证。",
+    "dropZoneTitle": "将仓库文件夹拖拽到此处",
+    "dropZoneHint": "或点击下方按钮输入本地仓库路径",
+    "openGitRepo": "Open Git Repository",
+    "openAction": "打开",
+    "recentRepos": "最近的仓库",
+    "title": "零配置工作区初始化",
+    "subtitle": "一键启用检测到的 CLI 智能体、本地 LLM 服务与默认 Verification Gate。",
+    "detectedTitle": "检测到的本地环境",
+    "scanning": "正在扫描 PATH 与本地 LLM 服务...",
+    "suggestedVerifyLabel": "默认 Verification Gate",
+    "nothingDetected": "未自动检测到支持的 CLI 智能体或本地服务，请在下方手动添加 Worker。",
+    "enableSelected": "Enable Selected (1-Click)",
+    "defaultVerifyPresetName": "Verification Gate",
+    "defaultVerifyPresetDesc": "工作区引导时生成的默认验证杠杆"
+  },
+  "workerModal": {
+    "autoFallbackLabel": "Auto-Fallback Worker（配额/限流耗尽时自动切换）",
+    "tierAndVerification": "层级与验证",
+    "verificationGateBadge": "Verification Gate",
+    "blastRadiusHint": "Blast Radius Guard 警告阈值（最大 Diff 行数）。"
   },
   "empty": {
     "welcomeTitle": "Pineburst 已就绪",
@@ -229,18 +275,11 @@
   "gatekeeper": {
     "title": "资源门卫",
     "activeLeases": "活跃租约",
-    "pendingApprovals": "待审批",
     "releaseLease": "释放",
-    "approve": "批准",
-    "approveOnce": "仅批准一次",
-    "deny": "拒绝",
-    "reconsiderNotice": "建议复核：{{reason}}",
-    "protectedPath": "受保护路径",
     "leaseModeRead": "只读",
     "leaseModeWrite": "写入",
     "leaseModeExclusive": "独占",
-    "noLeases": "暂无活跃的资源租约",
-    "noApprovals": "暂无待审批请求"
+    "noLeases": "暂无活跃的资源租约"
   },
   "proactive": {
     "title": "主动提示助手",
