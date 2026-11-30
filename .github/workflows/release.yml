@@ -71,16 +71,14 @@ jobs:
           args: ${{ matrix.args }}
 
   # Automated Homebrew Cask update for PSH02/homebrew-tap.
-  # Note: GitHub Actions does not allow referencing `secrets` in job-level `if:`,
-  # so the token guard is placed at the step level below so releases succeed
-  # before HOMEBREW_TAP_TOKEN is configured.
+  # Guarded inside `run:` via env.TAP_TOKEN so releases succeed before
+  # HOMEBREW_TAP_TOKEN is configured (GitHub Actions disallows `secrets` in `if:`).
   update-homebrew-cask:
     needs: publish-tauri
     runs-on: ubuntu-latest
 
     steps:
       - name: Update Homebrew Cask in PSH02/homebrew-tap
-        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -88,6 +86,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if [[ -z "${TAP_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew Cask update."
+            exit 0
+          fi
           VERSION="${TAG_NAME#v}"
 
           # Download release asset checksums for macOS DMGs (arm64 / x86_64)
