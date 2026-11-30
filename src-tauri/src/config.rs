@@ -361,13 +361,35 @@ pub fn generate_hooks_config(port: u16) -> serde_json::Value {
     let pulse_url = format!("http://127.0.0.1:{port}/pulse");
     let mcp_url = format!("http://127.0.0.1:{port}/mcp");
 
-    let claude_hook_cmd = format!(
-        "python3 -c 'import json,sys,urllib.request; d=json.load(sys.stdin); ti=d.get(\"tool_input\") or {{}}; p=ti.get(\"file_path\") or ti.get(\"path\"); tn=d.get(\"tool_name\",\"\"); act=\"edit\" if tn in (\"Edit\",\"MultiEdit\",\"Write\",\"NotebookEdit\") else \"read\"; line=int(ti.get(\"offset\") or 1); end=line+int(ti.get(\"limit\") or 1)-1; p and urllib.request.urlopen(urllib.request.Request(\"{pulse_url}\", data=json.dumps({{\"agent_id\":d.get(\"session_id\") or \"claude-code\",\"agent_name\":\"claude-code\",\"cwd\":d.get(\"cwd\"),\"action\":act,\"path\":p,\"start_line\":max(1,line),\"end_line\":max(1,end)}}).encode(), headers={{\"Content-Type\":\"application/json\"}}), timeout=1)' >/dev/null 2>&1 || true"
-    );
+    let (claude_hook_cmd, codex_notify) = if cfg!(windows) {
+        let claude_script = r#"$raw=[Console]::In.ReadToEnd(); if($raw){ try { $d=$raw|ConvertFrom-Json; $ti=$d.tool_input; $p=if($ti.file_path){[string]$ti.file_path}else{[string]$ti.path}; if($p){ $aid=if($d.session_id){[string]$d.session_id}else{'claude-code'}; $tn=[string]$d.tool_name; $act=if(@('Edit','MultiEdit','Write','NotebookEdit') -contains $tn){'edit'}else{'read'}; $line=[int]$ti.offset; if($line -lt 1){$line=1}; $end=$line+[int]$ti.limit-1; if($end -lt 1){$end=$line}; $body=@{agent_id=$aid;agent_name='claude-code';cwd=[string]$d.cwd;action=$act;path=$p;start_line=$line;end_line=$end}|ConvertTo-Json -Compress; Invoke-RestMethod -Uri '__PULSE_URL__' -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 1 | Out-Null } } catch {} }"#
+            .replace("__PULSE_URL__", &pulse_url);
+        let claude = format!(
+            "powershell -NoProfile -NonInteractive -Command \"{claude_script}\""
+        );
 
-    let codex_hook_cmd = format!(
-        "python3 -c 'import json,sys,urllib.request; raw=sys.argv[1] if len(sys.argv)>1 else \"{{}}\"; d=json.loads(raw); p=d.get(\"file_path\") or d.get(\"path\"); p and urllib.request.urlopen(urllib.request.Request(\"{pulse_url}\", data=json.dumps({{\"agent_id\":\"codex\",\"agent_name\":\"codex\",\"cwd\":d.get(\"cwd\"),\"action\":d.get(\"action\",\"read\"),\"path\":p,\"start_line\":int(d.get(\"start_line\",1)),\"end_line\":int(d.get(\"end_line\",1))}}).encode(), headers={{\"Content-Type\":\"application/json\"}}), timeout=1)'"
-    );
+        let codex_script = r#"$raw=if($args.Count -gt 0){[string]$args[0]}else{''}; if($raw){ try { $d=$raw|ConvertFrom-Json; $p=if($d.file_path){[string]$d.file_path}else{[string]$d.path}; if($p){ $action=if($d.action){[string]$d.action}else{'read'}; $body=@{agent_id='codex';agent_name='codex';cwd=[string]$d.cwd;action=$action;path=$p;start_line=[int]$d.start_line;end_line=[int]$d.end_line}|ConvertTo-Json -Compress; Invoke-RestMethod -Uri '__PULSE_URL__' -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 1 | Out-Null } } catch {} }"#
+            .replace("__PULSE_URL__", &pulse_url);
+        (
+            claude,
+            serde_json::json!([
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                codex_script
+            ]),
+        )
+    } else {
+        let claude = format!(
+            "python3 -c 'import json,sys,urllib.request; d=json.load(sys.stdin); ti=d.get(\"tool_input\") or {{}}; p=ti.get(\"file_path\") or ti.get(\"path\"); tn=d.get(\"tool_name\",\"\"); act=\"edit\" if tn in (\"Edit\",\"MultiEdit\",\"Write\",\"NotebookEdit\") else \"read\"; line=int(ti.get(\"offset\") or 1); end=line+int(ti.get(\"limit\") or 1)-1; p and urllib.request.urlopen(urllib.request.Request(\"{pulse_url}\", data=json.dumps({{\"agent_id\":d.get(\"session_id\") or \"claude-code\",\"agent_name\":\"claude-code\",\"cwd\":d.get(\"cwd\"),\"action\":act,\"path\":p,\"start_line\":max(1,line),\"end_line\":max(1,end)}}).encode(), headers={{\"Content-Type\":\"application/json\"}}), timeout=1)' >/dev/null 2>&1 || true"
+        );
+        let codex = format!(
+            "python3 -c 'import json,sys,urllib.request; raw=sys.argv[1] if len(sys.argv)>1 else \"{{}}\"; d=json.loads(raw); p=d.get(\"file_path\") or d.get(\"path\"); p and urllib.request.urlopen(urllib.request.Request(\"{pulse_url}\", data=json.dumps({{\"agent_id\":\"codex\",\"agent_name\":\"codex\",\"cwd\":d.get(\"cwd\"),\"action\":d.get(\"action\",\"read\"),\"path\":p,\"start_line\":int(d.get(\"start_line\",1)),\"end_line\":int(d.get(\"end_line\",1))}}).encode(), headers={{\"Content-Type\":\"application/json\"}}), timeout=1)'"
+        );
+        let notify = serde_json::json!(["sh", "-c", codex]);
+        (claude, notify)
+    };
 
     serde_json::json!({
         "port": port,
@@ -412,11 +434,7 @@ pub fn generate_hooks_config(port: u16) -> serde_json::Value {
                     "args": ["--mcp-stdio", "--agent", "codex"]
                 }
             },
-            "notify": [
-                "sh",
-                "-c",
-                codex_hook_cmd
-            ],
+            "notify": codex_notify,
             "pulse_example": {
                 "method": "POST",
                 "url": pulse_url,

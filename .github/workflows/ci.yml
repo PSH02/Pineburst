@@ -35,6 +35,21 @@ jobs:
       - name: Build
         run: pnpm build
 
+  rust-windows:
+    name: Rust Check (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Cargo check
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+
   rust:
     name: Rust Check & Tests
     runs-on: macos-latest

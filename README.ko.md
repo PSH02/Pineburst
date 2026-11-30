@@ -52,11 +52,15 @@ brew install --cask pineburst
 > xattr -cr /Applications/Pineburst.app
 > ```
 
+### Windows
+
+[GitHub Releases](https://github.com/PSH02/Pineburst/releases)에서 최신 `.msi` 또는 `-setup.exe`를 내려받아 설치합니다. 아직 코드 서명이 없어 SmartScreen 경고가 뜰 수 있으니 **추가 정보 → 실행**을 선택하세요. 설치 후 **Settings → Install 'pine' CLI**를 누르면 `pine.exe`가 `%USERPROFILE%\.local\bin`으로 복사되고 사용자 PATH에 등록됩니다.
+
 ### 2. `pine` CLI 활성화 및 에이전트 연결
 
 데스크톱 앱 번들 안에 CLI가 내장되어 있으므로 Rust나 Node.js 툴체인 없이 바로 `pine` CLI를 사용할 수 있습니다:
 
-1. **Pineburst**를 열고 상단 헤더 또는 설정에서 **`Install 'pine' CLI`**를 클릭해 `~/.local/bin/pine` -> `/Applications/Pineburst.app/Contents/MacOS/pine` 심볼릭 링크를 생성합니다.
+1. **Pineburst**를 열고 상단 헤더 또는 설정에서 **`Install 'pine' CLI`**를 클릭합니다. macOS에서는 `~/.local/bin/pine` -> `/Applications/Pineburst.app/Contents/MacOS/pine` 심볼릭 링크를 만들고, Windows에서는 `pine.exe`를 `%USERPROFILE%\.local\bin`에 복사한 뒤 사용자 PATH에 등록합니다.
 2. 아무 Git 저장소나 열면 Pineburst가 로컬 CLI 에이전트(`claude`, `codex`, `opencode`, `cursor`, `aider`), 로컬 LLM 서버(`Ollama`, `LM Studio`), 기본 테스트 명령(`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`)을 자동 탐지해 원클릭 `.pineburst.json` 구성을 제안합니다.
 3. 터미널에서 코딩 에이전트를 연결합니다:
 
@@ -77,10 +81,15 @@ pine doctor
 ```bash
 git clone https://github.com/PSH02/Pineburst.git
 cd Pineburst
+
+# macOS / Linux
 ./scripts/install.sh
+
+# Windows (PowerShell)
+.\scripts\install.ps1
 ```
 
-`./scripts/install.sh`는 프론트엔드 빌드(`pnpm build`), Tauri macOS 번들(`Pineburst.app`) 또는 Linux 바이너리(`pine`) 빌드, `~/.local/bin/pine` 링크, `pine setup`, `pine doctor` 검증을 한 번에 수행합니다.
+`./scripts/install.sh`는 프론트엔드 빌드(`pnpm build`), Tauri macOS 번들(`Pineburst.app`) 또는 Linux 바이너리(`pine`) 빌드, `~/.local/bin/pine` 링크, `pine setup`, `pine doctor` 검증을 한 번에 수행합니다. Windows에서는 `.\scripts\install.ps1`이 릴리스 바이너리를 빌드해 `%USERPROFILE%\.local\bin`에 복사하고 사용자 PATH를 갱신한 뒤 같은 setup/doctor 단계를 실행합니다.
 
 주요 옵션:
 - `--agent <auto|all|claude-code|codex|cursor|opencode|antigravity>` (기본값: `auto`)

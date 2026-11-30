@@ -50,11 +50,15 @@ brew install --cask pineburst
 > xattr -cr /Applications/Pineburst.app
 > ```
 
+### Windows
+
+Download the latest `.msi` or `-setup.exe` from [GitHub Releases](https://github.com/PSH02/Pineburst/releases). Windows SmartScreen may warn because the installer is not code-signed yet; choose **More info → Run anyway**. After installation, open **Settings → Install 'pine' CLI** to copy `pine.exe` to `%USERPROFILE%\.local\bin` and add that folder to your user PATH.
+
 ### 2. Enable `pine` CLI & Configure Your Agent
 
 No Rust or Node.js toolchain is needed to use the `pine` CLI from the desktop app bundle:
 
-1. Open **Pineburst** and click **`Install 'pine' CLI`** in Settings to symlink `~/.local/bin/pine` -> `/Applications/Pineburst.app/Contents/MacOS/pine`.
+1. Open **Pineburst** and click **`Install 'pine' CLI`** in Settings. On macOS this symlinks `~/.local/bin/pine` to `/Applications/Pineburst.app/Contents/MacOS/pine`; on Windows it copies `pine.exe` into `%USERPROFILE%\.local\bin` and registers that folder on your user PATH.
 2. Open any Git repository — Pineburst automatically probes local CLI agents (`claude`, `codex`, `opencode`, `cursor`, `aider`), local LLM servers (`Ollama`, `LM Studio`), and test commands (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`) for 1-click `.pineburst.json` onboarding.
 3. Configure your coding agent from your terminal:
 
@@ -75,10 +79,15 @@ pine doctor
 ```bash
 git clone https://github.com/PSH02/Pineburst.git
 cd Pineburst
+
+# macOS / Linux
 ./scripts/install.sh
+
+# Windows (PowerShell)
+.\scripts\install.ps1
 ```
 
-`./scripts/install.sh` builds the frontend (`pnpm build`), builds the Tauri macOS bundle (`Pineburst.app`) or Linux binary (`pine`), symlinks `~/.local/bin/pine`, runs `pine setup`, and checks health with `pine doctor`.
+`./scripts/install.sh` builds the frontend (`pnpm build`), builds the Tauri macOS bundle (`Pineburst.app`) or Linux binary (`pine`), symlinks `~/.local/bin/pine`, runs `pine setup`, and checks health with `pine doctor`. On Windows, `.\scripts\install.ps1` builds the release binary, copies `pine.exe` into `%USERPROFILE%\.local\bin`, updates the user PATH, and runs the same setup and doctor steps.
 
 Common installer flags:
 - `--agent <auto|all|claude-code|codex|cursor|opencode|antigravity>` (default: `auto`)

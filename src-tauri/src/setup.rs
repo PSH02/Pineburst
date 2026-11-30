@@ -2104,7 +2104,13 @@ pub fn cli_install_status_for(
     let symlink_path = cli_symlink_path(home);
     let bin_dir = home.join(".local").join("bin");
     let in_path = is_dir_in_path(&bin_dir, path_var);
-    let shell_hint = (!in_path).then(|| "export PATH=\"$HOME/.local/bin:$PATH\"".to_string());
+    let shell_hint = (!in_path).then(|| {
+        if cfg!(windows) {
+            "$env:Path = \"$env:USERPROFILE\\.local\\bin;$env:Path\"".to_string()
+        } else {
+            "export PATH=\"$HOME/.local/bin:$PATH\"".to_string()
+        }
+    });
 
     let (installed, target_path) = match std::fs::symlink_metadata(&symlink_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -2152,7 +2158,7 @@ pub fn install_cli_symlink_for(
                     symlink_path.display()
                 )
             })?;
-        } else {
+        } else if !cfg!(windows) {
             return Err(format!(
                 "{} already exists and is not a symlink",
                 symlink_path.display()
@@ -2170,15 +2176,100 @@ pub fn install_cli_symlink_for(
     })?;
 
     #[cfg(windows)]
-    std::os::windows::fs::symlink_file(target_exe, &symlink_path).map_err(|e| {
-        format!(
-            "failed to create symlink {} -> {}: {e}",
-            symlink_path.display(),
-            target_exe.display()
-        )
-    })?;
+    {
+        // Symlinks need Developer Mode or elevation on Windows. Copy the binary instead.
+        let same_file = std::fs::canonicalize(target_exe)
+            .ok()
+            .zip(std::fs::canonicalize(&symlink_path).ok())
+            .is_some_and(|(target, installed)| target == installed);
+        if !same_file {
+            std::fs::copy(target_exe, &symlink_path).map_err(|e| {
+                format!(
+                    "failed to copy {} -> {}: {e}",
+                    target_exe.display(),
+                    symlink_path.display()
+                )
+            })?;
+        }
+    }
 
     Ok(cli_install_status_for(home, path_var))
+}
+
+#[cfg(windows)]
+fn add_windows_user_path(dir: &Path) -> Result<(), String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ};
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let env = hkcu
+        .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
+        .map_err(|e| format!("failed to open HKCU\\Environment: {e}"))?;
+
+    let (current, value_type) = match env.get_raw_value("Path") {
+        Ok(value) => {
+            let units: Vec<u16> = value
+                .bytes
+                .chunks_exact(2)
+                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .collect();
+            let text = String::from_utf16_lossy(&units)
+                .trim_end_matches('\0')
+                .to_string();
+            (text, value.vtype)
+        }
+        Err(_) => (String::new(), REG_EXPAND_SZ),
+    };
+
+    if !std::env::split_paths(&current).any(|entry| entry == dir) {
+        let dir_text = dir.to_string_lossy().to_string();
+        let new_path = if current.trim().is_empty() {
+            dir_text
+        } else {
+            format!("{};{}", current.trim_end_matches(';'), dir_text)
+        };
+        let mut bytes: Vec<u8> = new_path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        bytes.extend_from_slice(&[0, 0]);
+        env.set_raw_value(
+            "Path",
+            &winreg::RegValue {
+                bytes: bytes.into(),
+                vtype: value_type,
+            },
+        )
+        .map_err(|e| format!("failed to update the user PATH: {e}"))?;
+    }
+
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let mut parts: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    if !parts.iter().any(|entry| entry == dir) {
+        parts.insert(0, dir.to_path_buf());
+        let joined = std::env::join_paths(parts)
+            .map_err(|e| format!("failed to update the process PATH: {e}"))?;
+        std::env::set_var("PATH", joined);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn broadcast_environment_change() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+
+    let parameter: Vec<u16> = "Environment\0".encode_utf16().collect();
+    // SAFETY: The pointer is valid for the duration of the call.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            parameter.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            5000,
+            std::ptr::null_mut(),
+        );
+    }
 }
 
 pub fn install_cli_symlink() -> Result<CliInstallStatus, String> {
@@ -2186,7 +2277,19 @@ pub fn install_cli_symlink() -> Result<CliInstallStatus, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed to locate current executable: {e}"))?;
     let path_var = std::env::var_os("PATH");
-    install_cli_symlink_for(&home, path_var.as_deref(), &exe)
+    install_cli_symlink_for(&home, path_var.as_deref(), &exe)?;
+
+    #[cfg(windows)]
+    {
+        let bin_dir = home.join(".local").join("bin");
+        add_windows_user_path(&bin_dir)?;
+        broadcast_environment_change();
+    }
+
+    Ok(cli_install_status_for(
+        &home,
+        std::env::var_os("PATH").as_deref(),
+    ))
 }
 
 pub async fn detect_environment_with(
@@ -2943,10 +3046,12 @@ approval_policy = "on-request"
         );
         assert!(!detected.cli_status.installed);
         assert!(!detected.cli_status.in_path);
-        assert_eq!(
-            detected.cli_status.shell_hint.as_deref(),
-            Some("export PATH=\"$HOME/.local/bin:$PATH\"")
-        );
+        let expected_hint = if cfg!(windows) {
+            "$env:Path = \"$env:USERPROFILE\\.local\\bin;$env:Path\""
+        } else {
+            "export PATH=\"$HOME/.local/bin:$PATH\""
+        };
+        assert_eq!(detected.cli_status.shell_hint.as_deref(), Some(expected_hint));
 
         // Standby detection + .pineburst.json presence
         let standby_dir = env.home.join(".pineburst").join("standby");
@@ -2964,12 +3069,17 @@ approval_policy = "on-request"
         assert!(standby_detect.has_config_file);
         assert!(standby_detect.local_servers.is_empty());
 
-        // Symlink installation + replacement + PATH check
+        // CLI installation + replacement + PATH check
         let installed = install_cli_symlink_for(&env.home, Some(&path_os), &fake_exe).unwrap();
         assert!(installed.installed);
+        let expected_installed = if cfg!(windows) {
+            env.home.join(".local").join("bin").join("pine.exe")
+        } else {
+            fake_exe.clone()
+        };
         assert_eq!(
             installed.target_path.as_deref(),
-            Some(fake_exe.to_string_lossy().as_ref())
+            Some(expected_installed.to_string_lossy().as_ref())
         );
         assert!(!installed.in_path);
         assert!(installed.shell_hint.is_some());
@@ -2979,9 +3089,14 @@ approval_policy = "on-request"
         let replaced =
             install_cli_symlink_for(&env.home, Some(&with_local_bin), &fake_exe_v2).unwrap();
         assert!(replaced.installed);
+        let expected_replaced = if cfg!(windows) {
+            env.home.join(".local").join("bin").join("pine.exe")
+        } else {
+            fake_exe_v2.clone()
+        };
         assert_eq!(
             replaced.target_path.as_deref(),
-            Some(fake_exe_v2.to_string_lossy().as_ref())
+            Some(expected_replaced.to_string_lossy().as_ref())
         );
         assert!(replaced.in_path);
         assert_eq!(replaced.shell_hint, None);

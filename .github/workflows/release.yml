@@ -17,13 +17,16 @@ jobs:
         include:
           - platform: macos-latest
             args: "--target aarch64-apple-darwin -c src-tauri/tauri.release.conf.json"
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
           - platform: macos-latest
             args: "--target x86_64-apple-darwin -c src-tauri/tauri.release.conf.json"
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          - platform: windows-latest
+            args: "--bundles msi,nsis -c src-tauri/tauri.release.conf.json"
+            rust_targets: "x86_64-pc-windows-msvc"
           # Phase 2 cross-platform matrix targets:
           # - platform: ubuntu-22.04
           #   args: "--bundles appimage,deb -c src-tauri/tauri.release.conf.json"
-          # - platform: windows-latest
-          #   args: "--bundles msi,nsis -c src-tauri/tauri.release.conf.json"
 
     runs-on: ${{ matrix.platform }}
 
@@ -41,7 +44,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.rust_targets }}
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -66,6 +69,9 @@ jobs:
             ```bash
             xattr -cr /Applications/Pineburst.app
             ```
+
+            ### Windows Note
+            Download the `.msi` or `-setup.exe` asset. Windows SmartScreen may warn because the installer is not code-signed yet; choose **More info → Run anyway**. After installation, open **Settings → Install 'pine' CLI** to add `pine.exe` to your user PATH.
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

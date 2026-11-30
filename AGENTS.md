@@ -11,6 +11,8 @@ When a user asks to install Pineburst, build `pine`, or register its MCP server 
 
 - **One-command build & setup** (installs `Pineburst.app` to `/Applications` + `pine` CLI symlink on macOS):
   - `./scripts/install.sh` (flags: `--agent <auto|all|claude-code|codex|cursor|opencode|antigravity>`, `--scope <user|project>`, `--no-hooks`, `--prefix <dir>`, `--app-dir <dir>`, `--debug`, `--skip-build`, `--skip-setup`, `--dry-run`)
+- **Windows source install**:
+  - `.\scripts\install.ps1` (supports `-Prefix <dir>`, `-Agent <name>`, `-Scope <user|project>`, `-Mode <skill-only|full>`, `-NoHooks`, `-Debug`, `-SkipBuild`, `-SkipSetup`, `-DryRun`)
 - **Configure MCP & Pulse hooks**:
   - `pine setup --agent auto --hooks` (supports `--scope user|project`, `--no-hooks`, `--port <47831>`, `--dry-run`, `--json`)
 - **Diagnose installation**:
