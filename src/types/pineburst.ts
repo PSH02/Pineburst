@@ -557,20 +557,150 @@ export interface GatekeeperConfig {
   resource_limits: Record<string, ResourceLimitConfig>;
 }
 
+export type ExecutionMode = "single" | "parallel_subtasks" | "race";
+
+export type EscalationPolicy = "retry_then_escalate" | "race_fallback" | "fail_fast";
+
 export interface PlaybookConfig {
+  mode?: ExecutionMode | null;
   preferred_impl_tier?: WorkerTier | null;
   preferred_review_worker?: string | null;
   require_doc_sync?: boolean | null;
   prefer_minimal_diff?: boolean | null;
+  force_worktree?: boolean | null;
+  run_adversarial?: boolean | null;
+  required_levers?: string[];
+  escalation_policy?: EscalationPolicy | null;
+  max_diff_lines?: number | null;
+  read_only?: boolean | null;
 }
 
 export interface OrchestrationConfig {
   enabled: boolean;
+  default_playbook?: string;
   auto_inject_hint_in_brief: boolean;
-  default_escalation_policy: string;
+  default_escalation_policy: EscalationPolicy;
+  max_parallel_tasks?: number;
   external_skill_path?: string | null;
   custom_rules: string[];
   playbooks: Record<string, PlaybookConfig>;
+}
+
+export type OrchestrationPhase =
+  | "orient"
+  | "plan"
+  | "execute"
+  | "verify"
+  | "escalating"
+  | "adversarial"
+  | "decision"
+  | "awaiting_approval"
+  | "ready_to_land"
+  | "failed"
+  | "cancelled";
+
+export type OrchestrationSubtaskStatus =
+  | "pending"
+  | "running"
+  | "verified"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface OrchestrationPhaseRecord {
+  phase: OrchestrationPhase;
+  entered_at: string;
+  note?: string | null;
+}
+
+export interface OrchestrationAttempt {
+  worker_id: string;
+  tier: WorkerTier;
+  job_id?: string | null;
+  race_id?: string | null;
+  status: string;
+  reason?: string | null;
+}
+
+export interface OrchestrationSubtask {
+  subtask_id: string;
+  task: string;
+  related_path?: string | null;
+  status: OrchestrationSubtaskStatus;
+  worker_id?: string | null;
+  tier?: WorkerTier | null;
+  job_id?: string | null;
+  race_id?: string | null;
+  worktree_path?: string | null;
+  branch_name?: string | null;
+  verified: boolean;
+  diff_stat?: DiffStat | null;
+  changed_files: string[];
+  summary?: string | null;
+  error?: string | null;
+  attempts: OrchestrationAttempt[];
+}
+
+export interface OrchestrationLeverResult {
+  lever_id: string;
+  passed: boolean;
+  skipped: boolean;
+  summary: string;
+}
+
+export interface OrchestrationRun {
+  run_id: string;
+  goal: string;
+  playbook: string;
+  mode: ExecutionMode;
+  escalation_policy: EscalationPolicy;
+  phase: OrchestrationPhase;
+  history: OrchestrationPhaseRecord[];
+  subtasks: OrchestrationSubtask[];
+  focus_paths: string[];
+  verify_cmd?: string | null;
+  acceptance_criteria?: string | null;
+  requested_by?: string | null;
+  branch?: string | null;
+  orient_summary?: string | null;
+  lever_plan: string[];
+  lever_results: OrchestrationLeverResult[];
+  adversarial_result?: AdversarialGateResult | null;
+  decision_summary?: DecisionSummary | null;
+  preflight?: unknown;
+  agent_handoff?: string | null;
+  warnings: string[];
+  lease_ids: string[];
+  board_message_id?: number | null;
+  error?: string | null;
+  approved: boolean;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
+export interface OrchestrationSubtaskInput {
+  task: string;
+  related_path?: string | null;
+}
+
+export interface OrchestrationRunRequest {
+  goal: string;
+  task_type?: string | null;
+  mode?: ExecutionMode | null;
+  subtasks?: OrchestrationSubtaskInput[];
+  focus_paths?: string[];
+  verify_cmd?: string | null;
+  acceptance_criteria?: string | null;
+  wait_for_result?: boolean | null;
+}
+
+export type OrchestrationAction = "approve" | "retry" | "escalate" | "cancel";
+
+export interface OrchestrationActionRequest {
+  action: OrchestrationAction;
+  note?: string | null;
+  wait_for_result?: boolean | null;
 }
 
 export interface ThrashingTriggerConfig {
@@ -636,6 +766,7 @@ export interface PineburstConfig {
   speculative?: SpeculativeConfig;
   pr_receipt?: PrReceiptConfig;
   cost_router?: CostRouterConfig;
+  semantic_graph?: SemanticGraphConfig;
 }
 
 export interface PulseRequest {
@@ -851,6 +982,7 @@ export interface BriefingPackage {
   excluded_candidates: string[];
   top_dirs: string[];
   orchestration_hint?: string | null;
+  semantic_context?: SemanticBriefEntry[];
 }
 
 export interface TidyMove {
@@ -1001,6 +1133,7 @@ export interface HubStateSnapshot {
   active_playbook?: string | null;
   project_registry?: ProjectRegistrySnapshot;
   races?: RaceSession[];
+  orchestration_runs?: OrchestrationRun[];
   taste_rules?: TasteRule[];
   speculative_inbox?: SpeculativeItem[];
   cost_savings?: CostSavingsReport;
@@ -1023,6 +1156,7 @@ export type HubEvent =
       payload: { worktree_path: string; path: string; diffs: LineDiff[] };
     }
   | { type: "branch_updated"; payload: BranchGraph }
+  | { type: "semantic_graph_updated"; payload: SemanticGraphProgress }
   | { type: "burst_updated"; payload: BurstWidget }
   | { type: "burst_removed"; payload: { widget_id: string } }
   | { type: "stream_started"; payload: StreamRun }
@@ -1058,7 +1192,8 @@ export type HubEvent =
   | { type: "race_updated"; payload: RaceSession }
   | { type: "taste_rules_updated"; payload: TasteRule[] }
   | { type: "speculative_inbox_updated"; payload: SpeculativeItem[] }
-  | { type: "cost_savings_updated"; payload: CostSavingsReport };
+  | { type: "cost_savings_updated"; payload: CostSavingsReport }
+  | { type: "orchestration_updated"; payload: OrchestrationRun };
 
 export type UpdatePhase =
   | "idle"
@@ -1290,6 +1425,7 @@ export interface RaceDispatchRequest {
   verify_cmd?: string | null;
   run_adversarial?: boolean | null;
   wait_for_result?: boolean | null;
+  force_worktree?: boolean | null;
 }
 
 export interface RaceSelectWinnerRequest {
@@ -1405,4 +1541,92 @@ export interface CostSavingsReport {
   daily_speculative_budget_usd: number;
   remaining_speculative_budget_usd: number;
   updated_at: string;
+}
+
+// ============================================================================
+// Semantic Tree Graph (L1–L3 natural-language layer over the Branch L0 graph)
+// ============================================================================
+
+export type SemanticLevel = "l1" | "l2" | "l3";
+
+export interface SymbolEvidence {
+  symbol_id: string;
+  symbol_name: string;
+  path: string;
+  start_line: number;
+  end_line: number;
+}
+
+export interface SemanticNode {
+  id: string;
+  level: SemanticLevel;
+  label: string;
+  summary: string;
+  parent_id?: string | null;
+  children_ids: string[];
+  evidence: SymbolEvidence[];
+  collapsed_utils: string[];
+  content_hash: string;
+  is_stale: boolean;
+  shared_callers_count: number;
+  /** "heuristic" | "worker:<id>" | "external" */
+  label_source: string;
+}
+
+export interface SemanticEdge {
+  id: string;
+  level: SemanticLevel;
+  source: string;
+  target: string;
+  label?: string | null;
+  weight: number;
+  underlying_edges: string[];
+}
+
+export interface SemanticUtility {
+  evidence: SymbolEvidence;
+  fan_in: number;
+}
+
+export interface SemanticGraph {
+  version: number;
+  scope: string;
+  generated_at: string;
+  summarizer: string;
+  nodes: SemanticNode[];
+  edges: SemanticEdge[];
+  utilities: SemanticUtility[];
+  files_scanned: number;
+  truncated: boolean;
+}
+
+export interface SemanticGraphProgress {
+  scope: string;
+  phase: "static" | "summarizing" | "done" | "stale" | "error" | string;
+  done: number;
+  total: number;
+  message?: string | null;
+  graph?: SemanticGraph | null;
+}
+
+export interface SemanticBriefEntry {
+  node_id: string;
+  level: SemanticLevel;
+  label: string;
+  summary: string;
+  evidence: string[];
+  is_stale: boolean;
+}
+
+export interface SemanticGraphConfig {
+  enabled: boolean;
+  worker_id?: string | null;
+  tier_routing: "single" | "tiered";
+  l2_worker_id?: string | null;
+  language: string;
+  max_depth: number;
+  max_l1_lines: number;
+  utility_fan_in_threshold: number;
+  auto_refresh_on_save: boolean;
+  include_in_brief: boolean;
 }

@@ -477,7 +477,14 @@ mod tests {
         assert!(!parsed.librarian.enabled);
         assert!(!parsed.architecture_guard.enabled);
         assert!(!parsed.gatekeeper.enabled);
-        assert!(!parsed.orchestration.enabled);
+        // v2.1: the Core orchestration engine is on by default
+        assert!(parsed.orchestration.enabled);
+        assert_eq!(parsed.orchestration.default_playbook, "feature");
+        assert_eq!(parsed.orchestration.max_parallel_tasks, 3);
+        assert_eq!(
+            parsed.orchestration.default_escalation_policy,
+            crate::models::EscalationPolicy::RetryThenEscalate
+        );
         assert!(!parsed.proactive.enabled);
         assert_eq!(parsed.librarian.worker_id, "librarian");
         assert_eq!(parsed.librarian.tidy_rules.max_moves_per_plan, 20);
@@ -497,7 +504,7 @@ mod tests {
                 "librarian": { "enabled": true },
                 "architecture_guard": { "enabled": true },
                 "gatekeeper": { "enabled": true },
-                "orchestration": { "enabled": true },
+                "orchestration": { "enabled": false, "default_escalation_policy": "race_fallback" },
                 "proactive": { "enabled": true, "prompt_language": "ko" }
             }"#,
         )
@@ -506,7 +513,11 @@ mod tests {
         assert!(explicit.librarian.enabled);
         assert!(explicit.architecture_guard.enabled);
         assert!(explicit.gatekeeper.enabled);
-        assert!(explicit.orchestration.enabled);
+        assert!(!explicit.orchestration.enabled);
+        assert_eq!(
+            explicit.orchestration.default_escalation_policy,
+            crate::models::EscalationPolicy::RaceFallback
+        );
         assert!(explicit.proactive.enabled);
         assert_eq!(explicit.proactive.prompt_language, "ko");
 

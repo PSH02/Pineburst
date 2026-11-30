@@ -319,6 +319,7 @@ export function App() {
     Boolean(
       state.config.hooks?.enabled ||
         state.config.librarian?.enabled ||
+        state.config.semantic_graph?.enabled ||
         state.activeBranch,
     );
   const runningLanesCount = state.workerPool.jobs.filter(

@@ -80,6 +80,52 @@ pub struct CallArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct RunArgs {
+    /// Goal for the Core orchestration engine
+    pub goal: String,
+    /// Playbook key (feature, bugfix, refactor, review, or a custom key); inferred when omitted
+    #[arg(long)]
+    pub playbook: Option<String>,
+    /// Execution mode: single | parallel_subtasks | race
+    #[arg(long, value_parser = ["single", "parallel_subtasks", "race"])]
+    pub mode: Option<String>,
+    /// Focus path(s) to orient on and lease (repeatable)
+    #[arg(long = "focus")]
+    pub focus_paths: Vec<String>,
+    /// Verification command run after each worker attempt
+    #[arg(long)]
+    pub verify_cmd: Option<String>,
+    /// Wait until the run stops (ready_to_land / awaiting_approval / failed)
+    #[arg(long)]
+    pub wait: bool,
+    /// Print the full run JSON
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+}
+
+/// Build `pine_orchestrate_run` arguments from CLI flags.
+pub fn run_arguments(args: &RunArgs) -> Map<String, Value> {
+    let mut arguments = Map::new();
+    arguments.insert("goal".into(), json!(args.goal));
+    if let Some(p) = args.playbook.as_deref().filter(|p| !p.trim().is_empty()) {
+        arguments.insert("task_type".into(), json!(p));
+    }
+    if let Some(m) = args.mode.as_deref() {
+        arguments.insert("mode".into(), json!(m));
+    }
+    if !args.focus_paths.is_empty() {
+        arguments.insert("focus_paths".into(), json!(args.focus_paths));
+    }
+    if let Some(v) = args.verify_cmd.as_deref() {
+        arguments.insert("verify_cmd".into(), json!(v));
+    }
+    arguments.insert("wait_for_result".into(), json!(args.wait));
+    arguments
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct ProtocolArgs {
     #[arg(long)]
     pub task_type: Option<String>,
@@ -305,6 +351,54 @@ pub async fn call(args: CallArgs) -> Result<(), String> {
         );
     } else if !text.is_empty() {
         println!("{text}");
+    }
+    Ok(())
+}
+
+pub async fn run(args: RunArgs) -> Result<(), String> {
+    let arguments = run_arguments(&args);
+    let json_out = args.json;
+    let mut session = Session::connect(args.connection).await?;
+    let result = session
+        .request(
+            "tools/call",
+            json!({"name": "pine_orchestrate_run", "arguments": arguments}),
+        )
+        .await;
+    let result = session.finish(result).await?;
+    let text = text_blocks(&result, "content");
+    if result["isError"] == true {
+        return Err(if text.is_empty() { result.to_string() } else { text });
+    }
+    let payload: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if json_out || payload.is_null() {
+        println!("{text}");
+        return Ok(());
+    }
+    let run = &payload["run"];
+    println!(
+        "run {}  phase={}  playbook={}  mode={}",
+        run["run_id"].as_str().unwrap_or("?"),
+        run["phase"].as_str().unwrap_or("?"),
+        run["playbook"].as_str().unwrap_or("?"),
+        run["mode"].as_str().unwrap_or("?"),
+    );
+    for st in run["subtasks"].as_array().into_iter().flatten() {
+        println!(
+            "  - [{}] {} ({})",
+            st["status"].as_str().unwrap_or("?"),
+            st["task"].as_str().unwrap_or("").lines().next().unwrap_or(""),
+            st["worker_id"].as_str().unwrap_or("-"),
+        );
+    }
+    for w in run["warnings"].as_array().into_iter().flatten() {
+        println!("  ! {}", w.as_str().unwrap_or(""));
+    }
+    if let Some(handoff) = run["agent_handoff"].as_str() {
+        println!("\n{handoff}");
+    }
+    if let Some(next) = payload["next"].as_str() {
+        println!("next: {next}");
     }
     Ok(())
 }

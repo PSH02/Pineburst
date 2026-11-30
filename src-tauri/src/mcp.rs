@@ -60,6 +60,18 @@ fn worktree_confirmation_required() -> CallToolResult {
     )])
 }
 
+fn orchestration_next_hint(run: &crate::models::OrchestrationRun) -> String {
+    use crate::models::OrchestrationPhase as P;
+    match run.phase {
+        P::ReadyToLand => "Show the decision summary to the user. Land only after explicit approval via pine_worktree_land(confirmed: true).".to_string(),
+        P::AwaitingApproval if run.agent_handoff.is_some() => "No worker could execute this run: follow agent_handoff yourself, then verify with pine_run_lever.".to_string(),
+        P::AwaitingApproval => "Ask the user: pine_orchestrate_resume action=approve | retry | escalate | cancel.".to_string(),
+        P::Failed => "Report the failure; offer pine_orchestrate_resume action=retry or escalate.".to_string(),
+        P::Cancelled => "Run cancelled; leases released.".to_string(),
+        _ => "Run is executing; poll pine_orchestrate_status.".to_string(),
+    }
+}
+
 const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 
 pub fn opt_in_tool_disabled_module(tool_name: &str, cfg: &PineburstConfig) -> Option<&'static str> {
@@ -75,6 +87,9 @@ pub fn opt_in_tool_disabled_module(tool_name: &str, cfg: &PineburstConfig) -> Op
             (!cfg.gatekeeper.enabled).then_some("gatekeeper")
         }
         "pine_proactive_status" => (!cfg.proactive.enabled).then_some("proactive"),
+        "pine_semantic_graph" | "pine_semantic_graph_save_labels" => {
+            (!cfg.semantic_graph.enabled).then_some("semantic_graph")
+        }
         _ => None,
     }
 }
@@ -127,6 +142,39 @@ pub struct PineGraphParams {
     /// Include matching documentation & research nodes connected to code symbols
     #[serde(default)]
     pub include_docs: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineSemanticGraphParams {
+    /// "workspace" (default), "dir:<path>", or "worktree:<worker_id|abs path>"
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Node id to drill into: returns it with its ancestors, direct children and full evidence
+    #[serde(default)]
+    pub focus_node_id: Option<String>,
+    /// Deepest level to include: "l3", "l2" (default: L3+L2 big picture), or "l1"
+    #[serde(default)]
+    pub max_level: Option<crate::models::SemanticLevel>,
+    /// Include nodes whose code changed since their last summary (default true)
+    #[serde(default)]
+    pub include_stale: Option<bool>,
+    /// Rebuild before reading. With a configured summarizer worker this re-summarizes changed
+    /// nodes (slower); otherwise it refreshes the static skeleton and heuristic labels.
+    #[serde(default)]
+    pub refresh: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineSemanticSaveLabelsParams {
+    /// Scope the labels belong to (default "workspace")
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Node labels: verb+object phrase (≤15 chars) revealing input/state change/output, plus a 1–2 sentence summary
+    #[serde(default)]
+    pub labels: Vec<crate::branch::semantic::ExternalNodeLabel>,
+    /// Optional roll-up edge labels describing the caller's intent
+    #[serde(default)]
+    pub edge_labels: Vec<crate::branch::semantic::ExternalEdgeLabel>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -260,6 +308,54 @@ pub struct PineDispatchWorkerParams {
     /// Optional explicit acceptance criteria included in the worker prompt
     #[serde(default)]
     pub acceptance_criteria: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineOrchestrateRunParams {
+    /// Overall goal of the run (one subtask unless `subtasks` is given)
+    pub goal: String,
+    /// Playbook: feature | bugfix | refactor | review | custom key. Inferred from the goal when omitted.
+    #[serde(default)]
+    pub task_type: Option<String>,
+    /// Execution mode: single | parallel_subtasks | race (defaults to the playbook / subtask count)
+    #[serde(default)]
+    pub mode: Option<crate::models::ExecutionMode>,
+    /// Optional explicit subtasks [{task, related_path?}] executed in parallel (max_parallel_tasks)
+    #[serde(default)]
+    pub subtasks: Vec<crate::models::OrchestrationSubtaskInput>,
+    /// Files/directories to orient on and lease while the run executes
+    #[serde(default)]
+    pub focus_paths: Vec<String>,
+    /// Verification command run after each worker attempt
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    /// Acceptance criteria appended to every worker task
+    #[serde(default)]
+    pub acceptance_criteria: Option<String>,
+    /// Wait until the run stops (ready_to_land / awaiting_approval / failed). Defaults to true.
+    #[serde(default)]
+    pub wait_for_result: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineOrchestrateStatusParams {
+    /// Run ID; omit to get the active run plus recent runs
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PineOrchestrateResumeParams {
+    /// Run ID returned by pine_orchestrate_run
+    pub run_id: String,
+    /// approve | retry | escalate | cancel. `approve` never lands; landing stays pine_worktree_land(confirmed: true).
+    pub action: crate::models::OrchestrationAction,
+    /// Optional note recorded in the phase history
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Wait for retry/escalate to finish (defaults to true)
+    #[serde(default)]
+    pub wait_for_result: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -841,6 +937,117 @@ impl PineburstMcpServer {
     }
 
     #[tool(
+        name = "pine_semantic_graph",
+        description = "Read the Semantic Tree Graph: a hierarchical natural-language map of the codebase (L3 areas → L2 feature blocks → L1 behavior units) with rolled-up call arrows and @path:start-end evidence on every node. Read the big picture (default L3+L2) first, then pass focus_node_id to drill into one node's children and evidence instead of opening raw files."
+    )]
+    async fn pine_semantic_graph(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineSemanticGraphParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        let query = crate::branch::semantic::SemanticViewQuery {
+            scope: params.scope.clone(),
+            level: Some(params.max_level.unwrap_or(crate::models::SemanticLevel::L2)),
+            focus: params.focus_node_id.clone(),
+            include_stale: params.include_stale,
+        };
+        let cached = match crate::branch::semantic::get_view(&self.state, &query, true) {
+            Ok(v) => v,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        };
+        let graph = match cached {
+            Some(g) if !params.refresh.unwrap_or(false) => g,
+            _ => {
+                // Missing cache → fast static skeleton (no LLM); explicit refresh → full build.
+                let summarize = params.refresh.unwrap_or(false);
+                let req = crate::branch::semantic::SemanticBuildRequest {
+                    scope: params.scope.clone(),
+                    summarize: Some(summarize),
+                    ..Default::default()
+                };
+                if let Err(err) = crate::branch::semantic::build_semantic_graph(self.state.clone(), req).await {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
+                }
+                match crate::branch::semantic::get_view(&self.state, &query, true) {
+                    Ok(Some(g)) => g,
+                    Ok(None) => return Ok(CallToolResult::error(vec![ContentBlock::text("Semantic graph build produced no cache")])),
+                    Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+                }
+            }
+        };
+        if let Some(ev) = params
+            .focus_node_id
+            .as_deref()
+            .and_then(|f| graph.nodes.iter().find(|n| n.id == f))
+            .and_then(|n| n.evidence.first())
+        {
+            self.state.record_agent_activity(
+                &agent.id,
+                AgentStatus::Reading,
+                TrajectoryKind::Read,
+                &ev.path,
+                ev.start_line,
+                ev.end_line,
+                Some("Semantic Graph".to_string()),
+                None,
+            );
+        }
+        let stale = graph.nodes.iter().filter(|n| n.is_stale).count();
+        let hint = if graph.summarizer == "heuristic" {
+            "Labels are static heuristics (no summarizer worker). Delegate mode: read the evidence of L1/L2 nodes and save specific verb+object labels via pine_semantic_graph_save_labels."
+        } else if stale > 0 {
+            "Some nodes are stale (code changed since summary); call again with refresh: true to re-summarize them."
+        } else {
+            "Drill down with focus_node_id, then open evidence with pine_open."
+        };
+        let content = ContentBlock::json(serde_json::json!({
+            "ok": true,
+            "scope": graph.scope,
+            "summarizer": graph.summarizer,
+            "generated_at": graph.generated_at,
+            "node_count": graph.nodes.len(),
+            "edge_count": graph.edges.len(),
+            "stale_count": stale,
+            "hint": hint,
+            "nodes": graph.nodes,
+            "edges": graph.edges,
+            "utilities": graph.utilities,
+        }))?;
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    #[tool(
+        name = "pine_semantic_graph_save_labels",
+        description = "Delegate mode (bring-your-own-agent): save natural-language labels/summaries you wrote for Semantic Tree Graph nodes (and optional roll-up edge labels) into the cache. Labels must be specific verb+object phrases (≤15 chars) revealing input, state change or output; vague labels like 'misc'/'core logic' are rejected."
+    )]
+    async fn pine_semantic_graph_save_labels(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineSemanticSaveLabelsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let _agent = self.ensure_agent_session(&ctx, None);
+        let req = crate::branch::semantic::SaveLabelsRequest {
+            scope: params.scope,
+            labels: params.labels,
+            edge_labels: params.edge_labels,
+        };
+        match crate::branch::semantic::save_external_labels(&self.state, req) {
+            Ok(res) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "scope": res.scope,
+                    "applied": res.applied,
+                    "rejected": res.rejected,
+                    "summarizer": res.graph.summarizer,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
         name = "pine_burst",
         description = "Create or update a contextual Burst UI widget (declarative buttons/inputs/selects or MCP Apps ui:// HTML) in Pineburst's right panel."
     )]
@@ -1195,6 +1402,7 @@ impl PineburstMcpServer {
             requested_by: Some(agent.id),
             verify_cmd: params.verify_cmd,
             acceptance_criteria: params.acceptance_criteria,
+            ..Default::default()
         };
         match crate::worker_pool::dispatch_worker(self.state.clone(), req).await {
             Ok(resp) => {
@@ -1917,6 +2125,112 @@ impl PineburstMcpServer {
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         }
     }
+
+    #[tool(
+        name = "pine_orchestrate_run",
+        description = "Core Orchestration Engine: run a goal end-to-end through Orient -> Plan (playbook) -> Execute (Standby workers in isolated worktrees, single/parallel/race) -> Verify (levers + verify_cmd) -> Escalate (fast->standard->heavy with failure log + diff) -> Adversarial -> Decision. Stops at ready_to_land / awaiting_approval and NEVER lands or discards. With 0 workers it returns an agent_handoff plan. Use this first for non-trivial multi-file work."
+    )]
+    async fn pine_orchestrate_run(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<PineOrchestrateRunParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = self.ensure_agent_session(&ctx, None);
+        let req = crate::models::OrchestrationRunRequest {
+            goal: params.goal,
+            task_type: params.task_type,
+            mode: params.mode,
+            subtasks: params.subtasks,
+            focus_paths: params.focus_paths,
+            verify_cmd: params.verify_cmd,
+            acceptance_criteria: params.acceptance_criteria,
+            wait_for_result: Some(params.wait_for_result.unwrap_or(true)),
+            requested_by: Some(agent.id),
+        };
+        match crate::orchestration::run_orchestration(self.state.clone(), req).await {
+            Ok(run) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "run": run,
+                    "next": orchestration_next_hint(&run),
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
+
+    #[tool(
+        name = "pine_orchestrate_status",
+        description = "Read an orchestration run (phase timeline, subtasks, attempts, levers, adversarial result, decision summary). Omit run_id for the active run plus recent runs."
+    )]
+    async fn pine_orchestrate_status(
+        &self,
+        Parameters(params): Parameters<PineOrchestrateStatusParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let payload = match params.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => match crate::orchestration::get_run(&self.state, id) {
+                Some(run) => serde_json::json!({
+                    "ok": true,
+                    "next": orchestration_next_hint(&run),
+                    "run": run,
+                }),
+                None => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "unknown orchestration run: {id}"
+                    ))]));
+                }
+            },
+            None => {
+                let runs = crate::orchestration::list_runs(&self.state);
+                let summaries: Vec<serde_json::Value> = runs
+                    .iter()
+                    .take(10)
+                    .map(|r| {
+                        serde_json::json!({
+                            "run_id": r.run_id,
+                            "goal": r.goal,
+                            "phase": r.phase,
+                            "playbook": r.playbook,
+                            "updated_at": r.updated_at,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "ok": true,
+                    "active": crate::orchestration::active_run(&self.state),
+                    "runs": summaries,
+                })
+            }
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::json(payload)?]))
+    }
+
+    #[tool(
+        name = "pine_orchestrate_resume",
+        description = "Act on a stopped orchestration run: approve (awaiting_approval -> ready_to_land; never lands), retry (re-run failed subtasks), escalate (next tier with failure log), or cancel (releases leases). Landing remains pine_worktree_land with confirmed: true after explicit user approval."
+    )]
+    async fn pine_orchestrate_resume(
+        &self,
+        Parameters(params): Parameters<PineOrchestrateResumeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let req = crate::models::OrchestrationActionRequest {
+            action: params.action,
+            note: params.note,
+            wait_for_result: params.wait_for_result,
+        };
+        match crate::orchestration::resume_orchestration(self.state.clone(), &params.run_id, req).await {
+            Ok(run) => {
+                let content = ContentBlock::json(serde_json::json!({
+                    "ok": true,
+                    "next": orchestration_next_hint(&run),
+                    "run": run,
+                }))?;
+                Ok(CallToolResult::success(vec![content]))
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1938,10 +2252,10 @@ impl ServerHandler for PineburstMcpServer {
         ServerConfig::new(caps)
             .with_server_info(Implementation::new("pineburst", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Pineburst v2.0 (Project Seatbelt) Local Trust & Execution OS MCP server. \
-                WHEN TO DELEGATE: Whenever Standby Workers are available, proactively delegate well-scoped coding, test-writing, refactoring, or review tasks via `pine_dispatch_worker` (pass worker_id='auto', 'fast', 'standard', 'heavy', 'reviewer', or omit worker_id; wait_for_result defaults to true). \
-                ADVERSARIAL & RACE: Use `pine_race_dispatch` to race 2-3 workers on high-stakes tasks and compare scorecards; use `pine_adversarial_verify` to red-team non-trivial diffs with a cross-family Breaker for Battle-Tested ✓ verification; use `pine_decision_card` to produce a Top 3 Decisions + Behavioral Proof executive summary before landing. \
-                TASTE & CONTEXT: Call `pine_brief` first to orient with compressed pointers and injected Taste Rules; run `pine_taste_compile` after review cycles to distill reusable rules. Use `pine_open`/`pine_graph` for code inspection, `pine_run_lever` for deterministic verification, `pine_review_pull`/`pine_review_resolve` for inline feedback, and `pine_board_post` for 3-line summaries.",
+                "Pineburst v2.1 Local Trust & Execution OS MCP server. \
+                ENTRY POINT: For any non-trivial or multi-file coding task (feature, bugfix, refactor, review), call `pine_orchestrate_run` FIRST with the goal (optional task_type, mode=single|parallel_subtasks|race, subtasks, focus_paths, verify_cmd, acceptance_criteria). The Core engine runs Orient -> Plan (playbook) -> Execute (Standby workers in isolated worktrees) -> Verify (levers + verify_cmd) -> Escalate (fast -> standard -> heavy with the failure log and diff) -> Adversarial (cross-family Breaker) -> Decision, and stops at `ready_to_land` or `awaiting_approval`. \
+                SAFETY: The engine never lands, discards, or runs destructive levers. Show the decision summary to the user and land only after explicit approval with `pine_worktree_land` (confirmed: true). Use `pine_orchestrate_status` to read progress and `pine_orchestrate_resume` (approve | retry | escalate | cancel) to act. If the run returns `agent_handoff` (no workers), carry out that plan yourself. \
+                DIRECT TOOLS: For small single-step work you may still use `pine_dispatch_worker` (worker_id='auto' honors the active playbook tier/worktree/diff limits), `pine_race_dispatch`, `pine_adversarial_verify`, `pine_decision_card`, `pine_run_lever`, `pine_open`/`pine_graph`, `pine_review_pull`/`pine_review_resolve`, `pine_taste_compile`, and `pine_board_post` for 3-line summaries.",
             )
     }
 
@@ -2242,16 +2556,16 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(all_tools.len(), 33);
+        assert_eq!(all_tools.len(), 38);
 
-        // Default config: 22 Core tools enabled (18 v1 + 4 v2 Seatbelt tools)
+        // Default config: 25 Core tools enabled (18 v1 + 4 v2 Seatbelt + 3 v2.1 orchestration tools)
         let default_cfg = PineburstConfig::default();
         let default_enabled: Vec<&str> = all_tools
             .iter()
             .map(String::as_str)
             .filter(|name| is_tool_enabled(name, &default_cfg))
             .collect();
-        assert_eq!(default_enabled.len(), 22);
+        assert_eq!(default_enabled.len(), 25);
         for core in [
             "pine_open",
             "pine_burst",
@@ -2275,6 +2589,9 @@ mod tests {
             "pine_adversarial_verify",
             "pine_decision_card",
             "pine_taste_compile",
+            "pine_orchestrate_run",
+            "pine_orchestrate_status",
+            "pine_orchestrate_resume",
         ] {
             assert!(default_enabled.contains(&core), "missing core tool {core}");
         }
@@ -2290,6 +2607,8 @@ mod tests {
             "pine_release",
             "pine_resources",
             "pine_proactive_status",
+            "pine_semantic_graph",
+            "pine_semantic_graph_save_labels",
         ] {
             assert!(
                 !default_enabled.contains(&opt_in),
@@ -2310,7 +2629,7 @@ mod tests {
             .iter()
             .filter(|name| is_tool_enabled(name, &lib_cfg))
             .count();
-        assert_eq!(lib_count, 29);
+        assert_eq!(lib_count, 32);
 
         // gatekeeper.enabled exposes 3 lease tools
         let mut gk_cfg = PineburstConfig::default();
@@ -2323,6 +2642,16 @@ mod tests {
         let mut pro_cfg = PineburstConfig::default();
         pro_cfg.proactive.enabled = true;
         assert!(is_tool_enabled("pine_proactive_status", &pro_cfg));
+
+        // semantic_graph.enabled exposes the 2 Semantic Tree Graph tools
+        let mut sem_cfg = PineburstConfig::default();
+        sem_cfg.semantic_graph.enabled = true;
+        assert!(is_tool_enabled("pine_semantic_graph", &sem_cfg));
+        assert!(is_tool_enabled("pine_semantic_graph_save_labels", &sem_cfg));
+        assert_eq!(
+            opt_in_tool_disabled_module("pine_semantic_graph", &default_cfg),
+            Some("semantic_graph")
+        );
 
         // Disabled tool structured response payload
         assert_eq!(

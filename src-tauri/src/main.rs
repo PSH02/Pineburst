@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use pineburst_lib::cli_bridge::{self, CallArgs, ProtocolArgs, ToolsArgs};
+use pineburst_lib::cli_bridge::{self, CallArgs, ProtocolArgs, RunArgs, ToolsArgs};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -45,6 +45,8 @@ enum Commands {
     Tools(ToolsArgs),
     /// Call a Pineburst MCP tool once with JSON arguments
     Call(CallArgs),
+    /// Run a goal through the Core orchestration engine (stops before landing)
+    Run(RunArgs),
     /// Configure Pineburst MCP server and Pulse hooks for AI coding agents
     Setup(pineburst_lib::setup::SetupArgs),
     /// Check pine binary, Hub health, and agent MCP/hook configurations
@@ -92,6 +94,7 @@ fn main() {
                     Commands::Protocol(args) => cli_bridge::protocol(args).await,
                     Commands::Tools(args) => cli_bridge::tools(args).await,
                     Commands::Call(args) => cli_bridge::call(args).await,
+                    Commands::Run(args) => cli_bridge::run(args).await,
                     _ => unreachable!(),
                 }
             });
@@ -204,6 +207,31 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let run = Cli::try_parse_from([
+            "pine",
+            "run",
+            "Add login retry",
+            "--playbook",
+            "bugfix",
+            "--mode",
+            "race",
+            "--wait",
+        ])
+        .unwrap();
+        match run.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.goal, "Add login retry");
+                assert_eq!(args.playbook.as_deref(), Some("bugfix"));
+                assert_eq!(args.mode.as_deref(), Some("race"));
+                assert!(args.wait);
+                let built = cli_bridge::run_arguments(&args);
+                assert_eq!(built["task_type"], "bugfix");
+                assert_eq!(built["wait_for_result"], true);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["pine", "run", "x", "--mode", "bogus"]).is_err());
 
         let uninstall = Cli::try_parse_from([
             "pine",

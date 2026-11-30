@@ -34,6 +34,8 @@ import {
   toggleProactive as apiToggleProactive,
   toggleWorker,
   updateConfig as apiUpdateConfig,
+  orchestrationAction as apiOrchestrationAction,
+  startOrchestrationRun as apiStartOrchestrationRun,
 } from "../lib/api";
 import type {
   AdversarialGateResult,
@@ -82,6 +84,11 @@ import type {
   WorkerJob,
   WorkerPoolSnapshot,
   WorkerView,
+  SemanticGraph,
+  SemanticGraphProgress,
+  OrchestrationAction,
+  OrchestrationRun,
+  OrchestrationRunRequest,
 } from "../types/pineburst";
 
 export type CenterMode = "code" | "branch" | "split";
@@ -172,6 +179,9 @@ export interface HubStoreState {
   worktreeDiffs: Record<string, Record<string, LineDiff[]>>;
   notes: Record<string, InlineNote[]>;
   activeBranch: BranchGraph | null;
+  /** Latest Semantic Tree Graph per scope, pushed by `semantic_graph_updated` events. */
+  semanticGraphs: Record<string, SemanticGraph>;
+  semanticProgress: SemanticGraphProgress | null;
   widgets: BurstWidget[];
   streams: StreamRun[];
   activeStreamId: string | null;
@@ -194,6 +204,7 @@ export interface HubStoreState {
   askFocusNonce: number;
   activeHubTab: HubTab;
   races: RaceSession[];
+  orchestrationRuns: OrchestrationRun[];
   tasteRules: TasteRule[];
   speculativeInbox: SpeculativeItem[];
   costSavings: CostSavingsReport | null;
@@ -233,6 +244,8 @@ const initialState: HubStoreState = {
   worktreeDiffs: {},
   notes: {},
   activeBranch: null,
+  semanticGraphs: {},
+  semanticProgress: null,
   widgets: [],
   streams: [],
   activeStreamId: null,
@@ -255,6 +268,7 @@ const initialState: HubStoreState = {
   askFocusNonce: 0,
   activeHubTab: "agents",
   races: [],
+  orchestrationRuns: [],
   tasteRules: [],
   speculativeInbox: [],
   costSavings: null,
@@ -391,6 +405,20 @@ function upsertStreamRun(streams: StreamRun[], incoming: StreamRun): StreamRun[]
   return streams.map((s, i) => (i === idx ? merged : s));
 }
 
+function upsertOrchestrationRun(
+  runs: OrchestrationRun[],
+  incoming: OrchestrationRun,
+): OrchestrationRun[] {
+  const idx = runs.findIndex((r) => r.run_id === incoming.run_id);
+  const next =
+    idx >= 0
+      ? runs.map((r, i) => (i === idx ? incoming : r))
+      : [incoming, ...runs];
+  return next
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    .slice(0, 50);
+}
+
 function sortAndCapWorkerJobs(jobs: WorkerJob[]): WorkerJob[] {
   return [...jobs]
     .sort((a, b) => {
@@ -520,6 +548,7 @@ function applySnapshot(snap: HubStateSnapshot): void {
       activePlaybook: snap.active_playbook ?? null,
       projectRegistry: snap.project_registry ?? DEFAULT_PROJECT_REGISTRY,
       races: snap.races ?? [],
+      orchestrationRuns: snap.orchestration_runs ?? [],
       tasteRules: snap.taste_rules ?? [],
       speculativeInbox: snap.speculative_inbox ?? [],
       costSavings: snap.cost_savings ?? null,
@@ -728,6 +757,18 @@ function applyEvent(event: HubEvent): void {
             : prev.centerMode,
       }));
       break;
+
+    case "semantic_graph_updated": {
+      const progress = event.payload;
+      setStore((prev) => ({
+        ...prev,
+        semanticProgress: progress.phase === "done" || progress.phase === "stale" ? null : progress,
+        semanticGraphs: progress.graph
+          ? { ...prev.semanticGraphs, [progress.scope]: progress.graph }
+          : prev.semanticGraphs,
+      }));
+      break;
+    }
 
     case "burst_updated":
       setStore((prev) => {
@@ -986,6 +1027,14 @@ function applyEvent(event: HubEvent): void {
           burstCollapsed: prev.burstManuallyCollapsed ? prev.burstCollapsed : false,
         };
       });
+      break;
+
+    case "orchestration_updated":
+      setStore((prev) => ({
+        ...prev,
+        connected: true,
+        orchestrationRuns: upsertOrchestrationRun(prev.orchestrationRuns, event.payload),
+      }));
       break;
 
     case "taste_rules_updated":
@@ -1618,6 +1667,28 @@ export const hubActions = {
 
   async fetchDecisionCard(req: DecisionCardRequest): Promise<DecisionSummary> {
     return apiGetDecisionCard(req);
+  },
+
+  async startOrchestrationRun(req: OrchestrationRunRequest): Promise<OrchestrationRun> {
+    const run = await apiStartOrchestrationRun(req);
+    setStore((prev) => ({
+      ...prev,
+      orchestrationRuns: upsertOrchestrationRun(prev.orchestrationRuns, run),
+    }));
+    return run;
+  },
+
+  async orchestrationAction(
+    runId: string,
+    action: OrchestrationAction,
+    note?: string,
+  ): Promise<OrchestrationRun> {
+    const run = await apiOrchestrationAction(runId, { action, note: note ?? null });
+    setStore((prev) => ({
+      ...prev,
+      orchestrationRuns: upsertOrchestrationRun(prev.orchestrationRuns, run),
+    }));
+    return run;
   },
 
   async dispatchRace(req: RaceDispatchRequest): Promise<RaceSession> {

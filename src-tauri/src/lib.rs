@@ -146,6 +146,51 @@ async fn query_branch(
 }
 
 #[tauri::command]
+async fn get_semantic_graph(
+    state: tauri::State<'_, Arc<HubState>>,
+    scope: Option<String>,
+    level: Option<crate::models::SemanticLevel>,
+    focus: Option<String>,
+    include_stale: Option<bool>,
+) -> Result<Option<crate::models::SemanticGraph>, String> {
+    let query = branch::semantic::SemanticViewQuery {
+        scope,
+        level,
+        focus,
+        include_stale,
+    };
+    branch::semantic::get_view(state.inner(), &query, false)
+}
+
+#[tauri::command]
+async fn build_semantic_graph(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: branch::semantic::SemanticBuildRequest,
+) -> Result<crate::models::SemanticGraph, String> {
+    branch::semantic::build_semantic_graph(state.inner().clone(), req).await
+}
+
+#[tauri::command]
+async fn expand_semantic_node(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: branch::semantic::SemanticExpandRequest,
+) -> Result<BranchGraph, String> {
+    let cfg = state.config.read().expect("config lock poisoned").semantic_graph.clone();
+    branch::semantic::ensure_enabled(&cfg)?;
+    branch::semantic::expand_semantic_node(state.inner().clone(), req).await
+}
+
+#[tauri::command]
+async fn save_semantic_labels(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: branch::semantic::SaveLabelsRequest,
+) -> Result<branch::semantic::SaveLabelsResult, String> {
+    let cfg = state.config.read().expect("config lock poisoned").semantic_graph.clone();
+    branch::semantic::ensure_enabled(&cfg)?;
+    branch::semantic::save_external_labels(state.inner(), req)
+}
+
+#[tauri::command]
 async fn run_burst_command(
     state: tauri::State<'_, Arc<HubState>>,
     req: RunCommandRequest,
@@ -590,6 +635,43 @@ fn get_decision_card(
 }
 
 #[tauri::command]
+fn list_orchestration_runs(
+    state: tauri::State<'_, Arc<HubState>>,
+) -> Vec<crate::models::OrchestrationRun> {
+    orchestration::list_runs(&state)
+}
+
+#[tauri::command]
+fn get_orchestration_run(
+    state: tauri::State<'_, Arc<HubState>>,
+    run_id: String,
+) -> Result<crate::models::OrchestrationRun, String> {
+    orchestration::get_run(&state, &run_id).ok_or_else(|| format!("unknown orchestration run: {run_id}"))
+}
+
+#[tauri::command]
+async fn start_orchestration_run(
+    state: tauri::State<'_, Arc<HubState>>,
+    mut req: crate::models::OrchestrationRunRequest,
+) -> Result<crate::models::OrchestrationRun, String> {
+    req.wait_for_result = Some(req.wait_for_result.unwrap_or(false));
+    if req.requested_by.is_none() {
+        req.requested_by = Some("user".to_string());
+    }
+    orchestration::run_orchestration(state.inner().clone(), req).await
+}
+
+#[tauri::command]
+async fn orchestration_action(
+    state: tauri::State<'_, Arc<HubState>>,
+    run_id: String,
+    mut req: crate::models::OrchestrationActionRequest,
+) -> Result<crate::models::OrchestrationRun, String> {
+    req.wait_for_result = Some(req.wait_for_result.unwrap_or(false));
+    orchestration::resume_orchestration(state.inner().clone(), &run_id, req).await
+}
+
+#[tauri::command]
 fn list_races(state: tauri::State<'_, Arc<HubState>>) -> Vec<crate::models::RaceSession> {
     state.list_races()
 }
@@ -765,6 +847,10 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             read_file_payload,
             open_location,
             query_branch,
+            get_semantic_graph,
+            build_semantic_graph,
+            expand_semantic_node,
+            save_semantic_labels,
             run_burst_command,
             run_lever,
             cancel_stream,
@@ -822,6 +908,10 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             install_cli_symlink,
             get_decision_card,
             list_races,
+            list_orchestration_runs,
+            get_orchestration_run,
+            start_orchestration_run,
+            orchestration_action,
             dispatch_race,
             select_race_winner,
             run_adversarial_verify,
