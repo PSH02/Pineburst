@@ -817,7 +817,7 @@ export function App() {
                 </span>
               </>
             ) : (
-              <span>v{updateStatus?.current_version ?? "0.0.2"}</span>
+              <span>v{updateStatus?.current_version ?? "0.0.3"}</span>
             )}
           </button>
         </div>
