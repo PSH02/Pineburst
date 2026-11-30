@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChevronDown,
+  ChevronRight,
   Compass,
   Cpu,
   Eye,
@@ -25,7 +27,6 @@ import {
 } from "../store/useHubStore";
 import type {
   AgentSession,
-  ApprovalDecision,
   AskRequest,
   BoardMessage,
   BoardPostRequest,
@@ -33,7 +34,6 @@ import type {
   DispatchWorkerRequest,
   LeaseMode,
   LineDiff,
-  PendingApproval,
   ProactiveStatus,
   ProactiveTriggerId,
   QaContext,
@@ -70,7 +70,10 @@ interface HubSidebarProps {
   workerPool?: WorkerPoolSnapshot;
   activeTab?: HubTab;
   leases?: ResourceLease[];
-  pendingApprovals?: PendingApproval[];
+  gatekeeperEnabled?: boolean;
+  hooksEnabled?: boolean;
+  proactiveEnabled?: boolean;
+  pulsesCount?: number;
   proactiveStatus?: ProactiveStatus | null;
   activePlaybook?: string | null;
   qaHistory?: QaEntry[];
@@ -97,10 +100,6 @@ interface HubSidebarProps {
     worktreePath?: string | null,
   ) => void;
   onReleaseLease?: (leaseId: string) => Promise<unknown> | void;
-  onResolveApproval?: (
-    approvalId: string,
-    decision: ApprovalDecision,
-  ) => Promise<unknown> | void;
   onApproveTidyPlan?: (
     planId: string,
     approved: boolean,
@@ -365,7 +364,10 @@ export function HubSidebar({
   workerPool = { enabled: true, workers: [], jobs: [] },
   activeTab: controlledTab,
   leases = [],
-  pendingApprovals = [],
+  gatekeeperEnabled = false,
+  hooksEnabled = false,
+  proactiveEnabled = false,
+  pulsesCount = 0,
   proactiveStatus = null,
   activePlaybook = null,
   qaHistory = [],
@@ -388,7 +390,6 @@ export function HubSidebar({
   onRerunVerify = hubActions.rerunWorkerVerify,
   onViewDiff = hubActions.viewWorkerDiff,
   onReleaseLease = hubActions.releaseLease,
-  onResolveApproval = hubActions.resolveApproval,
   onApproveTidyPlan = hubActions.approveTidyPlan,
   onMuteProactiveTrigger = hubActions.muteProactiveTrigger,
   onDispatchWorker = hubActions.dispatchStandbyWorker,
@@ -412,9 +413,21 @@ export function HubSidebar({
   const [seenBoardId, setSeenBoardId] = useState<number>(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [releasingLeaseId, setReleasingLeaseId] = useState<string | null>(null);
+  const [trajectoryOpenOverride, setTrajectoryOpenOverride] = useState<
+    boolean | null
+  >(null);
+  const [allAgentsView, setAllAgentsView] = useState<
+    "auto" | "files" | "trajectory"
+  >("auto");
   const resizingRef = useRef<{ startX: number; startWidth: number } | null>(
     null,
   );
+
+  const hasPulseEvents = trajectory.length > 0 || pulsesCount > 0;
+  const trajectoryCollapsed =
+    trajectoryOpenOverride !== null
+      ? !trajectoryOpenOverride
+      : !hooksEnabled && !hasPulseEvents;
 
   useEffect(() => {
     const intervalMs = leases.length > 0 ? 1_000 : 15_000;
@@ -633,8 +646,8 @@ export function HubSidebar({
           onOpenStream={onOpenStream}
           agents={agents}
           workers={workerPool.workers}
-          pendingApprovals={pendingApprovals}
           proactiveStatus={proactiveStatus}
+          proactiveEnabled={proactiveEnabled}
           activeFilePath={activeFilePath}
           onPostBoard={onPostBoard}
           onOpenRelatedPath={handleOpenRelatedPath}
@@ -642,7 +655,6 @@ export function HubSidebar({
           onRetryWithWorker={onRetryWithWorker}
           onRerunVerify={onRerunVerify}
           onViewDiff={onViewDiff}
-          onResolveApproval={onResolveApproval}
           onApproveTidyPlan={onApproveTidyPlan}
           onMuteProactiveTrigger={onMuteProactiveTrigger}
           onDispatchWorker={onDispatchWorker}
@@ -995,8 +1007,8 @@ export function HubSidebar({
             )}
           </div>
 
-          {/* 3) Active Leases Mini Section (shown when leases exist) */}
-          {leases.length > 0 && (
+          {/* 3) Active Leases Mini Section (shown when gatekeeper enabled and leases exist) */}
+          {gatekeeperEnabled && leases.length > 0 && (
             <div className="max-h-[22%] space-y-1 overflow-y-auto border-b border-[var(--pb-border)] p-2">
               <div className="flex items-center justify-between px-1.5 pb-0.5">
                 <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)]">
@@ -1062,17 +1074,6 @@ export function HubSidebar({
                             {leaseModeLabel(lease.mode, t)}
                           </span>
                         </span>
-
-                        {lease.constrained && (
-                          <span
-                            className="shrink-0 rounded border border-[var(--pb-warning)]/30 bg-[var(--pb-warning-soft)] px-1 py-0.2 font-mono text-[9.5px] font-medium text-[var(--pb-warning)]"
-                            title={lease.reason ?? undefined}
-                          >
-                            {lease.max_diff_lines
-                              ? `max ${lease.max_diff_lines}L`
-                              : "constrained"}
-                          </span>
-                        )}
                       </div>
                     </div>
                   );
@@ -1084,13 +1085,28 @@ export function HubSidebar({
           {/* Lower Section: Agent Activity (Trajectory) when agent selected, else Recent History */}
           {selectedAgent ? (
             <div className="flex min-h-0 flex-1 flex-col">
-              <div className="flex items-center justify-between px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)]">
-                <span className="truncate">{t("hub.trajectory")}</span>
+              <button
+                type="button"
+                aria-expanded={!trajectoryCollapsed}
+                onClick={() =>
+                  setTrajectoryOpenOverride(trajectoryCollapsed)
+                }
+                className="flex w-full items-center justify-between px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)] transition-colors hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  {trajectoryCollapsed ? (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--pb-text-faint)]" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--pb-text-faint)]" />
+                  )}
+                  <span className="truncate">{t("hub.trajectory")}</span>
+                </span>
                 <span className="shrink-0 font-mono text-[10.5px] font-normal tabular-nums text-[var(--pb-text-faint)]">
                   {selectedAgentTrajectory.length}
                 </span>
-              </div>
+              </button>
 
+              {!trajectoryCollapsed && (
               <div className="flex-1 overflow-y-auto px-2 pb-3">
                 {selectedAgentTrajectory.length === 0 ? (
                   <p className="px-2 py-2 text-xs text-[var(--pb-text-faint)]">
@@ -1175,18 +1191,122 @@ export function HubSidebar({
                   </ul>
                 )}
               </div>
+              )}
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">
-              <div className="flex items-center justify-between px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)]">
-                <span>{t("hub.recentFiles")}</span>
-                <span className="font-mono text-[10.5px] font-normal tabular-nums text-[var(--pb-text-faint)]">
-                  {history.length}
-                </span>
+              <div className="flex items-center justify-between gap-2 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--pb-text-muted)]">
+                <div className="inline-flex items-center gap-1 rounded-md bg-[var(--pb-subtle)] p-0.5 text-[10px] normal-case">
+                  <button
+                    type="button"
+                    onClick={() => setAllAgentsView("files")}
+                    className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      (allAgentsView === "files" ||
+                        (allAgentsView === "auto" &&
+                          (history.length > 0 || trajectory.length === 0)))
+                        ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
+                        : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
+                    }`}
+                  >
+                    {t("hub.recentFiles")} ({history.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllAgentsView("trajectory")}
+                    className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      (allAgentsView === "trajectory" ||
+                        (allAgentsView === "auto" &&
+                          history.length === 0 &&
+                          trajectory.length > 0))
+                        ? "bg-[var(--pb-elevated)] text-[var(--pb-text)] shadow-[var(--pb-shadow-sm)]"
+                        : "text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]"
+                    }`}
+                  >
+                    {t("hub.trajectory")} ({trajectory.length})
+                  </button>
+                </div>
               </div>
 
               <div className="flex-1 overflow-y-auto px-2 pb-3">
-                {history.length === 0 ? (
+                {allAgentsView === "trajectory" ||
+                (allAgentsView === "auto" &&
+                  history.length === 0 &&
+                  trajectory.length > 0) ? (
+                  trajectory.length === 0 ? (
+                    <div className="flex items-center gap-2 px-2 py-2 text-xs text-[var(--pb-text-faint)]">
+                      <Cpu className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                      <span>{t("code.noFileOpen")}</span>
+                    </div>
+                  ) : (
+                    <ul className="relative ml-2.5 space-y-0.5 border-l border-[var(--pb-border)] pl-3">
+                      {[...trajectory]
+                        .reverse()
+                        .slice(0, 60)
+                        .map((ev) => {
+                          const matchedAgent = agentById.get(ev.agent_id);
+                          return (
+                            <li key={ev.id} className="relative">
+                              <span
+                                className="absolute top-2.5 -left-[16px] h-1.5 w-1.5 rounded-full ring-2 ring-[var(--pb-surface)]"
+                                style={{
+                                  backgroundColor:
+                                    matchedAgent?.color ??
+                                    ev.agent_color ??
+                                    "var(--pb-accent)",
+                                }}
+                                aria-hidden="true"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onJumpToLocation({
+                                    path: ev.path,
+                                    start_line: ev.start_line,
+                                    end_line: ev.end_line,
+                                    title: ev.title ?? undefined,
+                                    agent_id: ev.agent_id,
+                                    worktree_path: ev.worktree_path ?? undefined,
+                                    branch_name: ev.branch_name ?? undefined,
+                                  })
+                                }
+                                title={`${ev.agent_name} · ${ev.path}:${ev.start_line}`}
+                                className="w-full rounded-lg px-2 py-1.5 text-left text-[var(--pb-text-muted)] transition-colors hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    <FruitAvatar
+                                      fruit={ev.agent_avatar || matchedAgent?.avatar}
+                                      agentId={ev.agent_id}
+                                      expression={statusToFruitExpression(
+                                        matchedAgent?.status,
+                                      )}
+                                      size={14}
+                                      className="shrink-0"
+                                    />
+                                    <TrajectoryKindLabel kind={ev.kind} />
+                                    <span className="truncate text-[11.5px] font-medium text-[var(--pb-text)]">
+                                      {ev.title || basename(ev.path)}
+                                    </span>
+                                  </span>
+                                  <span className="shrink-0 text-[10px] tabular-nums text-[var(--pb-text-faint)]">
+                                    {formatRelativeTime(ev.timestamp, nowMs)}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex items-center justify-between gap-1.5 pl-5">
+                                  <span className="truncate font-mono text-[10px] text-[var(--pb-text-muted)]">
+                                    {ev.path}:{ev.start_line}
+                                  </span>
+                                  <span className="truncate text-[10px] text-[var(--pb-text-faint)]">
+                                    {ev.agent_name}
+                                  </span>
+                                </div>
+                              </button>
+                            </li>
+                          );
+                        })}
+                    </ul>
+                  )
+                ) : history.length === 0 ? (
                   <div className="flex items-center gap-2 px-2 py-2 text-xs text-[var(--pb-text-faint)]">
                     <Cpu className="h-3.5 w-3.5 shrink-0 opacity-60" />
                     <span>{t("code.noFileOpen")}</span>

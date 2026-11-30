@@ -8,7 +8,10 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 use similar::{DiffOp, TextDiff};
 use tokio::sync::{mpsc, watch};
 
-use crate::models::{AgentStatus, HubEvent, LineDiff, LineDiffKind};
+use crate::models::{
+    AgentStatus, HubEvent, LineDiff, LineDiffKind, PulseAction, TrajectoryKind, WorkerJobStatus,
+    WorkerStatus,
+};
 use crate::state::HubState;
 
 const IGNORED_DIRS: &[&str] = &[
@@ -310,7 +313,106 @@ pub fn maybe_reload_config(state: &HubState, path: &Path) {
     }
 }
 
+fn attribute_file_change_agent(
+    state: &HubState,
+    norm_path: &str,
+    worktree_key: Option<&str>,
+) -> Option<String> {
+    let now = Utc::now();
+
+    // Priority 1: Worktree match (running WorkerJob or AgentSession in that worktree)
+    if let Some(wt) = worktree_key {
+        let ws = state.workspace_root();
+        let ws_canon = ws.canonicalize().unwrap_or(ws);
+        let is_non_primary_wt = wt != ws_canon.to_string_lossy().as_ref();
+        if is_non_primary_wt {
+            if let Some(job) = state.worker_jobs.iter().find(|e| {
+                matches!(
+                    e.value().status,
+                    WorkerJobStatus::Running | WorkerJobStatus::Verifying
+                ) && e.value().worktree_path.as_deref() == Some(wt)
+            }) {
+                return Some(job.value().worker_id.clone());
+            }
+            if let Some(agent) = state
+                .agents
+                .iter()
+                .find(|e| e.value().worktree_path.as_deref() == Some(wt))
+            {
+                return Some(agent.value().id.clone());
+            }
+        }
+    }
+
+    // Priority 2: Running worker on primary workspace
+    if let Some(running_worker) = state
+        .workers
+        .iter()
+        .find(|w| w.value().status == WorkerStatus::Running)
+    {
+        if let Some(ref jid) = running_worker.value().active_job_id {
+            if let Some(job) = state.worker_jobs.get(jid) {
+                if let Some(ref req_by) = job.requested_by {
+                    if !req_by.trim().is_empty() && req_by != "user" {
+                        return Some(req_by.clone());
+                    }
+                }
+            }
+        }
+        return Some(running_worker.value().id.clone());
+    }
+
+    // Priority 3: Recent Pulse Edit within 3 seconds on this file, else most recently seen agent within 30m
+    if let Some(pulse) = state.pulses.iter().find(|p| {
+        p.value().action == PulseAction::Edit
+            && p.value().path == norm_path
+            && (now - p.value().updated_at).num_seconds().abs() <= 3
+    }) {
+        return Some(pulse.value().agent_id.clone());
+    }
+
+    state
+        .agents
+        .iter()
+        .map(|e| e.value().clone())
+        .filter(|a| (now - a.last_seen).num_minutes() <= 30)
+        .max_by_key(|a| a.last_seen)
+        .map(|a| a.id)
+}
+
+fn emit_live_file_activity(
+    state: &HubState,
+    norm_path: &str,
+    diffs: &[LineDiff],
+    worktree_override: Option<&str>,
+) {
+    if Path::new(norm_path).file_name().and_then(|s| s.to_str())
+        == Some(crate::config::CONFIG_FILE_NAME)
+    {
+        return;
+    }
+    let Some(agent_id) = attribute_file_change_agent(state, norm_path, worktree_override) else {
+        return;
+    };
+    let start_line = diffs.first().map(|d| d.line).unwrap_or(1);
+    let end_line = diffs.last().map(|d| d.line).unwrap_or(start_line);
+    state.record_agent_activity(
+        &agent_id,
+        AgentStatus::Editing,
+        TrajectoryKind::Edit,
+        norm_path,
+        start_line,
+        end_line,
+        None,
+        worktree_override,
+    );
+}
+
 pub fn handle_file_change(state: &HubState, path: &Path) {
+    handle_file_change_with_activity(state, path, false);
+}
+
+pub fn handle_file_change_with_activity(state: &HubState, path: &Path, emit_activity: bool) {
     if is_ignored_path(path) || !path.is_file() {
         return;
     }
@@ -336,11 +438,24 @@ pub fn handle_file_change(state: &HubState, path: &Path) {
     let wt_key = ws_canon.to_string_lossy().to_string();
     let _ = capture_worktree_baseline_if_missing(state, &ws_canon, &norm);
     if !worktree_diffs_unchanged(state, &wt_key, &norm, &diffs) {
-        state.set_worktree_file_diffs(wt_key, norm, diffs);
+        state.set_worktree_file_diffs(wt_key.clone(), norm.clone(), diffs.clone());
+    }
+
+    if emit_activity && (!unchanged || !diffs.is_empty()) {
+        emit_live_file_activity(state, &norm, &diffs, Some(&wt_key));
     }
 }
 
 pub fn handle_worktree_file_change(state: &HubState, worktree_root: &Path, abs_path: &Path) {
+    handle_worktree_file_change_with_activity(state, worktree_root, abs_path, false);
+}
+
+pub fn handle_worktree_file_change_with_activity(
+    state: &HubState,
+    worktree_root: &Path,
+    abs_path: &Path,
+    emit_activity: bool,
+) {
     let wt_canon = worktree_root
         .canonicalize()
         .unwrap_or_else(|_| worktree_root.to_path_buf());
@@ -375,8 +490,13 @@ pub fn handle_worktree_file_change(state: &HubState, worktree_root: &Path, abs_p
         }
     }
 
-    if !worktree_diffs_unchanged(state, &wt_key, &norm, &diffs) {
-        state.set_worktree_file_diffs(wt_key, norm, diffs);
+    let wt_unchanged = worktree_diffs_unchanged(state, &wt_key, &norm, &diffs);
+    if !wt_unchanged {
+        state.set_worktree_file_diffs(wt_key.clone(), norm.clone(), diffs.clone());
+    }
+
+    if emit_activity && (!wt_unchanged || !diffs.is_empty()) {
+        emit_live_file_activity(state, &norm, &diffs, Some(&wt_key));
     }
 }
 
@@ -407,12 +527,27 @@ fn find_matching_watched_root(state: &HubState, path: &Path) -> Option<(PathBuf,
     best.map(|(_, root, is_primary)| (root, is_primary))
 }
 
+pub fn agent_has_active_worker_job(state: &HubState, agent_id: &str) -> bool {
+    state.worker_jobs.iter().any(|entry| {
+        let job = entry.value();
+        matches!(
+            job.status,
+            WorkerJobStatus::Running | WorkerJobStatus::Verifying
+        ) && (job.worker_id.eq_ignore_ascii_case(agent_id)
+            || job
+                .requested_by
+                .as_deref()
+                .is_some_and(|req| req.eq_ignore_ascii_case(agent_id)))
+    })
+}
+
 pub fn decay_stale_agents_and_pulses(state: &HubState, now: DateTime<Utc>) {
     let mut decayed = Vec::new();
     for mut entry in state.agents.iter_mut() {
         if entry.status != AgentStatus::Idle
             && now.signed_duration_since(entry.last_seen)
                 > chrono::Duration::seconds(AGENT_IDLE_TIMEOUT_SECS)
+            && !agent_has_active_worker_job(state, &entry.id)
         {
             entry.status = AgentStatus::Idle;
             decayed.push(entry.clone());
@@ -447,6 +582,38 @@ pub fn restart_watcher(state: &Arc<HubState>) {
     spawn_watcher(state.clone());
 }
 
+pub fn scan_initial_git_diffs(state: &HubState) {
+    let root = state.workspace_root();
+    let Ok(output) = std::process::Command::new("git")
+        .args(["status", "--porcelain=v1", "-z", "--no-renames"])
+        .current_dir(&root)
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+
+    for entry in output.stdout.split(|b| *b == 0) {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        if x == 'D' || y == 'D' || (x == '?' && y == '?') {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(&entry[3..]) else {
+            continue;
+        };
+        let abs = root.join(rel);
+        if abs.is_file() && !is_ignored_path(Path::new(rel)) {
+            handle_file_change(state, &abs);
+        }
+    }
+}
+
 pub fn spawn_watcher(state: Arc<HubState>) {
     if let Some((_, old_stop)) = watcher_stops().remove(&state_key(&state)) {
         let _ = old_stop.send(true);
@@ -455,6 +622,14 @@ pub fn spawn_watcher(state: Arc<HubState>) {
     watcher_stops().insert(state_key(&state), stop_tx);
 
     let root = state.workspace_root();
+    if crate::config::is_unsafe_workspace_root(&root) {
+        tracing::warn!(workspace = %root.display(), "Skipping recursive file watch on root/home directory");
+        return;
+    }
+    let init_state = state.clone();
+    std::thread::spawn(move || {
+        scan_initial_git_diffs(&init_state);
+    });
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     let mut registered_watcher = state.file_watcher.lock().unwrap();
     *registered_watcher = None;
@@ -511,14 +686,16 @@ pub fn spawn_watcher(state: Arc<HubState>) {
                                         let _ = tokio::task::spawn_blocking(move || {
                                             match find_matching_watched_root(&st, &path) {
                                                 Some((matched_root, false)) => {
-                                                    handle_worktree_file_change(&st, &matched_root, &path);
+                                                    handle_worktree_file_change_with_activity(&st, &matched_root, &path, true);
                                                 }
                                                 _ => {
                                                     if !is_ignored_path(&path) {
-                                                        handle_file_change(&st, &path);
+                                                        handle_file_change_with_activity(&st, &path, true);
                                                         if path.file_name().and_then(|s| s.to_str())
                                                             != Some(crate::config::CONFIG_FILE_NAME)
                                                         {
+                                                            let norm = st.normalize_path(&path.to_string_lossy());
+                                                            crate::proactive::scan_file_for_todo_pine(st.clone(), &path, &norm);
                                                             let _ = crate::librarian::refresh_catalog_entry(
                                                                 &st,
                                                                 &path.to_string_lossy(),
@@ -742,5 +919,109 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_file_change_attributes_to_recent_agent_and_skips_initial_scan() {
+        let dir = std::env::temp_dir().join(format!("pineburst-live-attr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("live.rs");
+        std::fs::write(&file_path, "fn v() -> i32 { 1 }\n").unwrap();
+
+        let state = HubState::new_with_registry_opts(
+            dir.clone(),
+            0,
+            PineburstConfig::default(),
+            false,
+        );
+        state.upsert_agent(
+            "opencode".to_string(),
+            Some("OpenCode".to_string()),
+            None,
+            None,
+            AgentStatus::Idle,
+            None,
+            None,
+        );
+
+        // Initial scan / non-live handle_file_change must NOT emit trajectory
+        handle_file_change(&state, &file_path);
+        std::fs::write(&file_path, "fn v() -> i32 { 2 }\n").unwrap();
+        handle_file_change(&state, &file_path);
+        assert!(state.get_trajectory(None).is_empty());
+
+        // Live edit emits Editing status + Edit trajectory attributed to recent agent
+        std::fs::write(&file_path, "fn v() -> i32 { 3 }\n").unwrap();
+        handle_file_change_with_activity(&state, &file_path, true);
+
+        let agent = state.agents.get("opencode").unwrap();
+        assert_eq!(agent.status, AgentStatus::Editing);
+        assert_eq!(agent.active_file.as_deref(), Some("live.rs"));
+        drop(agent);
+
+        let traj = state.get_trajectory(Some("opencode"));
+        assert_eq!(traj.len(), 1);
+        assert_eq!(traj[0].kind, TrajectoryKind::Edit);
+        assert_eq!(traj[0].path, "live.rs");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decay_skips_agent_with_running_worker_job() {
+        let state = HubState::new(PathBuf::from("/tmp"), 0, PineburstConfig::default());
+        state.upsert_agent(
+            "antigravity".to_string(),
+            Some("Antigravity".to_string()),
+            None,
+            None,
+            AgentStatus::Editing,
+            Some("src/lib.rs".to_string()),
+            Some(10),
+        );
+        state.worker_jobs.insert(
+            "job-running".to_string(),
+            crate::models::WorkerJob {
+                board_message_id: None,
+                land_status: None,
+                job_id: "job-running".to_string(),
+                worker_id: "w1".to_string(),
+                requested_by: Some("antigravity".to_string()),
+                delegated_from: None,
+                task: "build".to_string(),
+                related_path: None,
+                status: WorkerJobStatus::Running,
+                stream_run_id: None,
+                worktree_path: None,
+                branch_name: None,
+                summary: None,
+                error: None,
+                changed_files: Vec::new(),
+                verified: false,
+                verify_cmd: None,
+                acceptance_criteria: None,
+                verify_attempts: 0,
+                verify_output: None,
+                verify_stream_id: None,
+                diff_stat: None,
+                battle_tested: false,
+                adversarial_result: None,
+                decision_summary: None,
+                estimated_cost_usd: None,
+                routed_tier: None,
+                race_id: None,
+                started_at: Utc::now(),
+                finished_at: None,
+            },
+        );
+
+        let later = Utc::now() + chrono::Duration::seconds(30);
+        decay_stale_agents_and_pulses(&state, later);
+        assert_eq!(state.agents.get("antigravity").unwrap().status, AgentStatus::Editing);
+
+        // Once the job completes, decay transitions the agent back to Idle
+        state.worker_jobs.get_mut("job-running").unwrap().status = WorkerJobStatus::Done;
+        decay_stale_agents_and_pulses(&state, later);
+        assert_eq!(state.agents.get("antigravity").unwrap().status, AgentStatus::Idle);
     }
 }

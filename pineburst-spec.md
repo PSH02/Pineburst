@@ -45,7 +45,7 @@
 ## 3. MCP 도구 및 훅 인터페이스
 
 - **`pine_open(path, start_line, end_line, title?, note?, focus?)`**: 메인 코드 뷰어에 지정한 파일과 라인 범위를 열고 하이라이트, 인라인 설명, **Trajectory**(`open`) 이벤트를 기록합니다.
-- **`pine_branch(path, symbol_name, depth?)`**: 특정 함수나 클래스를 중심으로 **Branch** 심볼 그래프 캔버스를 열어 참조·호출 관계를 시각화합니다.
+- **`pine_graph(path, symbol_name, depth?)`**: 특정 함수나 클래스를 중심으로 **Branch** 심볼 그래프 캔버스를 열어 참조·호출 관계를 시각화합니다.
 - **`pine_burst(widget_id, scope, title, components, kind?)`**: 우측 **Burst** 패널에 버튼, 체크박스, 입력 폼 등을 생성·갱신합니다. `scope`는 `agent`(세션 격리)와 `global`(공통 툴바)을 지원하며, `kind`(`"action"` 기본 | `"lever"`)가 `"lever"`이면 `.pineburst.json`의 `presets`에 영구 고정(`lever:<widget_id>`)되어 재기동·핫 리로드 후에도 자동 복원됩니다.
 - **`pine_run_lever(widget_id, button_id, inputs?)`**: 등록된 **Verification Lever**(`Burst` 위젯 또는 `.pineburst.json` 레버 프리셋)의 버튼을 에이전트가 직접 실행하고, `inputs` 치환 및 파괴적 명령 확인 검사를 거쳐 **Stream**에 실시간 기록한 뒤 `passed`, `exit_code`, `stdout`, `stderr`, `run_id`, `duration_ms`를 증거로 반환합니다.
 - **`pine_clear_burst(widget_id)`**: 작업이 끝난 동적 위젯을 제거합니다.

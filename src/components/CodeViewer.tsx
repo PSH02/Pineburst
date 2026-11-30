@@ -29,17 +29,22 @@ import {
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import {
+  ChevronLeft,
+  ChevronRight,
   Copy,
+  FileCode2,
   GitBranch,
   GitCompare,
   MessageSquareText,
   MessageSquarePlus,
   Radio,
+  Search,
   Sparkles,
 } from "lucide-react";
 import { useTranslation } from "../i18n";
 import type {
   AgentSession,
+  CatalogEntry,
   CodeLocation,
   CreateReviewRequest,
   ReviewItem,
@@ -76,6 +81,11 @@ interface CodeViewerProps {
   reviews?: ReviewItem[];
   focusedJobId?: string | null;
   onCreateReview?: (request: CreateReviewRequest) => Promise<ReviewItem>;
+  diffs?: Record<string, LineDiff[]>;
+  worktreeDiffs?: Record<string, Record<string, LineDiff[]>>;
+  catalogEntries?: CatalogEntry[];
+  onOpenFile?: (path: string, worktreePath?: string) => void;
+  onGraphSymbol?: (path: string, symbolName: string) => void;
 }
 
 interface OverlayPayload {
@@ -670,6 +680,11 @@ const diffGutterField = StateField.define<RangeSet<GutterMarker>>({
   },
 });
 
+function extractSymbolIdentifier(text: string): string {
+  const match = text.trim().match(/[A-Za-z_][A-Za-z0-9_]*/);
+  return match ? match[0] : "";
+}
+
 export function CodeViewer({
   file,
   location,
@@ -678,11 +693,17 @@ export function CodeViewer({
   agents = [],
   theme = "dark",
   onQuickAsk,
-  reviews,
-  focusedJobId,
+  reviews = [],
+  focusedJobId = null,
   onCreateReview,
+  diffs = {},
+  worktreeDiffs = {},
+  catalogEntries = [],
+  onOpenFile,
+  onGraphSymbol,
 }: CodeViewerProps) {
   const { t } = useTranslation();
+  const [quickOpenQuery, setQuickOpenQuery] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
   const editorWrapRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1273,27 +1294,168 @@ export function CodeViewer({
     });
   }, [file, location, replayEvent]);
 
+  const changedFiles = useMemo(() => {
+    const items: Array<{ path: string; diffCount: number; worktreePath?: string }> = [];
+    const seen = new Set<string>();
+    for (const [path, list] of Object.entries(diffs)) {
+      if (list.length > 0 && !seen.has(path)) {
+        seen.add(path);
+        items.push({ path, diffCount: list.length });
+      }
+    }
+    for (const [wtPath, fileMap] of Object.entries(worktreeDiffs)) {
+      for (const [path, list] of Object.entries(fileMap)) {
+        if (list.length > 0 && !seen.has(`${wtPath}::${path}`)) {
+          seen.add(`${wtPath}::${path}`);
+          items.push({ path, diffCount: list.length, worktreePath: wtPath });
+        }
+      }
+    }
+    return items;
+  }, [diffs, worktreeDiffs]);
+
+  const activeChangedIdx = useMemo(() => {
+    if (!activePath) return -1;
+    return changedFiles.findIndex(
+      (item) =>
+        item.path === activePath &&
+        (!item.worktreePath || item.worktreePath === file?.worktree_path),
+    );
+  }, [changedFiles, activePath, file?.worktree_path]);
+
+  const openReviews = useMemo(
+    () => reviews.filter((r) => r.status === "open"),
+    [reviews],
+  );
+
+  const filteredCatalog = useMemo(() => {
+    const q = quickOpenQuery.trim().toLowerCase();
+    const list = q
+      ? catalogEntries.filter(
+          (entry) =>
+            entry.path.toLowerCase().includes(q) ||
+            entry.symbols.some((s) => s.toLowerCase().includes(q)),
+        )
+      : catalogEntries;
+    return list.slice(0, 12);
+  }, [catalogEntries, quickOpenQuery]);
+
+  const handleCopyReviewFixPrompt = useCallback(async () => {
+    if (openReviews.length === 0) return;
+    const lines = openReviews.map(
+      (r) => `- [${r.id}] ${r.path}:${r.start_line}-${r.end_line}: ${r.comment}`,
+    );
+    const prompt = [
+      "Please pull and resolve the open Pineburst inline reviews (`pine_review_pull` -> apply fixes -> `pine_review_resolve`):",
+      ...lines,
+    ].join("\n");
+    await copyToClipboardForAgent(prompt, `${openReviews.length} open review(s)`);
+  }, [openReviews]);
+
   if (!file && !location) {
     return (
-      <div className="flex h-full flex-col items-center justify-center bg-[var(--pb-bg)] px-6 text-center">
-        <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--pb-border)] bg-[var(--pb-surface)] shadow-[var(--pb-shadow-sm)]">
-          <PineappleMascot expression="standby" size={34} />
+      <div className="flex h-full flex-col items-center justify-center overflow-y-auto bg-[var(--pb-bg)] px-6 py-8">
+        <div className="w-full max-w-lg space-y-4">
+          <div className="flex flex-col items-center text-center">
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--pb-border)] bg-[var(--pb-surface)] shadow-[var(--pb-shadow-sm)]">
+              <PineappleMascot expression="standby" size={30} />
+            </div>
+            <p className="text-sm font-semibold tracking-tight text-[var(--pb-text)]">
+              {t("code.noFileOpen")}
+            </p>
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--pb-text-muted)]">
+              {t("code.selectAgentOrFile")}
+            </p>
+          </div>
+
+          {onOpenFile && (
+            <div className="space-y-3 rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-3 shadow-[var(--pb-shadow-sm)]">
+              {changedFiles.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--pb-warning)]">
+                      <GitCompare className="h-3.5 w-3.5" />
+                      Changed Files ({changedFiles.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenFile(
+                          changedFiles[0].path,
+                          changedFiles[0].worktreePath,
+                        )
+                      }
+                      className="rounded-md bg-[var(--pb-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--pb-accent)] hover:bg-[var(--pb-accent)]/20"
+                    >
+                      Review {changedFiles.length} changed file
+                      {changedFiles.length === 1 ? "" : "s"}
+                    </button>
+                  </div>
+                  <div className="max-h-36 space-y-1 overflow-y-auto">
+                    {changedFiles.map((item) => (
+                      <button
+                        key={`${item.worktreePath ?? "root"}::${item.path}`}
+                        type="button"
+                        onClick={() => onOpenFile(item.path, item.worktreePath)}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left font-mono text-[11px] text-[var(--pb-text)] transition-colors hover:bg-[var(--pb-hover)]"
+                      >
+                        <span className="truncate">{item.path}</span>
+                        <span className="shrink-0 rounded bg-[var(--pb-warning-soft)] px-1.5 py-0.2 text-[10px] tabular-nums text-[var(--pb-warning)]">
+                          {item.diffCount}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--pb-text-faint)]" />
+                  <input
+                    type="text"
+                    value={quickOpenQuery}
+                    onChange={(e) => setQuickOpenQuery(e.target.value)}
+                    placeholder="Quick Open file or symbol from catalog..."
+                    className="h-8 w-full rounded-lg border border-[var(--pb-border)] bg-[var(--pb-bg)] pr-2.5 pl-8 font-mono text-[11.5px] text-[var(--pb-text)] placeholder:text-[var(--pb-text-faint)] focus:border-[var(--pb-border-strong)] focus:outline-none"
+                  />
+                </div>
+                {filteredCatalog.length > 0 && (
+                  <div className="max-h-44 space-y-0.5 overflow-y-auto">
+                    {filteredCatalog.map((entry) => (
+                      <button
+                        key={entry.path}
+                        type="button"
+                        onClick={() => onOpenFile(entry.path)}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left transition-colors hover:bg-[var(--pb-hover)]"
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-[var(--pb-text)]">
+                          <FileCode2 className="h-3 w-3 shrink-0 text-[var(--pb-text-faint)]" />
+                          <span className="truncate">{entry.path}</span>
+                        </span>
+                        {entry.symbols.length > 0 && (
+                          <span className="shrink-0 truncate max-w-[140px] font-mono text-[10px] text-[var(--pb-text-faint)]">
+                            {entry.symbols.slice(0, 3).join(", ")}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          <p className="flex items-center justify-center gap-1.5 text-[11px] text-[var(--pb-text-faint)]">
+            <code className="rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)]">
+              pine_open
+            </code>
+            <span>·</span>
+            <code className="rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)]">
+              POST /pulse
+            </code>
+          </p>
         </div>
-        <p className="text-sm font-semibold tracking-tight text-[var(--pb-text)]">
-          {t("code.noFileOpen")}
-        </p>
-        <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[var(--pb-text-muted)]">
-          {t("code.selectAgentOrFile")}
-        </p>
-        <p className="mt-2.5 flex items-center gap-1.5 text-[11px] text-[var(--pb-text-faint)]">
-          <code className="rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)]">
-            pine_open
-          </code>
-          <span>·</span>
-          <code className="rounded-md border border-[var(--pb-border)] bg-[var(--pb-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--pb-text-muted)]">
-            POST /pulse
-          </code>
-        </p>
       </div>
     );
   }
@@ -1365,6 +1527,83 @@ export function CodeViewer({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {onOpenFile && changedFiles.length > 0 && (
+            <div className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-elevated)] px-1 py-0.5">
+              <button
+                type="button"
+                aria-label="Previous changed file"
+                onClick={() => {
+                  const prevIdx =
+                    activeChangedIdx <= 0
+                      ? changedFiles.length - 1
+                      : activeChangedIdx - 1;
+                  const target = changedFiles[prevIdx];
+                  onOpenFile(target.path, target.worktreePath);
+                }}
+                className="rounded p-0.5 text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+              >
+                <ChevronLeft className="h-3 w-3" />
+              </button>
+              <select
+                aria-label="Changed files"
+                value={
+                  activeChangedIdx >= 0
+                    ? String(activeChangedIdx)
+                    : ""
+                }
+                onChange={(e) => {
+                  const idx = Number(e.target.value);
+                  const target = changedFiles[idx];
+                  if (target) onOpenFile(target.path, target.worktreePath);
+                }}
+                className="max-w-[140px] bg-transparent font-mono text-[10.5px] text-[var(--pb-text)] focus:outline-none"
+              >
+                {activeChangedIdx < 0 && (
+                  <option value="">
+                    {changedFiles.length} changed
+                  </option>
+                )}
+                {changedFiles.map((item, idx) => (
+                  <option
+                    key={`${item.worktreePath ?? "root"}::${item.path}`}
+                    value={String(idx)}
+                  >
+                    {idx + 1}/{changedFiles.length} {basename(item.path)} ({item.diffCount})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                aria-label="Next changed file"
+                onClick={() => {
+                  const nextIdx =
+                    activeChangedIdx < 0 || activeChangedIdx >= changedFiles.length - 1
+                      ? 0
+                      : activeChangedIdx + 1;
+                  const target = changedFiles[nextIdx];
+                  onOpenFile(target.path, target.worktreePath);
+                }}
+                className="rounded p-0.5 text-[var(--pb-text-muted)] hover:bg-[var(--pb-hover)] hover:text-[var(--pb-text)]"
+              >
+                <ChevronRight className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
+          {openReviews.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleCopyReviewFixPrompt()}
+              title="Copy open reviews prompt for agent (pine_review_pull -> fix -> pine_review_resolve)"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--pb-accent)]/30 bg-[var(--pb-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--pb-accent)] transition-all hover:bg-[var(--pb-accent)]/20 active:scale-95"
+            >
+              <MessageSquareText className="h-3 w-3" />
+              <span>
+                {openReviews.length} {t("review.open")} · Copy Prompt
+              </span>
+            </button>
+          )}
+
           {file && (
             <button
               type="button"
@@ -1458,6 +1697,20 @@ export function CodeViewer({
                 <button type="button" onClick={() => setReviewSelection(selectionOverlay)}
                   className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--pb-accent)] hover:bg-[var(--pb-hover)]">
                   <MessageSquarePlus className="h-3 w-3" /> {t("review.add")}
+                </button>
+              )}
+              {onGraphSymbol && extractSymbolIdentifier(selectionOverlay.text) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sym = extractSymbolIdentifier(selectionOverlay.text);
+                    if (sym && file) {
+                      onGraphSymbol(file.path, sym);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--pb-text)] hover:bg-[var(--pb-hover)]"
+                >
+                  <GitBranch className="h-3 w-3" /> {t("branch.title")}
                 </button>
               )}
             </div>

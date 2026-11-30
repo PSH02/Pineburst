@@ -154,10 +154,9 @@ fn format_policies_section(cfg: &PineburstConfig) -> String {
     let mut out = String::new();
     out.push_str("## Architecture Guard & Gatekeeper Policies\n");
     out.push_str(&format!(
-        "- Architecture Guard: enabled=`{}`, ratchet_diff_only=`{}`, reconsider_max_diff_lines=`{}`, max_file_lines_on_growth=`{}`\n",
+        "- Architecture Guard: enabled=`{}`, ratchet_diff_only=`{}`, max_file_lines_on_growth=`{}`\n",
         guard.enabled,
         guard.ratchet_diff_only,
-        guard.reconsider_max_diff_lines,
         guard.max_file_lines_on_growth
     ));
     if !guard.canonical.is_empty() {
@@ -190,22 +189,21 @@ fn format_policies_section(cfg: &PineburstConfig) -> String {
             .collect();
         out.push_str(&format!("- Forbidden imports: {}\n", items.join(", ")));
     }
+    let limits_summary = if gk.resource_limits.is_empty() {
+        "none".to_string()
+    } else {
+        let mut pairs: Vec<String> = gk
+            .resource_limits
+            .iter()
+            .map(|(k, v)| format!("{k}:{}", v.max_concurrency))
+            .collect();
+        pairs.sort();
+        pairs.join(", ")
+    };
     out.push_str(&format!(
-        "- Gatekeeper: enabled=`{}`, default_lease_ttl_sec=`{}`, soft_lock_warning=`{}`\n",
-        gk.enabled, gk.default_lease_ttl_sec, gk.soft_lock_warning
+        "- Gatekeeper: enabled=`{}`, default_lease_ttl_sec=`{}`, soft_lock_warning=`{}`, resource_limits=`{}`\n",
+        gk.enabled, gk.default_lease_ttl_sec, gk.soft_lock_warning, limits_summary
     ));
-    if !gk.protected_paths.is_empty() {
-        out.push_str(&format!(
-            "- Protected paths (approval gated): {}\n",
-            gk.protected_paths.join(", ")
-        ));
-    }
-    if !gk.require_approval_for.is_empty() {
-        out.push_str(&format!(
-            "- Actions requiring approval: {}\n",
-            gk.require_approval_for.join(", ")
-        ));
-    }
     out
 }
 
@@ -291,19 +289,13 @@ pub fn render_orchestration_skill(state: &HubState) -> (String, String, Option<S
         active_playbook.as_deref().unwrap_or("none")
     ));
 
-    out.push_str("## 5-Step Protocol (Orient -> Claim & Reconsider -> Tiered Delegation -> Verify & Escalate -> Closeout)\n");
+    out.push_str("## 5-Step Protocol (Orient -> Coordinate -> Tiered Delegation -> Verify & Escalate -> Closeout)\n");
     out.push_str(&format!(
-        "1. **Orient**: Run `pine_brief` (or `pine_catalog` / `pine_branch`) before opening raw files. Inspect `excluded_candidates` & `top_dirs` to avoid Silent Omission, heed `[STALE]` research warnings, and never copy `[DO NOT MIMIC — LEGACY]` patterns (consult `canonical_refs`).\n\
-         2. **Claim & Reconsider**: Call `pine_claim` before editing shared or protected paths (`{}`). If diff exceeds `reconsider_max_diff_lines` ({} lines) or touches `frozen_paths`, stop and reconsider scope before expanding.\n\
+        "1. **Orient**: Run `pine_brief` (or `pine_catalog` / `pine_graph`) before opening raw files. Inspect `excluded_candidates` & `top_dirs` to avoid Silent Omission, heed `[STALE]` research warnings, and never copy `[DO NOT MIMIC — LEGACY]` patterns (consult `canonical_refs`).\n\
+         2. **Coordinate**: Call `pine_claim` only when contending for shared local resources (`build:*`, `gpu:*`, `budget:*`) or editing shared files concurrently in the same worktree.\n\
          3. **Tiered Delegation**: Delegate sub-tasks to Standby Workers matching task complexity (`fast` -> `standard` -> `heavy`) or `{}` for context/docs/audits. Prefer `auto_worktree` isolation when multiple edits run concurrently.\n\
          4. **Verify & Escalate**: Run registered Verification Levers (`pine_run_lever`) and built-in checks (`lever:arch-guard`, `lever:doc-lint`, `lever:repo-audit`). On failure, follow escalation policy `{}`.\n\
          5. **Closeout**: Release resource leases (`pine_release`), persist non-trivial findings via `pine_research_save` (or clean up via `pine_audit` + 2-phase tidy), and post a verified summary to the Board (`pine_board_post`).\n\n",
-        if cfg.gatekeeper.protected_paths.is_empty() {
-            "none".to_string()
-        } else {
-            cfg.gatekeeper.protected_paths.join(", ")
-        },
-        cfg.architecture_guard.reconsider_max_diff_lines,
         cfg.librarian.worker_id,
         cfg.orchestration.default_escalation_policy,
     ));
@@ -432,7 +424,7 @@ pub fn render_hint(state: &HubState) -> String {
     }
 
     let line1 = format!(
-        "1. Protocol: Orient(pine_brief) -> Claim(pine_claim) -> Delegate -> Verify -> Closeout [playbook={}]",
+        "1. Protocol: Orient(pine_brief) -> Coordinate(pine_claim) -> Delegate -> Verify -> Closeout [playbook={}]",
         active_playbook.as_deref().unwrap_or("none")
     );
     let line2 = format!("2. Workers (pool_enabled={}): {}", pool.enabled, worker_summary);
@@ -442,10 +434,8 @@ pub fn render_hint(state: &HubState) -> String {
         pool.default_verify_cmd.as_deref().unwrap_or("none")
     );
     let line4 = format!(
-        "4. Guard: reconsider_diff>{} lines, max_growth={} lines, protected={}, escalation={}",
-        cfg.architecture_guard.reconsider_max_diff_lines,
+        "4. Guard: max_growth={} lines, escalation={}",
         cfg.architecture_guard.max_file_lines_on_growth,
-        cfg.gatekeeper.protected_paths.len(),
         cfg.orchestration.default_escalation_policy
     );
     let line5 = if cfg.git.auto_branch {
@@ -481,6 +471,7 @@ mod tests {
             auto_worktree: true,
             fallback_worker_id: None,
             tier: WorkerTier::Fast,
+            model_family: None,
             verify_cmd: Some("cargo check".to_string()),
             max_verify_retries: 1,
             max_diff_lines: Some(120),
@@ -546,7 +537,7 @@ mod tests {
 
         assert_eq!(source, "generated+custom");
         assert!(active.is_none());
-        assert!(content.contains("Orient -> Claim & Reconsider -> Tiered Delegation -> Verify & Escalate -> Closeout"));
+        assert!(content.contains("Orient -> Coordinate -> Tiered Delegation -> Verify & Escalate -> Closeout"));
         assert!(content.contains("coder-fast"));
         assert!(content.contains("tier=`fast`"));
         assert!(content.contains("unit-tests"));

@@ -50,6 +50,7 @@ import type {
   AgentSession,
   BranchGraph,
   BranchNode,
+  CatalogEntry,
   TrajectoryEvent,
   TrajectoryKind,
 } from "../types/pineburst";
@@ -75,6 +76,8 @@ export interface BranchCanvasProps {
   onReplayEvent?: (ev: TrajectoryEvent | null) => void;
   theme?: "dark" | "light";
   includeDocs?: boolean;
+  catalogEntries?: CatalogEntry[];
+  changedPaths?: string[];
 }
 
 type LayoutDirection = "LR" | "TB";
@@ -626,6 +629,8 @@ function BranchCanvasInner({
   onReplayEvent,
   theme = "dark",
   includeDocs: includeDocsProp = false,
+  catalogEntries = [],
+  changedPaths = [],
 }: BranchCanvasProps) {
   const { t } = useTranslation();
   const { fitView } = useReactFlow();
@@ -1012,6 +1017,51 @@ function BranchCanvasInner({
     ? getArchStatusMeta(selectedNode.arch_status, t)
     : null;
 
+  const catalogSymbolOptions = useMemo(() => {
+    const targetPath = (pathInput.trim() || activeFilePath || "").trim();
+    const matched = catalogEntries.find((e) => e.path === targetPath);
+    if (matched && matched.symbols.length > 0) {
+      return matched.symbols.slice(0, 40);
+    }
+    const all = new Set<string>();
+    for (const entry of catalogEntries) {
+      for (const sym of entry.symbols) {
+        all.add(sym);
+        if (all.size >= 40) break;
+      }
+      if (all.size >= 40) break;
+    }
+    return Array.from(all);
+  }, [catalogEntries, pathInput, activeFilePath]);
+
+  const suggestedSymbolChips = useMemo(() => {
+    const chips: Array<{ path: string; symbol: string }> = [];
+    const seen = new Set<string>();
+    const pushFromEntry = (entry: CatalogEntry | undefined) => {
+      if (!entry) return;
+      for (const sym of entry.symbols) {
+        const key = `${entry.path}::${sym}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          chips.push({ path: entry.path, symbol: sym });
+          if (chips.length >= 8) return;
+        }
+      }
+    };
+    if (activeFilePath) {
+      pushFromEntry(catalogEntries.find((e) => e.path === activeFilePath));
+    }
+    for (const p of changedPaths) {
+      if (chips.length >= 8) break;
+      pushFromEntry(catalogEntries.find((e) => e.path === p));
+    }
+    for (const entry of catalogEntries) {
+      if (chips.length >= 8) break;
+      pushFromEntry(entry);
+    }
+    return chips;
+  }, [catalogEntries, activeFilePath, changedPaths]);
+
   return (
     <div className="flex h-full w-full flex-col bg-[var(--pb-bg)]">
       {/* Top search + graph metadata strip */}
@@ -1022,20 +1072,32 @@ function BranchCanvasInner({
         >
           <input
             type="text"
+            list="pine-graph-paths"
             value={pathInput}
             onChange={(e) => setPathInput(e.target.value)}
             placeholder="src/main.rs"
             aria-label="File path"
             className="min-w-[84px] max-w-[180px] flex-1 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-subtle)] px-2 py-1 font-mono text-xs text-[var(--pb-text)] placeholder:text-[var(--pb-text-faint)] focus:border-[var(--pb-text-muted)] focus:outline-none"
           />
+          <datalist id="pine-graph-paths">
+            {catalogEntries.slice(0, 60).map((entry) => (
+              <option key={entry.path} value={entry.path} />
+            ))}
+          </datalist>
           <input
             type="text"
+            list="pine-graph-symbols"
             value={symbolInput}
             onChange={(e) => setSymbolInput(e.target.value)}
             placeholder="symbol_name"
             aria-label="Symbol name"
             className="min-w-[78px] max-w-[150px] flex-1 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-subtle)] px-2 py-1 font-mono text-xs text-[var(--pb-text)] placeholder:text-[var(--pb-text-faint)] focus:border-[var(--pb-text-muted)] focus:outline-none"
           />
+          <datalist id="pine-graph-symbols">
+            {catalogSymbolOptions.map((sym) => (
+              <option key={sym} value={sym} />
+            ))}
+          </datalist>
           <select
             value={depthInput}
             onChange={(e) =>
@@ -1254,8 +1316,32 @@ function BranchCanvasInner({
               <p className="mt-1.5 text-xs leading-relaxed text-[var(--pb-text-muted)]">
                 {t("branch.noGraphHint")}
               </p>
+              {suggestedSymbolChips.length > 0 && (
+                <div className="mt-3 flex flex-wrap justify-center gap-1.5">
+                  {suggestedSymbolChips.map((chip) => (
+                    <button
+                      key={`${chip.path}::${chip.symbol}`}
+                      type="button"
+                      onClick={() => {
+                        setPathInput(chip.path);
+                        setSymbolInput(chip.symbol);
+                        void runBranchQuery(
+                          chip.path,
+                          chip.symbol,
+                          depthInput,
+                          includeDocs,
+                        );
+                      }}
+                      title={`${chip.path} · ${chip.symbol}`}
+                      className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface)] px-2 py-1 font-mono text-[11px] text-[var(--pb-text)] transition-colors hover:border-[var(--pb-accent)]/50 hover:bg-[var(--pb-accent-soft)] hover:text-[var(--pb-accent)]"
+                    >
+                      {chip.symbol}
+                    </button>
+                  ))}
+                </div>
+              )}
               <p className="mt-2 font-mono text-[10.5px] text-[var(--pb-text-faint)]">
-                pine_branch
+                pine_graph
               </p>
             </div>
           </div>

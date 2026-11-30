@@ -2,8 +2,14 @@ import { useEffect, useSyncExternalStore } from "react";
 import {
   approveTidyPlan as apiApproveTidyPlan,
   askQuestion as apiAskQuestion,
+  compileTasteRules as apiCompileTasteRules,
+  decideTasteRule as apiDecideTasteRule,
   deleteQaEntry as apiDeleteQaEntry,
+  discardSpeculativeItem as apiDiscardSpeculativeItem,
+  dispatchRace as apiDispatchRace,
   dispatchWorker,
+  getCatalog,
+  getDecisionCard as apiGetDecisionCard,
   getFile,
   getSnapshot,
   hideProject as apiHideProject,
@@ -13,28 +19,37 @@ import {
   pinQaEntry as apiPinQaEntry,
   postBoardMessage,
   createReview,
+  recordTasteSignal as apiRecordTasteSignal,
   releaseLease as apiReleaseLease,
   removeWorker,
   rerunWorkerVerify,
   resetWorker,
-  resolveApproval as apiResolveApproval,
+  runAdversarialVerify as apiRunAdversarialVerify,
   runBurstCommand,
+  selectRaceWinner as apiSelectRaceWinner,
   snoozeProactive as apiSnoozeProactive,
   subscribeEvents,
   switchProject as apiSwitchProject,
+  switchWorkspace as apiSwitchWorkspace,
   toggleProactive as apiToggleProactive,
   toggleWorker,
+  updateConfig as apiUpdateConfig,
 } from "../lib/api";
 import type {
+  AdversarialGateResult,
+  AdversarialVerifyRequest,
   AgentSession,
-  ApprovalDecision,
   AskRequest,
   BoardMessage,
+  CostSavingsReport,
   CreateReviewRequest,
+  DecisionCardRequest,
+  DecisionSummary,
   ReviewItem,
   BoardPostRequest,
   BranchGraph,
   BurstWidget,
+  CatalogSnapshot,
   CodeLocation,
   DispatchWorkerRequest,
   DispatchWorkerResponse,
@@ -43,7 +58,6 @@ import type {
   HubStateSnapshot,
   InlineNote,
   LineDiff,
-  PendingApproval,
   PineburstConfig,
   ProactiveStatus,
   ProactiveTriggerId,
@@ -51,10 +65,18 @@ import type {
   PulseCursor,
   QaContext,
   QaEntry,
+  RaceDispatchRequest,
+  RaceSelectWinnerRequest,
+  RaceSession,
+  RecordTasteSignalRequest,
   RerunVerifyRequest,
   ResourceLease,
   RunCommandRequest,
+  SpeculativeItem,
   StreamRun,
+  TasteCompileReport,
+  TasteRule,
+  TasteRuleDecisionRequest,
   TidyPlan,
   TrajectoryEvent,
   WorkerJob,
@@ -66,8 +88,24 @@ export type CenterMode = "code" | "branch" | "split";
 export type HubFollowMode = "follow" | "pin";
 export type ThemeMode = "dark" | "light";
 export type HubTab = "agents" | "board" | "ask";
+export type UiMode = "clean" | "workbench";
 
 const THEME_STORAGE_KEY = "pineburst-theme";
+const UI_MODE_STORAGE_KEY = "pineburst-ui-mode";
+
+function readInitialUiMode(): UiMode {
+  if (typeof window !== "undefined") {
+    try {
+      const stored = window.localStorage.getItem(UI_MODE_STORAGE_KEY);
+      if (stored === "clean" || stored === "workbench") {
+        return stored;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return "clean";
+}
 
 function readInitialTheme(): ThemeMode {
   if (typeof document !== "undefined") {
@@ -116,6 +154,7 @@ export const DEFAULT_DESTRUCTIVE_PATTERNS = [
 
 export interface HubStoreState {
   theme: ThemeMode;
+  uiMode: UiMode;
   connected: boolean;
   error: string | null;
   workspaceRoot: string;
@@ -147,13 +186,17 @@ export interface HubStoreState {
   workerPool: WorkerPoolSnapshot;
   qaHistory: QaEntry[];
   leases: ResourceLease[];
-  pendingApprovals: PendingApproval[];
+  catalog: CatalogSnapshot | null;
   proactiveStatus: ProactiveStatus | null;
   activePlaybook: string | null;
   projectRegistry: ProjectRegistrySnapshot;
   askContext: QaContext | null;
   askFocusNonce: number;
   activeHubTab: HubTab;
+  races: RaceSession[];
+  tasteRules: TasteRule[];
+  speculativeInbox: SpeculativeItem[];
+  costSavings: CostSavingsReport | null;
   config: PineburstConfig;
   pendingDestructive: RunCommandRequest | null;
   commandError: string | null;
@@ -172,6 +215,7 @@ const DEFAULT_PROJECT_REGISTRY: ProjectRegistrySnapshot = {
 
 const initialState: HubStoreState = {
   theme: initialTheme,
+  uiMode: readInitialUiMode(),
   connected: false,
   error: null,
   workspaceRoot: "",
@@ -203,17 +247,21 @@ const initialState: HubStoreState = {
   workerPool: DEFAULT_WORKER_POOL,
   qaHistory: [],
   leases: [],
-  pendingApprovals: [],
+  catalog: null,
   proactiveStatus: null,
   activePlaybook: null,
   projectRegistry: DEFAULT_PROJECT_REGISTRY,
   askContext: null,
   askFocusNonce: 0,
   activeHubTab: "agents",
+  races: [],
+  tasteRules: [],
+  speculativeInbox: [],
+  costSavings: null,
   config: {
     presets: [],
     lsp: {},
-    hooks: { enabled: true, auto_follow: true, destructive_patterns: [] },
+    hooks: { enabled: false, auto_follow: false, destructive_patterns: [] },
   },
   pendingDestructive: null,
   commandError: null,
@@ -467,10 +515,14 @@ function applySnapshot(snap: HubStateSnapshot): void {
       workerPool: normalizeWorkerPool(snap.worker_pool),
       qaHistory: snap.qa_history ?? [],
       leases: snap.leases ?? [],
-      pendingApprovals: snap.pending_approvals ?? [],
+      catalog: workspaceChanged ? null : prev.catalog,
       proactiveStatus: snap.proactive_status ?? null,
       activePlaybook: snap.active_playbook ?? null,
       projectRegistry: snap.project_registry ?? DEFAULT_PROJECT_REGISTRY,
+      races: snap.races ?? [],
+      tasteRules: snap.taste_rules ?? [],
+      speculativeInbox: snap.speculative_inbox ?? [],
+      costSavings: snap.cost_savings ?? null,
       config: snap.config,
     };
   });
@@ -785,11 +837,28 @@ function applyEvent(event: HubEvent): void {
       break;
 
     case "config_updated":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        config: event.payload,
-      }));
+      setStore((prev) => {
+        const nextProactiveEnabled = event.payload.proactive?.enabled;
+        const nextProactiveStatus =
+          prev.proactiveStatus && nextProactiveEnabled !== undefined
+            ? { ...prev.proactiveStatus, enabled: nextProactiveEnabled }
+            : prev.proactiveStatus;
+        const branchAllowed = Boolean(
+          event.payload.hooks?.enabled ||
+            event.payload.librarian?.enabled ||
+            prev.activeBranch,
+        );
+        return {
+          ...prev,
+          connected: true,
+          config: event.payload,
+          proactiveStatus: nextProactiveStatus,
+          centerMode:
+            !branchAllowed && prev.centerMode !== "code"
+              ? "code"
+              : prev.centerMode,
+        };
+      });
       break;
 
     case "worker_pool_updated":
@@ -879,14 +948,6 @@ function applyEvent(event: HubEvent): void {
       }));
       break;
 
-    case "approvals_updated":
-      setStore((prev) => ({
-        ...prev,
-        connected: true,
-        pendingApprovals: event.payload,
-      }));
-      break;
-
     case "proactive_status_updated":
       setStore((prev) => ({
         ...prev,
@@ -907,6 +968,47 @@ function applyEvent(event: HubEvent): void {
       setStore((prev) => ({
         ...prev,
         connected: true,
+        catalog: event.payload,
+      }));
+      break;
+
+    case "race_updated":
+      setStore((prev) => {
+        const idx = prev.races.findIndex((r) => r.race_id === event.payload.race_id);
+        const races =
+          idx >= 0
+            ? prev.races.map((r, i) => (i === idx ? event.payload : r))
+            : [event.payload, ...prev.races];
+        return {
+          ...prev,
+          connected: true,
+          races: races.slice(0, 50),
+          burstCollapsed: prev.burstManuallyCollapsed ? prev.burstCollapsed : false,
+        };
+      });
+      break;
+
+    case "taste_rules_updated":
+      setStore((prev) => ({
+        ...prev,
+        connected: true,
+        tasteRules: event.payload,
+      }));
+      break;
+
+    case "speculative_inbox_updated":
+      setStore((prev) => ({
+        ...prev,
+        connected: true,
+        speculativeInbox: event.payload,
+      }));
+      break;
+
+    case "cost_savings_updated":
+      setStore((prev) => ({
+        ...prev,
+        connected: true,
+        costSavings: event.payload,
       }));
       break;
   }
@@ -1130,6 +1232,16 @@ export const hubActions = {
     setStore((prev) => ({ ...prev, commandError: null }));
   },
 
+  async loadCatalog(refresh = false): Promise<CatalogSnapshot | null> {
+    try {
+      const cat = await getCatalog(refresh);
+      setStore((prev) => ({ ...prev, catalog: cat }));
+      return cat;
+    } catch {
+      return null;
+    }
+  },
+
   async refreshSnapshot(): Promise<void> {
     try {
       const snap = await getSnapshot();
@@ -1140,6 +1252,20 @@ export const hubActions = {
           snap.active_location.agent_id,
           snap.active_location.worktree_path ?? undefined,
         );
+      } else if (!storeState.activeFile) {
+        const firstDiffPath = Object.entries(snap.diffs ?? {}).find(
+          ([, lines]) => lines.length > 0,
+        )?.[0];
+        if (firstDiffPath) {
+          this.jumpToLocation({
+            path: firstDiffPath,
+            start_line: 1,
+            end_line: 1,
+          });
+        }
+      }
+      if (!storeState.catalog) {
+        void this.loadCatalog(false);
       }
     } catch (err: unknown) {
       setStore((prev) => ({
@@ -1200,7 +1326,18 @@ export const hubActions = {
   },
 
   cancelPendingDestructive() {
+    const denied = storeState.pendingDestructive;
     setStore((prev) => ({ ...prev, pendingDestructive: null }));
+    if (denied?.command) {
+      void apiRecordTasteSignal({
+        kind: "destructive_denied",
+        summary: `Denied destructive command: ${denied.command}`,
+        snippet: denied.command,
+        tags: ["destructive_denied"],
+      }).catch(() => {
+        // ignore if offline
+      });
+    }
   },
 
   async confirmPendingDestructive(): Promise<void> {
@@ -1368,20 +1505,6 @@ export const hubActions = {
     return removed;
   },
 
-  async resolveApproval(
-    approvalId: string,
-    decision: ApprovalDecision,
-  ): Promise<PendingApproval> {
-    const updated = await apiResolveApproval(approvalId, decision);
-    setStore((prev) => ({
-      ...prev,
-      pendingApprovals: prev.pendingApprovals.filter(
-        (a) => a.approval_id !== approvalId,
-      ),
-    }));
-    return updated;
-  },
-
   async approveTidyPlan(planId: string, approved: boolean): Promise<TidyPlan> {
     return apiApproveTidyPlan(planId, approved);
   },
@@ -1422,6 +1545,40 @@ export const hubActions = {
     return snap;
   },
 
+  async switchWorkspace(workspaceRoot: string): Promise<HubStateSnapshot> {
+    const snap = await apiSwitchWorkspace(workspaceRoot);
+    applySnapshot(snap);
+    if (snap.active_location) {
+      await loadActiveFile(
+        snap.active_location.path,
+        snap.active_location.agent_id,
+        snap.active_location.worktree_path ?? undefined,
+      );
+    } else {
+      setStore((prev) => ({ ...prev, activeFile: null }));
+    }
+    return snap;
+  },
+
+  async updateWorkspaceConfig(
+    config: PineburstConfig,
+  ): Promise<PineburstConfig> {
+    const saved = await apiUpdateConfig(config);
+    setStore((prev) => {
+      const nextProactiveEnabled = saved.proactive?.enabled;
+      const nextProactiveStatus =
+        prev.proactiveStatus && nextProactiveEnabled !== undefined
+          ? { ...prev.proactiveStatus, enabled: nextProactiveEnabled }
+          : prev.proactiveStatus;
+      return {
+        ...prev,
+        config: saved,
+        proactiveStatus: nextProactiveStatus,
+      };
+    });
+    return saved;
+  },
+
   async pinProject(
     id: string,
     pinned: boolean,
@@ -1438,6 +1595,94 @@ export const hubActions = {
     const registry = await apiHideProject(id, hidden);
     setStore((prev) => ({ ...prev, projectRegistry: registry }));
     return registry;
+  },
+
+  setUiMode(mode: UiMode) {
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(UI_MODE_STORAGE_KEY, mode);
+      } catch {
+        // ignore
+      }
+    }
+    setStore((prev) => ({
+      ...prev,
+      uiMode: mode,
+      centerMode: mode === "clean" && prev.centerMode !== "code" ? "code" : prev.centerMode,
+    }));
+  },
+
+  toggleUiMode() {
+    hubActions.setUiMode(storeState.uiMode === "clean" ? "workbench" : "clean");
+  },
+
+  async fetchDecisionCard(req: DecisionCardRequest): Promise<DecisionSummary> {
+    return apiGetDecisionCard(req);
+  },
+
+  async dispatchRace(req: RaceDispatchRequest): Promise<RaceSession> {
+    setStore((prev) => ({ ...prev, burstCollapsed: false }));
+    const session = await apiDispatchRace(req);
+    setStore((prev) => {
+      const idx = prev.races.findIndex((r) => r.race_id === session.race_id);
+      const races =
+        idx >= 0
+          ? prev.races.map((r, i) => (i === idx ? session : r))
+          : [session, ...prev.races];
+      return { ...prev, races };
+    });
+    return session;
+  },
+
+  async selectRaceWinner(
+    raceId: string,
+    req: RaceSelectWinnerRequest,
+  ): Promise<RaceSession> {
+    const session = await apiSelectRaceWinner(raceId, req);
+    setStore((prev) => ({
+      ...prev,
+      races: prev.races.map((r) => (r.race_id === session.race_id ? session : r)),
+    }));
+    return session;
+  },
+
+  async runAdversarialVerify(
+    req: AdversarialVerifyRequest,
+  ): Promise<AdversarialGateResult> {
+    return apiRunAdversarialVerify(req);
+  },
+
+  async compileTaste(minOccurrences?: number): Promise<TasteCompileReport> {
+    const report = await apiCompileTasteRules(minOccurrences);
+    setStore((prev) => ({ ...prev, tasteRules: report.all_rules }));
+    return report;
+  },
+
+  async decideTasteRule(
+    id: string,
+    req: TasteRuleDecisionRequest,
+  ): Promise<TasteRule> {
+    const updated = await apiDecideTasteRule(id, req);
+    setStore((prev) => ({
+      ...prev,
+      tasteRules: prev.tasteRules.map((r) => (r.id === updated.id ? updated : r)),
+    }));
+    return updated;
+  },
+
+  async recordTasteSignal(req: RecordTasteSignalRequest): Promise<void> {
+    await apiRecordTasteSignal(req);
+  },
+
+  async discardSpeculative(id: string): Promise<boolean> {
+    const ok = await apiDiscardSpeculativeItem(id);
+    if (ok) {
+      setStore((prev) => ({
+        ...prev,
+        speculativeInbox: prev.speculativeInbox.filter((i) => i.id !== id),
+      }));
+    }
+    return ok;
   },
 };
 

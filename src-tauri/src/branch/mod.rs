@@ -713,6 +713,7 @@ while True:
             lsp: missing_rust_lsp(),
             ..Default::default()
         };
+        cfg.architecture_guard.enabled = true;
         cfg.architecture_guard
             .canonical
             .push(crate::models::CanonicalRule {

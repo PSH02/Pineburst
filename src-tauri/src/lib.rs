@@ -14,6 +14,7 @@ pub mod setup;
 pub mod state;
 pub mod stdio_proxy;
 pub mod stream;
+pub mod taste_compiler;
 pub mod updater;
 pub mod watcher;
 pub mod worker_pool;
@@ -27,10 +28,10 @@ use chrono::Utc;
 use tauri::{Emitter, Manager};
 
 use crate::models::{
-    AgentSession, AgentStatus, ApprovalDecision, AskRequest, BoardMessage, BoardPostRequest,
+    AgentSession, AgentStatus, AskRequest, BoardMessage, BoardPostRequest,
     BranchGraph, BriefingPackage, BurstWidget, CatalogSnapshot, CodeLocation,
     DispatchWorkerRequest, DispatchWorkerResponse, FilePayload, HubEvent, HubStateSnapshot,
-    PendingApproval, PineburstConfig, ProactiveStatus, ProactiveTriggerId,
+    PineburstConfig, ProactiveStatus, ProactiveTriggerId,
     ProjectRegistrySnapshot, QaEntry, RerunVerifyRequest, ResearchDoc, ResourceLease,
     RunCommandRequest, RunLeverRequest, RunLeverResponse, StreamRun, TidyPlan, TrajectoryEvent,
     WorkerConfig, WorkerJob, WorkerPoolSnapshot, WorkerStatus, WorkerTestResult, WorkerView,
@@ -465,15 +466,6 @@ fn release_lease(state: tauri::State<'_, Arc<HubState>>, lease_id: String) -> bo
 }
 
 #[tauri::command]
-fn resolve_approval(
-    state: tauri::State<'_, Arc<HubState>>,
-    approval_id: String,
-    decision: ApprovalDecision,
-) -> Result<PendingApproval, String> {
-    gatekeeper::resolve_approval(&state, &approval_id, decision)
-}
-
-#[tauri::command]
 fn approve_tidy_plan(
     state: tauri::State<'_, Arc<HubState>>,
     plan_id: String,
@@ -572,6 +564,119 @@ async fn install_update(app: tauri::AppHandle, endpoint: Option<String>) -> Resu
     updater::perform_install(&app, endpoint.as_deref()).await
 }
 
+#[tauri::command]
+async fn detect_environment(
+    state: tauri::State<'_, Arc<HubState>>,
+) -> Result<setup::EnvironmentDetectResult, String> {
+    setup::detect_environment(&state.workspace_root()).await
+}
+
+#[tauri::command]
+fn get_cli_install_status() -> Result<setup::CliInstallStatus, String> {
+    setup::get_cli_install_status()
+}
+
+#[tauri::command]
+fn install_cli_symlink() -> Result<setup::CliInstallStatus, String> {
+    setup::install_cli_symlink()
+}
+
+#[tauri::command]
+fn get_decision_card(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: crate::models::DecisionCardRequest,
+) -> Result<crate::models::DecisionSummary, String> {
+    reviews::build_decision_summary(&state, &req)
+}
+
+#[tauri::command]
+fn list_races(state: tauri::State<'_, Arc<HubState>>) -> Vec<crate::models::RaceSession> {
+    state.list_races()
+}
+
+#[tauri::command]
+async fn dispatch_race(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: crate::models::RaceDispatchRequest,
+) -> Result<crate::models::RaceSession, String> {
+    worker_pool::dispatch_race(state.inner().clone(), req).await
+}
+
+#[tauri::command]
+async fn select_race_winner(
+    state: tauri::State<'_, Arc<HubState>>,
+    race_id: String,
+    req: crate::models::RaceSelectWinnerRequest,
+) -> Result<crate::models::RaceSession, String> {
+    worker_pool::select_race_winner(state.inner().clone(), &race_id, req).await
+}
+
+#[tauri::command]
+async fn run_adversarial_verify(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: crate::models::AdversarialVerifyRequest,
+) -> Result<crate::models::AdversarialGateResult, String> {
+    worker_pool::run_adversarial_gate(state.inner().clone(), req).await
+}
+
+#[tauri::command]
+fn list_taste_rules(state: tauri::State<'_, Arc<HubState>>) -> Vec<crate::models::TasteRule> {
+    state.list_taste_rules()
+}
+
+#[tauri::command]
+fn compile_taste_rules(
+    state: tauri::State<'_, Arc<HubState>>,
+    min_occurrences: Option<u32>,
+) -> Result<crate::models::TasteCompileReport, String> {
+    taste_compiler::compile_taste_rules(&state, min_occurrences)
+}
+
+#[tauri::command]
+fn decide_taste_rule(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: String,
+    req: crate::models::TasteRuleDecisionRequest,
+) -> Result<crate::models::TasteRule, String> {
+    taste_compiler::decide_taste_rule(&state, &id, req)
+}
+
+#[tauri::command]
+fn record_taste_signal(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: crate::models::RecordTasteSignalRequest,
+) -> Result<crate::models::TasteSignal, String> {
+    taste_compiler::record_signal(&state, req)
+}
+
+#[tauri::command]
+fn list_speculative_inbox(
+    state: tauri::State<'_, Arc<HubState>>,
+) -> Vec<crate::models::SpeculativeItem> {
+    state.list_speculative_inbox()
+}
+
+#[tauri::command]
+async fn trigger_speculative(
+    state: tauri::State<'_, Arc<HubState>>,
+    req: crate::models::TriggerSpeculativeRequest,
+) -> Result<Option<crate::models::SpeculativeItem>, String> {
+    proactive::trigger_speculative_execution(state.inner().clone(), req).await
+}
+
+#[tauri::command]
+fn discard_speculative_item(
+    state: tauri::State<'_, Arc<HubState>>,
+    id: String,
+) -> Result<bool, String> {
+    proactive::discard_speculative_item(&state, &id)
+}
+
+#[tauri::command]
+fn get_cost_savings(state: tauri::State<'_, Arc<HubState>>) -> crate::models::CostSavingsReport {
+    state.cost_savings_report()
+}
+
 pub async fn pulse_idle_decay_loop(state: Arc<HubState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
@@ -581,6 +686,7 @@ pub async fn pulse_idle_decay_loop(state: Arc<HubState>) {
         for mut entry in state.agents.iter_mut() {
             if entry.status != AgentStatus::Idle
                 && (now - entry.last_seen).num_seconds() >= PULSE_IDLE_TIMEOUT_SECS
+                && !watcher::agent_has_active_worker_job(&state, &entry.id)
             {
                 entry.status = AgentStatus::Idle;
                 updated.push(entry.clone());
@@ -702,7 +808,6 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             list_research,
             list_leases,
             release_lease,
-            resolve_approval,
             approve_tidy_plan,
             get_proactive_status,
             toggle_proactive,
@@ -712,6 +817,22 @@ pub fn run_gui(workspace_root: PathBuf, port: u16) {
             get_update_status,
             check_for_updates,
             install_update,
+            detect_environment,
+            get_cli_install_status,
+            install_cli_symlink,
+            get_decision_card,
+            list_races,
+            dispatch_race,
+            select_race_winner,
+            run_adversarial_verify,
+            list_taste_rules,
+            compile_taste_rules,
+            decide_taste_rule,
+            record_taste_signal,
+            list_speculative_inbox,
+            trigger_speculative,
+            discard_speculative_item,
+            get_cost_savings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pineburst Tauri application");

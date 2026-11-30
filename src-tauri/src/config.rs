@@ -18,6 +18,64 @@ pub struct HubDiscoveryInfo {
     pub workspace: String,
 }
 
+pub fn is_unsafe_workspace_root(path: &Path) -> bool {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if canon == Path::new("/") {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        let canon_home = home.canonicalize().unwrap_or(home);
+        if canon == canon_home {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resolve_default_workspace() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        if !is_unsafe_workspace_root(&cwd) {
+            return cwd;
+        }
+    }
+    let reg = load_project_registry();
+    if let Some(active_id) = reg.active_project_id.as_deref() {
+        if let Some(proj) = reg
+            .projects
+            .iter()
+            .find(|p| p.id == active_id && !p.hidden)
+        {
+            let p = PathBuf::from(&proj.root_path);
+            if p.is_dir() && !is_unsafe_workspace_root(&p) {
+                return p;
+            }
+        }
+    }
+    if let Some(proj) = reg
+        .projects
+        .iter()
+        .filter(|p| !p.hidden)
+        .max_by_key(|p| p.last_active_at)
+    {
+        let p = PathBuf::from(&proj.root_path);
+        if p.is_dir() && !is_unsafe_workspace_root(&p) {
+            return p;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        let standby = home.join(".pineburst").join("standby");
+        let _ = std::fs::create_dir_all(&standby);
+        return standby;
+    }
+    std::env::temp_dir().join("pineburst-standby")
+}
+
 pub fn config_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(CONFIG_FILE_NAME)
 }
@@ -414,17 +472,43 @@ mod tests {
     #[test]
     fn phase6_config_defaults_and_project_registry_roundtrip() {
         let parsed: PineburstConfig = serde_json::from_str("{}").unwrap();
-        assert!(parsed.librarian.enabled);
+        assert!(parsed.worker_pool.enabled);
+        assert!(!parsed.hooks.enabled);
+        assert!(!parsed.librarian.enabled);
+        assert!(!parsed.architecture_guard.enabled);
+        assert!(!parsed.gatekeeper.enabled);
+        assert!(!parsed.orchestration.enabled);
+        assert!(!parsed.proactive.enabled);
         assert_eq!(parsed.librarian.worker_id, "librarian");
         assert_eq!(parsed.librarian.tidy_rules.max_moves_per_plan, 20);
+        assert!(parsed.librarian.tidy_rules.require_approval);
         assert_eq!(parsed.research.root, "docs/research");
         assert_eq!(parsed.research.default_expires_after_days, 90);
-        assert_eq!(parsed.architecture_guard.reconsider_max_diff_lines, 40);
         assert_eq!(parsed.architecture_guard.max_file_lines_on_growth, 500);
         assert_eq!(parsed.gatekeeper.default_lease_ttl_sec, 300);
-        assert_eq!(parsed.proactive.prompt_language, "ko");
+        assert_eq!(parsed.proactive.prompt_language, "en");
         assert_eq!(parsed.proactive.max_per_hour, 3);
         assert_eq!(parsed.proactive.triggers.thrashing.failure_threshold, 3);
+
+        // Explicit "enabled": true preserves backward compatibility for opt-in modules
+        let explicit: PineburstConfig = serde_json::from_str(
+            r#"{
+                "hooks": { "enabled": true },
+                "librarian": { "enabled": true },
+                "architecture_guard": { "enabled": true },
+                "gatekeeper": { "enabled": true },
+                "orchestration": { "enabled": true },
+                "proactive": { "enabled": true, "prompt_language": "ko" }
+            }"#,
+        )
+        .unwrap();
+        assert!(explicit.hooks.enabled);
+        assert!(explicit.librarian.enabled);
+        assert!(explicit.architecture_guard.enabled);
+        assert!(explicit.gatekeeper.enabled);
+        assert!(explicit.orchestration.enabled);
+        assert!(explicit.proactive.enabled);
+        assert_eq!(explicit.proactive.prompt_language, "ko");
 
         let tmp = std::env::temp_dir().join(format!("pineburst-projreg-test-{}", Uuid::new_v4()));
         let reg_path = tmp.join("nested").join("projects.json");

@@ -94,7 +94,7 @@
     "worktreeBadge": "Worktree"
   },
   "code": {
-    "title": "Code View",
+    "title": "Code / Diff View",
     "readOnly": "Read-only",
     "noFileOpen": "No file open yet",
     "selectAgentOrFile": "Wait for an agent to open a file or pick one from Hub history.",
@@ -108,7 +108,7 @@
     "inlineNotes": "Inline Notes"
   },
   "branch": {
-    "title": "Branch",
+    "title": "Graph",
     "includeDocs": "Include Docs",
     "depth": "Depth {{depth}}",
     "timelineReplay": "Timeline Replay",
@@ -116,7 +116,7 @@
     "pause": "Pause",
     "stepCount": "{{current}} / {{total}}",
     "noGraph": "No symbol graph active",
-    "noGraphHint": "Ask an agent to inspect a symbol or call pine_branch.",
+    "noGraphHint": "Ask an agent to inspect a symbol or call pine_graph.",
     "callers": "Callers",
     "callees": "Callees",
     "copyNodeContext": "Copy Node Context",
@@ -219,7 +219,54 @@
     "agentInstallPromptLabel": "Natural-Language Prompt",
     "agentInstallPrompt": "Install Pineburst with ./scripts/install.sh --agent auto and verify the on-demand skill with pine doctor.",
     "agentInstallCliLabel": "One-Command CLI Setup",
-    "agentInstallVerifyLabel": "Verify & Uninstall"
+    "agentInstallVerifyLabel": "Verify & Uninstall",
+    "presetsTab": "Presets",
+    "advancedModulesTab": "Advanced Modules (Opt-in)",
+    "hooksMcpTab": "Hooks & MCP",
+    "advancedModulesHint": "Core parallel worktrees, diffs, and verification gates stay active. Toggle optional back-office and realtime observation modules below (.pineburst.json).",
+    "moduleLibrarianTitle": "Project Librarian & Research",
+    "moduleLibrarianDesc": "Document catalog, briefing packages, stale research tracking, and tidy plans.",
+    "moduleArchGuardTitle": "Architecture Guard",
+    "moduleArchGuardDesc": "Enforce canonical paths, do-not-mimic patterns, frozen files, and import boundaries.",
+    "moduleGatekeeperTitle": "Resource Gatekeeper (Leases & Semaphores)",
+    "moduleGatekeeperDesc": "Advisory file/resource leases, concurrency limits, and protected path soft-locks.",
+    "moduleProactiveTitle": "Proactive Companion",
+    "moduleProactiveDesc": "Automatic thrashing detection, post-milestone reviews, and welcome-back prompts.",
+    "moduleOrchestrationTitle": "Orchestration Skill Layer",
+    "moduleOrchestrationDesc": "Inject custom playbooks, escalation policies, and orchestration hints into worker briefs.",
+    "moduleHooksTitle": "Realtime Pulse Hooks & Branch Graph",
+    "moduleHooksDesc": "Live read/edit Pulse cursor streaming, Activity Trajectory, and Branch symbol graph.",
+    "cliSectionTitle": "Pineburst CLI ('pine')",
+    "cliInstalledInPath": "Installed · In $PATH",
+    "cliNotInPath": "Installed · Not in $PATH",
+    "cliNotInstalled": "Not Installed",
+    "installCliButton": "Install 'pine' CLI",
+    "cliShellHintLabel": "Add ~/.local/bin to your shell PATH to run `pine` from any terminal:"
+  },
+  "onboarding": {
+    "standbyTitle": "Open a Git Repository",
+    "standbySubtitle": "Pineburst is in standby mode. Open a local Git repository to isolate parallel agent worktrees and verify changes.",
+    "dropZoneTitle": "Drop a repository folder here",
+    "dropZoneHint": "Or click below to enter a local repository path",
+    "openGitRepo": "Open Git Repository",
+    "openAction": "Open",
+    "recentRepos": "Recent Repositories",
+    "title": "Zero-Config Workspace Setup",
+    "subtitle": "Enable detected CLI agents, local LLM servers, and a default Verification Gate in one click.",
+    "detectedTitle": "Detected Local Environment",
+    "scanning": "Scanning PATH and local LLM servers...",
+    "suggestedVerifyLabel": "Default Verification Gate",
+    "nothingDetected": "No supported CLI agents or local servers were detected automatically. Add a worker manually below.",
+    "enableSelected": "Enable Selected (1-Click)",
+    "runTwoAgentBattle": "Run 2-Agent Battle on this Repo",
+    "defaultVerifyPresetName": "Verification Gate",
+    "defaultVerifyPresetDesc": "Default verification lever generated during workspace onboarding"
+  },
+  "workerModal": {
+    "autoFallbackLabel": "Auto-Fallback Worker (on quota / rate-limit exhaustion)",
+    "tierAndVerification": "Tier & Verification",
+    "verificationGateBadge": "Verification Gate",
+    "blastRadiusHint": "Blast Radius Guard warning threshold (max diff lines)."
   },
   "empty": {
     "welcomeTitle": "Pineburst is standing by",
@@ -229,18 +276,11 @@
   "gatekeeper": {
     "title": "Resource Gatekeeper",
     "activeLeases": "Active Leases",
-    "pendingApprovals": "Pending Approvals",
     "releaseLease": "Release",
-    "approve": "Approve",
-    "approveOnce": "Approve Once",
-    "deny": "Deny",
-    "reconsiderNotice": "Reconsider: {{reason}}",
-    "protectedPath": "Protected Path",
     "leaseModeRead": "Read",
     "leaseModeWrite": "Write",
     "leaseModeExclusive": "Exclusive",
-    "noLeases": "No active resource leases",
-    "noApprovals": "No pending approval requests"
+    "noLeases": "No active resource leases"
   },
   "proactive": {
     "title": "Proactive Companion",

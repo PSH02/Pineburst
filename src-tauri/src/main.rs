@@ -121,7 +121,7 @@ fn main() {
     let workspace = cli
         .workspace
         .or(cli.cwd)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        .unwrap_or_else(pineburst_lib::config::resolve_default_workspace);
     let port = cli.port.unwrap_or(pineburst_lib::hub::DEFAULT_HUB_PORT);
 
     if cli.headless {
