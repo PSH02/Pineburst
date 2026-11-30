@@ -1,5 +1,3 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -54,6 +52,45 @@ enum Commands {
     /// Remove Pineburst MCP server and Pulse hooks from AI coding agent configs
     Uninstall(pineburst_lib::setup::UninstallArgs),
 }
+
+/// Keep the console attached but hide its window when the GUI owns it.
+/// Keeping the console attached stops child processes (git, where, agent CLIs)
+/// from allocating a new console window on every spawn.
+#[cfg(all(windows, not(debug_assertions)))]
+fn hide_console_for_gui() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
+        fn GetConsoleProcessList(process_list: *mut u32, count: u32) -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+    }
+
+    const SW_HIDE: i32 = 0;
+
+    // SAFETY: Both calls take plain handles/arrays and have no other
+    // preconditions. A null window handle means there is no console.
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.is_null() {
+            return;
+        }
+        let mut pids = [0u32; 2];
+        let attached = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
+        // Hide only a console created for this process. A console shared with
+        // the launching terminal is already visible and must stay that way.
+        if attached <= 1 {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn hide_console_for_gui() {}
 
 fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -136,6 +173,7 @@ fn main() {
         return;
     }
 
+    hide_console_for_gui();
     pineburst_lib::run_gui(workspace, port);
 }
 
